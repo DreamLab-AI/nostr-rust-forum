@@ -105,6 +105,17 @@ every save. A table created from an older version of this guide has only the
 first seven columns; add the rest with the two `ALTER TABLE` statements in the
 migration's header.
 
+The worker does not create the tag table or its first two indexes. Create them,
+or tag filters, replies and reactions do not work:
+
+```bash
+wrangler d1 execute nostr-bbs-relay --file crates/nostr-bbs-relay-worker/migrations/0004_event_tags.sql
+```
+
+Do not run `ANALYZE` or `PRAGMA optimize` on the empty or nearly empty relay
+database, although Cloudflare suggests the second after creating an index
+(`docs/runbooks/applying-pending-relay-schema-changes.md`, section 4, says why).
+
 The membership table `whitelist` is checked in as a migration (ADR-2014
 phase 1). The relay worker also creates it, and adds any missing column, at
 startup, so this step only matters if you want the table before the first

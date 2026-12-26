@@ -18,14 +18,16 @@ use rusqlite::{params, params_from_iter, types::Value, Connection, StatementStat
 use super::broadcast::count_answer;
 use super::filter::{build_admin_kind_count, SqlParam};
 use super::nip_handlers::{
-    reference_read_decision, ReadDecision, RefScope, ViewerContext, MAX_REFERENCE_TARGETS,
-    SEALED_TARGET_SQL,
+    classify_member_target, member_deletion_refusal, reference_read_decision,
+    sealed_copies_or_refusal, DeletionTargetRow, ReadDecision, RefScope, ViewerContext,
+    DELETE_LOOKUP_REFUSAL, DELETE_SEALED_REFUSAL, MAX_REFERENCE_TARGETS, SEALED_TARGET_SQL,
 };
 use super::reference_lookup::{target_shape, SEALED_TARGETS_SQL};
 use super::storage::{cut_rows, nip40_expired, MAX_ROWS_PER_FRAME};
+use super::topic_page::{RESOLVE_LIMIT, RESOLVE_ROOT_SQL};
 use crate::schema_replay_tests::deployed;
 use crate::zone_config::ZoneConfig;
-use crate::SEALED_ENVELOPES_FOR_SQL;
+use crate::{DELETION_TARGETS_CLASSIFY_SQL, SEALED_ENVELOPES_FOR_SQL};
 
 const OLD_SEALED_TARGET_SQL: &str =
     "SELECT s.id AS id, s.pubkey AS pubkey, s.created_at AS created_at, \
@@ -61,6 +63,31 @@ const OLD_SEALED_TARGETS_SQL: &str = "SELECT original, id, kind, tags FROM (\
                             WHERE a.new_pubkey IN (SELECT pubkey FROM whitelist WHERE is_admin = 1)) \
             OR s.pubkey IN (SELECT value FROM json_each(?2)))\
      ) WHERE nth <= ?3";
+
+const OLD_DELETION_TARGETS_CLASSIFY_SQL: &str = "SELECT j.value AS target, \
+       e.pubkey AS pubkey, \
+       e.kind AS kind, \
+       CASE WHEN e.kind = 1059 THEN e.tags END AS tags, \
+       CASE WHEN e.id IS NULL THEN EXISTS ( \
+           SELECT 1 FROM event_tags t JOIN events s ON s.id = t.event_id \
+           WHERE t.name = 'sealed' AND t.value = j.value AND s.kind = 42 \
+       ) ELSE 0 END AS sealed, \
+       CASE WHEN e.id IS NULL AND d.id IS NOT NULL THEN 1 ELSE 0 END AS tombstoned \
+    FROM json_each(?1) j \
+    LEFT JOIN events e ON e.id = j.value \
+    LEFT JOIN deleted_events d ON d.id = j.value AND d.pubkey = ?2 \
+    WHERE e.id IS NULL OR e.pubkey <> ?2";
+
+const OLD_RESOLVE_ROOT_SQL: &str =
+    "SELECT r.id AS id, r.created_at AS created_at, r.pubkey AS pubkey, \
+            CASE WHEN length(r.tags) <= ?3 THEN r.tags END AS tags \
+     FROM events r WHERE r.id = ?1 AND r.kind = 42 \
+     UNION ALL \
+     SELECT r.id AS id, r.created_at AS created_at, r.pubkey AS pubkey, \
+            CASE WHEN length(r.tags) <= ?3 THEN r.tags END AS tags \
+     FROM event_tags s CROSS JOIN events r ON r.id = s.event_id \
+     WHERE s.name = 'sealed' AND s.value = ?1 AND r.kind = 42 \
+     LIMIT ?2";
 
 const OLD_SEALED_ENVELOPES_FOR_SQL: &str = "SELECT DISTINCT s.id AS id, s.pubkey AS pubkey \
     FROM json_each(?1) j \
@@ -216,9 +243,8 @@ enum Statistics {
     /// It ran once, before the first sealed post, when most tag names had been
     /// used a single time.
     NamesUsedOnce,
-    /// It ran once, when posts were few among the reactions and tags were flags:
-    /// names with one value each.
-    Flags,
+    /// It ran once, on a relay that held only its first posts, so many.
+    First(usize),
 }
 
 /// Under these every statement in use keeps to its indexes.
@@ -251,7 +277,7 @@ fn earlier_posts(statistics: Statistics) -> Vec<(i64, serde_json::Value)> {
         (42, tags)
     };
     match statistics {
-        Statistics::None | Statistics::Current => vec![],
+        Statistics::None | Statistics::Current | Statistics::First(_) => vec![],
         Statistics::ManyExpiring => {
             let mut posts: Vec<_> = (0..1_000).map(sealed).collect();
             posts.extend(vec![(42, expiring); 1_000]);
@@ -266,13 +292,6 @@ fn earlier_posts(statistics: Statistics) -> Vec<(i64, serde_json::Value)> {
             }));
             posts
         }
-        Statistics::Flags => (0..2_100)
-            .map(|i| {
-                let names = (0..4).map(|n| vec![format!("flag{n}-{}", i % 10), "on".into()]);
-                let tags: Vec<Vec<String>> = names.collect();
-                (if i < 100 { 42 } else { 7 }, serde_json::json!(tags))
-            })
-            .collect(),
     }
 }
 
@@ -282,8 +301,20 @@ fn earlier_posts(statistics: Statistics) -> Vec<(i64, serde_json::Value)> {
 fn seeded(statistics: Statistics) -> Connection {
     let c = deployed();
     seed_people(&c);
-    if !matches!(statistics, Statistics::None | Statistics::Current) {
-        analyse_earlier(&c, earlier_posts(statistics));
+    match statistics {
+        Statistics::None | Statistics::Current => {}
+        Statistics::First(posts) => {
+            for i in 0..posts {
+                let tags = serde_json::json!([
+                    ["e", "channel0", "", "root"],
+                    ["zk", "zone0", "1", "pk"],
+                    ["sealed", format!("first{i}"), "1"]
+                ]);
+                put(&c, &format!("first{i}"), "admin", i as i64, 42, &tags);
+            }
+            c.execute_batch("ANALYZE").unwrap();
+        }
+        _ => analyse_earlier(&c, earlier_posts(statistics)),
     }
     c.execute_batch("BEGIN").unwrap();
     for i in 0..ENVELOPES {
@@ -479,58 +510,364 @@ fn the_earlier_wording_fails_the_plan_checks() {
     }
 }
 
-/// Each `CROSS JOIN` of the moderator's lookup and of the admin count is
-/// needed: without it, some statistics bring a walk back that the whole
-/// statement avoids.
-#[test]
-fn every_cross_join_is_needed() {
-    let (_, moderator, _, ids, _) = lookups().pop().unwrap();
-    // Posts newer than any the statistics saw: SQLite expects next to none.
-    let q = build_admin_kind_count(42, Some(2_100), None, NOW);
-    type Fault = fn(&[String]) -> Option<String>;
-    let (sealed, count): (Fault, Fault) = (sealed_plan_fault, count_plan_fault);
-    for (statistics, fault, sql, binds, join) in [
+/// Every statement that finds encrypted posts by the id of their original:
+/// `(name, sql, binds, most steps)`.
+fn pinned() -> Vec<(&'static str, &'static str, Vec<Value>, i32)> {
+    let four: Vec<String> = [ENVELOPES - 1, ENVELOPES - 2, ENVELOPES / 2, 5]
+        .map(original)
+        .to_vec();
+    let one = || text(&four[0]);
+    vec![
         (
-            Statistics::NamesUsedOnce,
-            sealed,
-            &moderator,
-            ids.clone(),
-            "CROSS JOIN event_tags t",
+            "one original",
+            SEALED_TARGET_SQL,
+            vec![one(), text("[]")],
+            700,
         ),
         (
-            Statistics::Flags,
-            sealed,
-            &moderator,
-            ids.clone(),
-            "CROSS JOIN events s",
+            "several originals",
+            SEALED_TARGETS_SQL,
+            vec![json(&four), text("[]"), Value::Integer(9)],
+            700,
         ),
         (
-            Statistics::ManyExpiring,
-            count,
-            &q.grouped.sql,
-            values(&q.grouped.params),
-            "CROSS JOIN events",
+            "a moderator's deletion",
+            SEALED_ENVELOPES_FOR_SQL,
+            vec![json(&four)],
+            700,
         ),
         (
-            Statistics::ManyExpiring,
-            count,
-            &q.exceptions.sql,
-            values(&q.exceptions.params),
-            "CROSS JOIN events",
+            "a member's deletion",
+            DELETION_TARGETS_CLASSIFY_SQL,
+            vec![json(&four), text("member")],
+            700,
         ),
-    ] {
-        let c = seeded(statistics);
-        assert_eq!(fault(&plan(&c, sql, &binds)), None, "{statistics:?}: {sql}");
-        assert_eq!(sql.matches(join).count(), 1, "{join}: {sql}");
-        let without = sql.replace(join, &join["CROSS ".len()..]);
-        assert!(
-            fault(&plan(&c, &without, &binds)).is_some(),
-            "{join} is not needed: {sql}"
-        );
-        let (with, without) = (steps(&c, sql, &binds), steps(&c, &without, &binds));
-        println!("{join}, {statistics:?}: {with} steps with it, {without} without");
-        assert!(without > with, "{join}: {with} {without}");
+        (
+            "a topic's root",
+            RESOLVE_ROOT_SQL,
+            vec![one(), Value::Integer(RESOLVE_LIMIT), Value::Integer(65_536)],
+            700,
+        ),
+    ]
+}
+
+/// `sqlite_stat1` and `sqlite_stat4` as `ANALYZE` left them.
+type Taken = [Vec<Row>; 2];
+
+/// The statistics of small relays: of each a few posts, the numbers `ANALYZE`
+/// writes. Some hold tag rows whose event is gone, or the same row twice, as
+/// the index table of an older relay may.
+fn early_statistics(rounds: impl IntoIterator<Item = u64>) -> Vec<Taken> {
+    let c = deployed();
+    let names = ["e", "zk", "sealed", "t", "p", "expiration"];
+    let mut taken = Vec::new();
+    for round in rounds {
+        let mut rng = Rng(round * 1_000_003);
+        c.execute_batch(
+            "DELETE FROM events; DELETE FROM event_tags; DELETE FROM whitelist; \
+             DELETE FROM pubkey_aliases; DELETE FROM deleted_events",
+        )
+        .unwrap();
+        if rng.chance(70) {
+            seed_people(&c);
+        }
+        let posts = *rng.pick(&[1, 2, 3, 4, 6, 9, 15, 25, 40, 80]);
+        let values = *rng.pick(&[1, 2, 5, 50, 1_000]);
+        for i in 0..posts {
+            let (kind, tags) = if round % 7 == 3 {
+                // Every post with the same single tag.
+                (*rng.pick(&[42, 7, 1]), serde_json::json!([["t", "same"]]))
+            } else if round % 2 == 0 {
+                // Sealed posts as they are written.
+                let tags = serde_json::json!([
+                    ["e", format!("channel{}", i % values)],
+                    ["zk", "zone0", "1"],
+                    ["sealed", original(i), "1"]
+                ]);
+                (42, tags)
+            } else {
+                let mut tags: Vec<[String; 2]> = Vec::new();
+                for _ in 0..*rng.pick(&[0, 1, 2, 3, 5, 12]) {
+                    let name = if rng.chance(80) {
+                        (*rng.pick(&names)).to_string()
+                    } else {
+                        format!("name{}", rng.below(values))
+                    };
+                    tags.push([name, format!("v{}", rng.below(values))]);
+                }
+                (*rng.pick(&[42, 42, 7, 1]), serde_json::json!(tags))
+            };
+            put(&c, &format!("early{i}"), "admin", i as i64, kind, &tags);
+            if rng.chance(20) {
+                c.execute(
+                    "INSERT INTO deleted_events VALUES (?1, 'admin', 1)",
+                    [original(i)],
+                )
+                .unwrap();
+            }
+        }
+        for _ in 0..*rng.pick(&[0, 0, 0, 1, 2, 3]) {
+            c.execute_batch(
+                "INSERT INTO event_tags (event_id, name, value, created_at) \
+                 SELECT event_id, name, value, created_at FROM event_tags",
+            )
+            .unwrap();
+        }
+        c.execute_batch("ANALYZE").unwrap();
+        taken.push(["1", "4"].map(|n| rows(&c, &format!("SELECT * FROM sqlite_stat{n}"), &[])));
     }
+    taken
+}
+
+/// Have the planner of `c` believe `taken`; without the samples of
+/// `sqlite_stat4` it plans as a SQLite built without them does.
+fn believe(c: &Connection, taken: &Taken, samples: bool) {
+    c.execute_batch("DELETE FROM sqlite_stat1; DELETE FROM sqlite_stat4")
+        .unwrap();
+    for (into, from) in ["1", "4"].iter().zip(taken) {
+        if *into == "4" && !samples {
+            continue;
+        }
+        for row in from {
+            let marks = vec!["?"; row.len()].join(", ");
+            c.prepare_cached(&format!("INSERT INTO sqlite_stat{into} VALUES ({marks})"))
+                .unwrap()
+                .execute(params_from_iter(row))
+                .unwrap();
+        }
+    }
+    // Reads the tables just written; analyses nothing.
+    c.execute_batch("ANALYZE sqlite_schema").unwrap();
+}
+
+/// A grown relay whose planner can be made to `believe` other statistics.
+fn grown() -> Connection {
+    let c = seeded(Statistics::None);
+    c.execute_batch(
+        "INSERT INTO deleted_events SELECT 'gone' || id, 'member', 1 FROM events; ANALYZE",
+    )
+    .unwrap();
+    c
+}
+
+/// Whatever the statistics were taken on, each lookup reads the posts it finds
+/// and no others.
+#[test]
+fn no_statistics_make_an_encrypted_post_lookup_walk() {
+    lookups_hold_under(TELLING);
+}
+
+#[test]
+#[ignore = "the long run of the test above"]
+fn no_statistics_make_an_encrypted_post_lookup_walk_at_length() {
+    lookups_hold_under(0..600);
+}
+
+/// Rounds of [`early_statistics`] that between them need every part that fixes
+/// a plan (`every_part_that_fixes_a_plan_is_needed`).
+const TELLING: [u64; 12] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 136, 359];
+
+fn lookups_hold_under(rounds: impl IntoIterator<Item = u64>) {
+    let c = grown();
+    let taken = early_statistics(rounds);
+    let sets = taken.len();
+    let mut misled = 0;
+    let mut most_steps = 0;
+    for taken in taken {
+        for samples in [true, false] {
+            believe(&c, &taken, samples);
+            for (name, sql, binds, most) in pinned() {
+                let now = steps(&c, sql, &binds);
+                assert!(
+                    now <= most,
+                    "{name}, samples {samples}: {now} steps\n{:#?}\n{:#?}",
+                    plan(&c, sql, &binds),
+                    taken[0]
+                );
+                most_steps = most_steps.max(now);
+            }
+            let old = plan(&c, OLD_SEALED_TARGET_SQL, &[text(""), text("[]")]);
+            misled += usize::from(sealed_plan_fault(&old).is_some());
+        }
+    }
+    println!(
+        "{sets} sets: at most {most_steps} steps; the earlier wording is misled {misled} times"
+    );
+    assert!(misled > sets, "these statistics mislead little: {misled}");
+}
+
+/// The plain case: `ANALYZE` ran when the relay held its first few encrypted
+/// posts, which are still there, and the rest came later.
+#[test]
+fn statistics_of_the_first_posts_do_not_make_a_lookup_walk() {
+    for posts in 1..=8 {
+        let c = seeded(Statistics::First(posts));
+        for (name, sql, binds, most) in pinned() {
+            let now = steps(&c, sql, &binds);
+            println!("{name}, statistics of {posts}: {now} steps");
+            assert!(now <= most, "{name}, statistics of {posts}: {now} steps");
+        }
+        if posts <= 5 {
+            let old = plan(&c, OLD_SEALED_TARGET_SQL, &[text(""), text("[]")]);
+            assert!(sealed_plan_fault(&old).is_some(), "{posts}: {old:#?}");
+        }
+    }
+}
+
+/// The names of the indexes `sql` asks for that a migration creates, not the
+/// table itself.
+fn indexes_named(sql: &str) -> BTreeSet<&str> {
+    sql.split("INDEXED BY ")
+        .skip(1)
+        .map(|rest| rest.split_whitespace().next().unwrap())
+        .filter(|name| !name.starts_with("sqlite_autoindex_"))
+        .collect()
+}
+
+/// Without an index it names a lookup fails; none answers as if there were
+/// nothing to find. What each failure becomes:
+///
+/// - one original, several originals: `TargetLookupError::Unavailable`, or an
+///   unplaced target, so the reply or reaction is refused and not shown;
+/// - a member's deletion: `member_deletion_gate` refuses;
+/// - a moderator's deletion: refused before anything is stored (below);
+/// - a topic's root: `Refusal::Unavailable`.
+#[test]
+fn a_lookup_fails_when_an_index_it_names_is_missing() {
+    let all: BTreeSet<&str> = pinned()
+        .iter()
+        .flat_map(|(_, sql, _, _)| indexes_named(sql))
+        .collect();
+    assert_eq!(all, BTreeSet::from(crate::NAMED_INDEXES));
+    // The operator's check before a deploy, read-only.
+    let check = include_str!("../../../../scripts/sql/encrypted-lookup-indexes.sql");
+    let missing_by_script = |c: &Connection| -> Vec<Value> {
+        rows(c, check, &[])
+            .into_iter()
+            .map(|r| r[0].clone())
+            .collect()
+    };
+
+    for dropped in crate::NAMED_INDEXES {
+        let c = seeded(Statistics::None);
+        assert_eq!(missing(&c), None);
+        assert!(missing_by_script(&c).is_empty());
+        c.execute_batch(&format!("DROP INDEX {dropped}")).unwrap();
+        assert_eq!(missing_by_script(&c), [text(dropped)]);
+        let line = missing(&c).unwrap();
+        assert!(
+            line.contains(&format!("missing index {dropped}:")),
+            "{line}"
+        );
+        for (name, sql, _, _) in pinned() {
+            let failure = c.prepare(sql).err().map(|e| e.to_string());
+            assert_eq!(
+                failure.is_some_and(|e| e.contains(&format!("no such index: {dropped}"))),
+                indexes_named(sql).contains(dropped),
+                "{name}, without {dropped}"
+            );
+        }
+        // The moderator reads a refusal, not a deletion that only looks done.
+        let found = c.prepare(SEALED_ENVELOPES_FOR_SQL).map(|_| Vec::new());
+        assert_eq!(
+            sealed_copies_or_refusal(found.map_err(|e| e.to_string())),
+            Err(DELETE_LOOKUP_REFUSAL)
+        );
+    }
+}
+
+/// The operator's line for the indexes `c` has.
+fn missing(c: &Connection) -> Option<String> {
+    let found = rows(c, crate::NAMED_INDEXES_SQL, &[]);
+    let names: Vec<String> = found
+        .into_iter()
+        .map(|r| match &r[0] {
+            Value::Text(name) => name.clone(),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    crate::missing_index_line(&names)
+}
+
+/// The handler looks for the encrypted copies, and refuses, before it spends an
+/// approval or stores the kind-5; the deletion then uses what was found.
+#[test]
+fn a_moderators_deletion_is_refused_before_anything_is_stored() {
+    let src: String = include_str!("nip_handlers.rs").split_whitespace().collect();
+    let at = |text: &str| src.find(text).unwrap_or_else(|| panic!("{text}"));
+    let looked_up = at("sealed_copies_or_refusal(self.sealed_copies(&event).await");
+    let refused =
+        at("Err(reason)=>{Self::send_ok(ws,&event.id,false,reason);return;}}}else{Vec::new()};");
+    let claimed = at(".claim_kanban_approval(entry,");
+    let stored = at("None=>self.save_event(&event,treatment).await,");
+    let deleted = at("self.process_deletion(&event,can_delete_any,&sealed_copies).await;");
+    assert!(looked_up < refused && refused < claimed);
+    assert!(claimed < stored && stored < deleted);
+}
+
+/// What fixes the plans above is needed, each part of it: without any one,
+/// some statistics bring a walk back.
+///
+/// This is a test of SQLite, not of the relay. If it alone fails after an
+/// upgrade of SQLite, no lookup is slower: that version no longer needs the
+/// part named. Drop the part (and its case here) only once the SQLite that D1
+/// runs does not need it either; until then drop the case alone, or the whole
+/// test. `no_statistics_make_an_encrypted_post_lookup_walk` is the one to keep.
+#[test]
+fn every_part_that_fixes_a_plan_is_needed() {
+    let c = grown();
+    let taken = early_statistics(TELLING);
+    for (name, sql, binds, most) in pinned() {
+        for (part, without) in without_each_part(sql) {
+            let walks = taken.iter().any(|t| {
+                [false, true].into_iter().any(|samples| {
+                    believe(&c, t, samples);
+                    steps(&c, &without, &binds) > most
+                })
+            });
+            assert!(walks, "{name}: this SQLite does not need {part}");
+        }
+    }
+    // The admin count's `CROSS JOIN` (posts newer than any the statistics saw:
+    // SQLite expects next to none).
+    let q = build_admin_kind_count(42, Some(2_100), None, NOW);
+    let c = seeded(Statistics::ManyExpiring);
+    for q in [&q.grouped, &q.exceptions] {
+        let (sql, binds) = (&q.sql, values(&q.params));
+        assert_eq!(count_plan_fault(&plan(&c, sql, &binds)), None, "{sql}");
+        assert_eq!(sql.matches("CROSS JOIN").count(), 1, "{sql}");
+        let without = sql.replace("CROSS JOIN", "JOIN");
+        assert!(
+            count_plan_fault(&plan(&c, &without, &binds)).is_some(),
+            "the admin count: this SQLite does not need CROSS JOIN: {sql}"
+        );
+    }
+}
+
+/// `sql` with one thing that fixes its plan taken out, for each: every
+/// `INDEXED BY`, every `CROSS`, and the table `w` that has no statistics.
+fn without_each_part(sql: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for (at, _) in sql.match_indices("INDEXED BY ") {
+        let end = at + "INDEXED BY ".len();
+        let index = sql[end..].split_whitespace().next().unwrap();
+        let without = format!("{}{}", &sql[..at], &sql[end + index.len()..]);
+        out.push((format!("INDEXED BY {index} at {at}"), without));
+    }
+    for (at, _) in sql.match_indices("CROSS JOIN ") {
+        let without = format!("{}{}", &sql[..at], &sql[at + "CROSS ".len()..]);
+        out.push((format!("CROSS JOIN at {at}"), without));
+    }
+    for value in ["?1", "j.value"] {
+        let w = format!("(SELECT {value} AS value) w");
+        if let Some((before, after)) = sql.split_once(&w) {
+            let after = after.trim_start().strip_prefix("CROSS JOIN ").unwrap();
+            let without = format!("{before}{}", after.replacen("w.value", value, 1));
+            out.push((w, without));
+        }
+    }
+    assert!(!out.is_empty());
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -767,6 +1104,34 @@ struct Seen {
     signers: BTreeSet<String>,
     expiring: usize,
     expired: usize,
+    /// Members' deletions refused because the target is an encrypted post's
+    /// original, and those decided otherwise.
+    deletion_sealed: usize,
+    deletion_other: usize,
+    /// Topic roots found under their own id, and under their original's.
+    roots_by_id: usize,
+    roots_by_original: usize,
+}
+
+/// What the member kind-5 gate says of one classified target.
+fn member_verdict(row: &Row) -> Option<&'static str> {
+    let string = |i: usize| match &row[i] {
+        Value::Text(s) => Some(s.clone()),
+        _ => None,
+    };
+    let number = |i: usize| match row[i] {
+        Value::Integer(n) => Some(n as f64),
+        _ => None,
+    };
+    let row = DeletionTargetRow {
+        target: string(0).unwrap(),
+        pubkey: string(1),
+        kind: number(2),
+        tags: string(3),
+        sealed: number(4).unwrap(),
+        tombstoned: number(5).unwrap(),
+    };
+    member_deletion_refusal(&[classify_member_target(&row)], None)
 }
 
 /// The event a row of the companion holds; `None` when its tags are not the
@@ -874,6 +1239,29 @@ fn compare(c: &Connection, ids: &[String], rng: &mut Rng, seen: &mut Seen) {
             &[json(wanted)],
             seen,
         );
+        // Whether a member's deletion is accepted, for each member and target.
+        for signer in SIGNERS {
+            let binds = [json(wanted), text(signer)];
+            let old = OLD_DELETION_TARGETS_CLASSIFY_SQL;
+            for row in same(DELETION_TARGETS_CLASSIFY_SQL, old, &binds, seen) {
+                let verdict = member_verdict(&row);
+                seen.deletion_sealed += usize::from(verdict == Some(DELETE_SEALED_REFUSAL));
+                seen.deletion_other += usize::from(verdict != Some(DELETE_SEALED_REFUSAL));
+            }
+        }
+    }
+    // The stored events' own ids too: a root may be asked for by either.
+    let stored = rows(c, "SELECT id FROM events ORDER BY id LIMIT 5", &[]);
+    for id in ids.iter().map(text).chain(stored.into_iter().flatten()) {
+        for longest in [40, 65_536] {
+            // Uncut: which rows a cut keeps is not said by either wording.
+            let binds = [id.clone(), Value::Integer(-1), Value::Integer(longest)];
+            for row in same(RESOLVE_ROOT_SQL, OLD_RESOLVE_ROOT_SQL, &binds, seen) {
+                let named = row[0] == id;
+                seen.roots_by_id += usize::from(named);
+                seen.roots_by_original += usize::from(!named);
+            }
+        }
     }
     for kind in [40, 42] {
         for (since, until) in [
@@ -1125,6 +1513,10 @@ fn compare_random(databases: usize) {
         seen.refused_for_zk,
         seen.expiring,
         seen.expired,
+        seen.deletion_sealed,
+        seen.deletion_other,
+        seen.roots_by_id,
+        seen.roots_by_original,
     ] {
         assert!(n > databases, "{seen:?}");
     }

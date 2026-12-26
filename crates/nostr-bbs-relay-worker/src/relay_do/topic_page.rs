@@ -369,7 +369,7 @@ pub(crate) type Reply = Result<serde_json::Value, Refusal>;
 /// tag whose value is `?1` (the envelopes of that original): `?2` row limit
 /// ([`RESOLVE_LIMIT`]), `?3` longest tags fetched ([`MAX_TAGS_CHARS`];
 /// longer tags come back NULL). A primary-key read and a lookup of a
-/// covering tag index.
+/// covering tag index, fixed as in `SEALED_TARGET_SQL`.
 #[cfg_attr(
     not(any(test, target_arch = "wasm32")),
     allow(dead_code, reason = "SQL is run through D1 only")
@@ -381,8 +381,10 @@ pub(crate) const RESOLVE_ROOT_SQL: &str =
      UNION ALL \
      SELECT r.id AS id, r.created_at AS created_at, r.pubkey AS pubkey, \
             CASE WHEN length(r.tags) <= ?3 THEN r.tags END AS tags \
-     FROM event_tags s CROSS JOIN events r ON r.id = s.event_id \
-     WHERE s.name = 'sealed' AND s.value = ?1 AND r.kind = 42 \
+     FROM (SELECT ?1 AS value) w \
+       CROSS JOIN event_tags s INDEXED BY idx_event_tags_lookup \
+       CROSS JOIN events r INDEXED BY sqlite_autoindex_events_1 \
+     WHERE s.name = 'sealed' AND s.value = w.value AND r.id = s.event_id AND r.kind = 42 \
      LIMIT ?2";
 
 /// What a walk of key `?1` in channel `?2` would visit and fetch, without

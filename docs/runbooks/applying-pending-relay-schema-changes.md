@@ -242,8 +242,17 @@ database was provisioned by the worker, not by `wrangler d1 migrations apply` (t
 
 **Do not run `ANALYZE` or `PRAGMA optimize` on an empty or nearly empty relay database**, for example one just created or not
 yet filled from a backup. SQLite keeps the statistics it takes then, and goes on planning for a tiny database as the relay
-grows: looking up one encrypted post can then read every one. The rule stands until the join order of that lookup is pinned in
-the code. The worker never runs either command. (Added 2026-12-23.)
+grows, so a read can walk a whole table. The lookups of encrypted posts name their indexes and are not affected; other reads
+still rely on the planner. The worker never runs either command. (Added 2026-12-23.)
+
+**Do not drop or rename `idx_event_tags_lookup` or `idx_event_tags_event`.** The lookups of encrypted posts name them, and fail
+if one is missing: replies, reactions and deletions that need the lookup, a moderator's included, are then refused with
+`try again`, and a topic page answers that it is unavailable. Each new isolate logs `schema check: missing index …`. Migration
+`0004` creates both with the table. To check before a deploy (read-only; it lists what is missing, so it must return no row):
+
+```bash
+wrangler d1 execute <RELAY_DB_NAME> --remote --config <RELAY_CONFIG> --file scripts/sql/encrypted-lookup-indexes.sql
+```
 
 ## 5. Deploy
 

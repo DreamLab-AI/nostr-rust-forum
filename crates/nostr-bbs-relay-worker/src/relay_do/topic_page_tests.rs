@@ -2592,7 +2592,7 @@ fn the_memo_hears_of_a_deletion_before_its_ok_and_again_once_the_rows_are_gone()
         .find("Self::send_ok(ws,&event.id,true,\"\")")
         .expect("handle_event answers OK");
     let processed = body
-        .find("self.process_deletion(&event,can_delete_any).await;")
+        .find("self.process_deletion(&event,can_delete_any,&sealed_copies).await;")
         .expect("handle_event processes the deletion");
     let told: Vec<usize> = body
         .match_indices("self.topic_pages.note_deleted(")

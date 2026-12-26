@@ -415,6 +415,51 @@ pub(crate) const SCHEMA_STAMP_WRITE_SQL: &str =
     "INSERT INTO settings (key, value, type, category) VALUES (?1, ?2, 'string', 'system') \
      ON CONFLICT(key) DO UPDATE SET value = excluded.value";
 
+/// The indexes the encrypted-post lookups name (`INDEXED BY`), which migration
+/// 0004 creates with `event_tags` and the schema pass does not.
+pub(crate) const NAMED_INDEXES: [&str; 2] = ["idx_event_tags_lookup", "idx_event_tags_event"];
+
+/// Which of [`NAMED_INDEXES`] exist.
+pub(crate) const NAMED_INDEXES_SQL: &str = "SELECT name FROM sqlite_master WHERE type = 'index' \
+     AND name IN ('idx_event_tags_lookup', 'idx_event_tags_event')";
+
+/// The operator's log line when some of [`NAMED_INDEXES`] are not among
+/// `found`; `None` when all are there.
+pub(crate) fn missing_index_line(found: &[String]) -> Option<String> {
+    let missing: Vec<&str> = NAMED_INDEXES
+        .into_iter()
+        .filter(|name| !found.iter().any(|f| f == name))
+        .collect();
+    (!missing.is_empty()).then(|| {
+        format!(
+            "schema check: missing index {}: replies, reactions and deletions that need an \
+             encrypted post are refused until it is created (migration 0004)",
+            missing.join(", ")
+        )
+    })
+}
+
+/// Log once per isolate, with the schema gate, when a named index is missing.
+async fn check_named_indexes(env: &Env) {
+    #[derive(serde::Deserialize)]
+    struct Row {
+        name: String,
+    }
+    let Ok(db) = env.d1("DB") else {
+        return;
+    };
+    let found = db.prepare(NAMED_INDEXES_SQL).all().await;
+    match found.and_then(|r| r.results::<Row>()) {
+        Ok(rows) => {
+            let names: Vec<String> = rows.into_iter().map(|r| r.name).collect();
+            if let Some(line) = missing_index_line(&names) {
+                console_error!("{line}");
+            }
+        }
+        Err(e) => console_error!("schema check: indexes could not be read: {e}"),
+    }
+}
+
 /// Whether a stored stamp means this build's schema is already in place.
 fn schema_is_current(stored: Option<&str>, expected: &str) -> bool {
     stored == Some(expected)
@@ -517,9 +562,11 @@ async fn schema_gate(env: &Env) -> Vec<String> {
     let flags = SchemaFlags::from_env(env);
     let stamp = schema_stamp(SCHEMA_FINGERPRINT, flags);
     if schema_is_current(stored.as_deref(), &stamp) {
+        check_named_indexes(env).await;
         return Vec::new();
     }
     let failed = ensure_schema(env, flags).await;
+    check_named_indexes(env).await;
     nostr_bbs_rate_limit::ensure_replay_schema(env, "REPLAY_DB").await;
     if failed.is_empty() {
         if let Ok(db) = env.d1("DB") {
@@ -1313,19 +1360,23 @@ pub const IS_DELETED_ADDRESSABLE_SQL: &str = "SELECT \
 ///   join adds at most one row per target.
 ///
 /// The `sealed` probe is served by the covering `idx_event_tags_lookup (name,
-/// value, event_id)` index; the tombstone join by `deleted_events`' key.
+/// value, event_id)` index; the tombstone join by `deleted_events`' key. The
+/// indexes are fixed as in `SEALED_TARGET_SQL`.
 pub const DELETION_TARGETS_CLASSIFY_SQL: &str = "SELECT j.value AS target, \
        e.pubkey AS pubkey, \
        e.kind AS kind, \
        CASE WHEN e.kind = 1059 THEN e.tags END AS tags, \
        CASE WHEN e.id IS NULL THEN EXISTS ( \
-           SELECT 1 FROM event_tags t JOIN events s ON s.id = t.event_id \
-           WHERE t.name = 'sealed' AND t.value = j.value AND s.kind = 42 \
+           SELECT 1 FROM (SELECT j.value AS value) w \
+             CROSS JOIN event_tags t INDEXED BY idx_event_tags_lookup \
+             CROSS JOIN events s INDEXED BY sqlite_autoindex_events_1 \
+           WHERE t.name = 'sealed' AND t.value = w.value AND s.id = t.event_id AND s.kind = 42 \
        ) ELSE 0 END AS sealed, \
        CASE WHEN e.id IS NULL AND d.id IS NOT NULL THEN 1 ELSE 0 END AS tombstoned \
     FROM json_each(?1) j \
-    LEFT JOIN events e ON e.id = j.value \
-    LEFT JOIN deleted_events d ON d.id = j.value AND d.pubkey = ?2 \
+    LEFT JOIN events e INDEXED BY sqlite_autoindex_events_1 ON e.id = j.value \
+    LEFT JOIN deleted_events d INDEXED BY sqlite_autoindex_deleted_events_1 \
+      ON d.id = j.value AND d.pubkey = ?2 \
     WHERE e.id IS NULL OR e.pubkey <> ?2";
 
 /// The stored sealed-original envelopes (ADR-2017) that wrap any of the ids in
@@ -1342,12 +1393,15 @@ pub const DELETION_TARGETS_CLASSIFY_SQL: &str = "SELECT j.value AS target, \
 /// further keeps only rows whose author is an admin, as the ingest gate
 /// requires of every envelope.
 ///
-/// The `+` and the `CROSS JOIN`s choose indexes, not rows (`index_choice_tests`):
-/// without them SQLite may walk every `zk` or `sealed` tag on the relay.
+/// `CROSS JOIN` and `INDEXED BY` choose indexes, not rows, as in
+/// `SEALED_TARGET_SQL`: without them SQLite may walk every post on the relay
+/// (`index_choice_tests`).
 pub const SEALED_ENVELOPES_FOR_SQL: &str = "SELECT DISTINCT s.id AS id, s.pubkey AS pubkey \
     FROM json_each(?1) j \
-    CROSS JOIN event_tags t ON t.name = 'sealed' AND t.value = j.value \
-    CROSS JOIN events s ON s.id = t.event_id AND s.kind = 42 \
+    CROSS JOIN event_tags t INDEXED BY idx_event_tags_lookup \
+      ON t.name = 'sealed' AND t.value = j.value \
+    CROSS JOIN events s INDEXED BY sqlite_autoindex_events_1 \
+      ON s.id = t.event_id AND s.kind = 42 \
     WHERE EXISTS ( \
         SELECT 1 FROM json_each(s.tags) st \
         WHERE json_extract(st.value, '$[0]') = 'sealed' \
@@ -1356,7 +1410,8 @@ pub const SEALED_ENVELOPES_FOR_SQL: &str = "SELECT DISTINCT s.id AS id, s.pubkey
           AND json_extract(st.value, '$[2]') <> '' \
           AND json_extract(st.value, '$[2]') NOT GLOB '*[^0-9]*' \
     ) \
-    AND EXISTS (SELECT 1 FROM event_tags z WHERE z.event_id = s.id AND +z.name = 'zk')";
+    AND EXISTS (SELECT 1 FROM event_tags z INDEXED BY idx_event_tags_event \
+                WHERE z.event_id = s.id AND z.name = 'zk')";
 
 /// Delete one sealed envelope row (`?1`), and only while it is still kind 42.
 pub const SEALED_ENVELOPE_DELETE_SQL: &str = "DELETE FROM events WHERE id = ?1 AND kind = 42";

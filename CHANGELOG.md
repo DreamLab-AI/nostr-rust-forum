@@ -7,6 +7,17 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 
 ## [Unreleased]
 
+- **The encrypted-post lookups no longer depend on planner statistics**, `nostr-bbs-relay-worker`. Results are unchanged. No
+  schema change.
+  - Statistics taken on a nearly empty relay could make SQLite read every post to find one. Each lookup by an original id
+    (a reply or reaction, a member's or moderator's deletion, a topic's root) now names its indexes and their order.
+  - Behaviour change: a moderator's deletion is refused, and can be tried again, when the relay cannot look up the encrypted
+    copies of what it names. Before, it was accepted and the encrypted copy could stay.
+  - For operators, before deploying: these lookups need `idx_event_tags_lookup` and `idx_event_tags_event`, which migration
+    `0004` creates with the table. `scripts/sql/encrypted-lookup-indexes.sql` is a read-only check. The relay logs a line when
+    one is missing.
+  - The rule not to run `ANALYZE` or `PRAGMA optimize` on an empty or nearly empty relay database has no end: other reads
+    still rely on the planner. The entry for 1.0.0-beta.27 said otherwise and is corrected.
 - **Every kanban board has a Backlog column**, `nostr-bbs-client-core`, both clients. The clients show one, first, on a board
   that declares none, so boards that exist need no change; a Backlog the owner declared stays where it is. Boards made in
   the forum client declare it. A new card starts in the first column that is neither the Backlog nor approval-gated,
@@ -109,8 +120,8 @@ listed in ADR-2039, "Changes since the build". Deploy the relay before the clien
     the figure came out too low. Below that the count is as before.
   - When more than 10,000 unexpired ones remain, the answer carries NIP-45's optional `approximate` key; the count is
     then a lower bound, and the same each time.
-  - For operators: until the join order of the single encrypted-post lookup is pinned, do not run `ANALYZE` or
-    `PRAGMA optimize` on an empty or nearly empty relay database. The schema runbook says why.
+  - For operators: do not run `ANALYZE` or `PRAGMA optimize` on an empty or nearly empty relay database. The schema runbook
+    says why. (Corrected after the release: the rule has no end condition.)
 - **With a signing extension, the zone-key sync asks for nothing by itself**, `nostr-bbs-client-core` (both clients). No relay
   or schema change; members whose key the page holds see no change.
   - A message is opened once for the message list, the key sync and the check at sign-out (`dm::opening`). Before, the sync

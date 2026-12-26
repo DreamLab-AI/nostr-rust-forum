@@ -1928,6 +1928,28 @@ impl NostrRelayDO {
             return;
         }
 
+        // NIP-09: admins and TL3+ (Trusted) may delete anyone's events, the
+        // moderation privilege the member kind-5 gate above leaves to them. The
+        // encrypted copies of what they name are looked up before anything is
+        // stored: were the lookup to fail afterwards, the deletion would look
+        // done while the copy stayed.
+        let can_delete_any = event.kind == 5
+            && (is_admin
+                || trust::get_trust_level(&principal, &self.env).await >= TrustLevel::Trusted);
+        let sealed_copies = if can_delete_any {
+            match sealed_copies_or_refusal(self.sealed_copies(&event).await.inspect_err(|e| {
+                console_error!("kind-5 gate: encrypted copy lookup failed: {e}");
+            })) {
+                Ok(found) => found,
+                Err(reason) => {
+                    Self::send_ok(ws, &event.id, false, reason);
+                    return;
+                }
+            }
+        } else {
+            Vec::new()
+        };
+
         // Kanban approval columns: a non-admin card version that enters an
         // approval column must follow a stored, admin-approved, unspent request
         // (see `kanban_gate.rs`). `warn` (default) logs and admits; `enforce`
@@ -2157,14 +2179,10 @@ impl NostrRelayDO {
             self.note_write_activity(&principal).await;
 
             // NIP-09: Process deletion events. Same-author targets always
-            // delete; admins and TL3+ (Trusted) may delete anyone's events —
-            // the moderation privilege the earlier kind-5 gate admits. The
-            // flag is re-derived here because `trust_level` is scoped to the
-            // non-admin gating block above (admins skip it entirely).
+            // delete; whoever `can_delete_any` may delete anyone's events.
             if event.kind == 5 {
-                let can_delete_any = is_admin
-                    || trust::get_trust_level(&principal, &self.env).await >= TrustLevel::Trusted;
-                self.process_deletion(&event, can_delete_any).await;
+                self.process_deletion(&event, can_delete_any, &sealed_copies)
+                    .await;
                 // ADR-2039: the rows are gone now. A topic walked between
                 // the OK and this point may still list them: drop it, and
                 // stop any walk still in flight from being remembered.
@@ -2971,20 +2989,27 @@ pub(crate) const TARGET_BY_ID_SQL: &str =
 /// envelopes from current admins alone, and moderator deletion of envelopes
 /// still requires a current admin author.
 ///
-/// `+z.name` keeps the `zk` check on the envelope's own tags
-/// (`idx_event_tags_event`); a bare `z.name` lets SQLite walk every `zk` tag.
+/// `CROSS JOIN` fixes the order of the tables and `INDEXED BY` the index each is
+/// read through, so the cost is that of the posts found whatever the planner's
+/// statistics say: taken on a nearly empty relay, they have SQLite walk every
+/// post (`index_choice_tests`). `w` is a table without statistics, which keeps
+/// SQLite from first reading every post into a Bloom filter. The indexes named
+/// come with the tables themselves (migrations 0004 and 0009).
 pub(crate) const SEALED_TARGET_SQL: &str =
     "SELECT s.id AS id, s.pubkey AS pubkey, s.created_at AS created_at, \
      s.kind AS kind, s.tags AS tags, s.content AS content, s.sig AS sig \
-     FROM event_tags t JOIN events s ON s.id = t.event_id AND s.kind = 42 \
-     WHERE t.name = 'sealed' AND t.value = ?1 \
+     FROM (SELECT ?1 AS value) w \
+       CROSS JOIN event_tags t INDEXED BY idx_event_tags_lookup \
+       CROSS JOIN events s INDEXED BY sqlite_autoindex_events_1 \
+     WHERE t.name = 'sealed' AND t.value = w.value AND s.id = t.event_id AND s.kind = 42 \
        AND EXISTS (SELECT 1 FROM json_each(s.tags) st \
                    WHERE json_extract(st.value, '$[0]') = 'sealed' \
                      AND json_extract(st.value, '$[1]') = ?1 \
                      AND json_type(st.value, '$[2]') = 'text' \
                      AND json_extract(st.value, '$[2]') <> '' \
                      AND json_extract(st.value, '$[2]') NOT GLOB '*[^0-9]*') \
-       AND EXISTS (SELECT 1 FROM event_tags z WHERE z.event_id = s.id AND +z.name = 'zk') \
+       AND EXISTS (SELECT 1 FROM event_tags z INDEXED BY idx_event_tags_event \
+                   WHERE z.event_id = s.id AND z.name = 'zk') \
        AND (s.pubkey IN (SELECT pubkey FROM whitelist WHERE is_admin = 1) \
             OR s.pubkey IN (SELECT a.old_pubkey FROM pubkey_aliases a \
                             WHERE a.new_pubkey IN (SELECT pubkey FROM whitelist WHERE is_admin = 1)) \
@@ -3530,7 +3555,10 @@ impl NostrRelayDO {
             .map_err(|_| U)?
             .all()
             .await
-            .map_err(|_| U)?
+            .map_err(|e| {
+                console_error!("encrypted post lookup failed: {e}");
+                U
+            })?
             .results()
             .map_err(|_| U)?;
         let found: Vec<NostrEvent> = sealed
@@ -4565,6 +4593,21 @@ pub(crate) fn admin_envelopes<'a>(rows: &'a [(String, String)], admins: &[&str])
         .collect()
 }
 
+/// What a moderator's deletion goes on with: the encrypted copies found, or the
+/// refusal the moderator reads when the lookup failed.
+pub(crate) fn sealed_copies_or_refusal(
+    looked_up: std::result::Result<Vec<SealedCopy>, String>,
+) -> std::result::Result<Vec<SealedCopy>, &'static str> {
+    looked_up.map_err(|_| DELETE_LOOKUP_REFUSAL)
+}
+
+/// A row of [`crate::SEALED_ENVELOPES_FOR_SQL`]: an envelope and its author.
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+pub(crate) struct SealedCopy {
+    pub(crate) id: String,
+    pub(crate) pubkey: String,
+}
+
 #[cfg(test)]
 mod member_deletion_gate_tests {
     use super::*;
@@ -4858,42 +4901,14 @@ impl NostrRelayDO {
     /// migrator has since lost admin standing therefore also stays, which is
     /// the pre-existing client-side-only outcome, not a wider deletion.
     ///
-    /// Fail-open: a failed lookup or statement only leaves the envelope in
-    /// place, exactly as before this existed; it never stops the rest of the
-    /// moderator's deletion.
-    async fn delete_sealed_envelopes(&self, db: &D1Database, target_ids: &[&str], now: u64) {
-        let mut originals: Vec<String> = Vec::new();
-        for id in target_ids {
-            let id = id.to_ascii_lowercase();
-            if is_canonical_event_id(&id) && !originals.contains(&id) {
-                originals.push(id);
-            }
-        }
-        if originals.is_empty() {
-            return;
-        }
-        let Ok(ids) = serde_json::to_string(&originals) else {
-            return;
-        };
-        #[derive(serde::Deserialize)]
-        struct EnvelopeRow {
-            id: String,
-            pubkey: String,
-        }
-        let Ok(stmt) = db
-            .prepare(crate::SEALED_ENVELOPES_FOR_SQL)
-            .bind(&[JsValue::from_str(&ids)])
-        else {
-            return;
-        };
-        let envelopes = match stmt.all().await.map(|r| r.results::<EnvelopeRow>()) {
-            Ok(Ok(rows)) => rows,
-            Ok(Err(e)) | Err(e) => {
-                console_error!("kind-5: sealed envelope lookup failed: {e}");
-                return;
-            }
-        };
-        let rows: Vec<(String, String)> = envelopes.into_iter().map(|e| (e.id, e.pubkey)).collect();
+    /// `copies` were found before the kind-5 was stored
+    /// ([`Self::sealed_copies`]); a failed statement here leaves that envelope
+    /// in place and never stops the rest of the moderator's deletion.
+    async fn delete_sealed_envelopes(&self, db: &D1Database, copies: &[SealedCopy], now: u64) {
+        let rows: Vec<(String, String)> = copies
+            .iter()
+            .map(|c| (c.id.clone(), c.pubkey.clone()))
+            .collect();
         // One admin check per distinct author (normally the single migrator),
         // through the cache the ingest gate already uses.
         let mut admins: Vec<&str> = Vec::new();
@@ -4925,6 +4940,36 @@ impl NostrRelayDO {
                 }
             }
         }
+    }
+
+    /// The stored envelopes that wrap an original this kind-5 names, or why
+    /// they could not be looked up.
+    async fn sealed_copies(
+        &self,
+        event: &NostrEvent,
+    ) -> std::result::Result<Vec<SealedCopy>, String> {
+        let mut originals: Vec<String> = Vec::new();
+        for tag in event.tags.iter().filter(|t| t.len() >= 2 && t[0] == "e") {
+            let id = tag[1].to_ascii_lowercase();
+            if is_canonical_event_id(&id) && !originals.contains(&id) {
+                originals.push(id);
+            }
+        }
+        if originals.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ids = serde_json::to_string(&originals).map_err(|e| e.to_string())?;
+        self.env
+            .d1("DB")
+            .map_err(|e| e.to_string())?
+            .prepare(crate::SEALED_ENVELOPES_FOR_SQL)
+            .bind(&[JsValue::from_str(&ids)])
+            .map_err(|e| e.to_string())?
+            .all()
+            .await
+            .map_err(|e| e.to_string())?
+            .results()
+            .map_err(|e| e.to_string())
     }
 
     /// Whether `event` is covered by a NIP-09 tombstone. Regular events are
@@ -4967,7 +5012,12 @@ impl NostrRelayDO {
     /// gate) — anyone's, including the sealed envelopes that wrap a named
     /// original. Without the flag the SQL keeps the author constraint, so a
     /// gate regression can never widen deletion via this path alone.
-    pub(crate) async fn process_deletion(&self, deletion_event: &NostrEvent, can_delete_any: bool) {
+    pub(crate) async fn process_deletion(
+        &self,
+        deletion_event: &NostrEvent,
+        can_delete_any: bool,
+        sealed_copies: &[SealedCopy],
+    ) {
         let db = match self.env.d1("DB") {
             Ok(db) => db,
             Err(_) => return,
@@ -5097,7 +5147,7 @@ impl NostrRelayDO {
         // as the relay cannot read the original's author), and this branch is
         // moderator-only besides.
         if can_delete_any {
-            self.delete_sealed_envelopes(&db, &target_ids, now).await;
+            self.delete_sealed_envelopes(&db, sealed_copies, now).await;
         }
 
         // Collect "a" tags (parameterized replaceable targets: "kind:pubkey:d-tag")
