@@ -16,7 +16,9 @@ fn is_backlog(column: &BoardColumn) -> bool {
 }
 
 /// `board` with a Backlog as its first column. A board that declares one of its
-/// own, by id or by name, is left as its owner made it.
+/// own, by id or by name, is left as its owner made it. An owner who declares one
+/// later should give it the id [`BACKLOG_ID`]: cards already moved to the Backlog
+/// carry that id, and no column shows them under another.
 pub fn with_backlog(mut board: KanbanBoard) -> KanbanBoard {
     if !board.columns.iter().any(is_backlog) {
         let backlog = BoardColumn {
@@ -29,12 +31,13 @@ pub fn with_backlog(mut board: KanbanBoard) -> KanbanBoard {
     board
 }
 
-/// The column a new card starts in: the first that is not the Backlog.
+/// The column a new card starts in: the first that is neither the Backlog nor
+/// approval-gated. A board with no such column takes it in its first.
 pub fn new_card_column(board: &KanbanBoard) -> String {
     board
         .columns
         .iter()
-        .find(|c| !is_backlog(c))
+        .find(|c| !is_backlog(c) && !board.column_needs_approval(&c.id))
         .or_else(|| board.columns.first())
         .map(|c| c.id.clone())
         .unwrap_or_else(|| "todo".to_string())
@@ -87,6 +90,14 @@ mod tests {
             assert_eq!(with_backlog(declared.clone()), declared);
             assert_eq!(new_card_column(&declared), "todo");
         }
+    }
+
+    #[test]
+    fn a_new_card_does_not_start_in_a_gated_column() {
+        let gated = board(&[("backlog", "Backlog"), ("done", "Done")]);
+        assert_eq!(new_card_column(&gated), "backlog");
+        let later = board(&[("done", "Done"), ("todo", "To do")]);
+        assert_eq!(new_card_column(&later), "todo");
     }
 
     #[test]

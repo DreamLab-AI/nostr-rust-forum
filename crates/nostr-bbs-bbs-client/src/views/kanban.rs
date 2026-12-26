@@ -588,6 +588,15 @@ mod tests {
     }
 
     #[test]
+    fn the_page_shows_the_backlog() {
+        let page = include_str!("kanban.rs");
+        let page = &page[..page.find("#[cfg(test)]").unwrap()];
+        for part in [".map(with_backlog)", ".map(new_card_column)"] {
+            assert_eq!(page.matches(part).count(), 1, "{part}");
+        }
+    }
+
+    #[test]
     fn an_agent_is_named_by_a_hex_key() {
         assert!(is_agent_key(&"ab".repeat(32)));
         for key in ["", "ab", &"AB".repeat(32), &"zz".repeat(32)] {

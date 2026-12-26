@@ -7,9 +7,11 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 
 ## [Unreleased]
 
-- **Every kanban board has a Backlog column**, `nostr-bbs-client-core`, both clients. It comes first, and needs no change to
-  boards that exist: the clients show it on a board that declares none, and new boards declare it. New cards still start in
-  the first working column (To do). A client from before this change does not show the cards in the Backlog of an older board.
+- **Every kanban board has a Backlog column**, `nostr-bbs-client-core`, both clients. The clients show one, first, on a board
+  that declares none, so boards that exist need no change; a Backlog the owner declared stays where it is. Boards made in
+  the forum client declare it. A new card starts in the first column that is neither the Backlog nor approval-gated,
+  usually To do; on a board that already declared a Backlog first, it started in the Backlog before. A client from before
+  this change does not show the cards in the Backlog of a board that declares none.
 - **The new-card and new-board forms open at the top of the board page** in the forum client, not below the columns.
 - **The workspace command box in the BBS starts empty after a window key (`T0` to `T5`)**, `nostr-bbs-client-core`, as it does
   after a confirmed window switch. The other keys leave the line as it is.

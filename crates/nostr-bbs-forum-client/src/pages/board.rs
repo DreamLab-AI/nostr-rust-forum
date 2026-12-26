@@ -1899,6 +1899,19 @@ mod tests {
         assert!(!signs_as_admin(true, None, "ab12"));
     }
 
+    #[test]
+    fn the_page_shows_and_declares_the_backlog() {
+        let page = include_str!("board.rs");
+        let page = &page[..page.find("#[cfg(test)]").unwrap()];
+        for part in [
+            ".map(with_backlog)",
+            "(BACKLOG_ID.to_string(), BACKLOG_NAME.to_string())",
+            "new_card_column(&board)",
+        ] {
+            assert_eq!(page.matches(part).count(), 1, "{part}");
+        }
+    }
+
     /// The forms open where the buttons are, not below a long board.
     #[test]
     fn the_forms_stand_above_the_columns() {
