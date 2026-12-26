@@ -322,7 +322,7 @@ mod tests {
         static VTAB: RawWakerVTable = RawWakerVTable::new(noop_clone, noop, noop, noop);
         let waker = unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VTAB)) };
         let mut cx = Context::from_waker(&waker);
-        let mut pinned = Box::pin(f);
+        let mut pinned = std::pin::pin!(f);
         const MAX_SPINS: usize = 64;
         for _ in 0..MAX_SPINS {
             match pinned.as_mut().poll(&mut cx) {
