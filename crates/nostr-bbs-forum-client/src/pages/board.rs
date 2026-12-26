@@ -42,6 +42,7 @@ use crate::components::member_picker::{member_key_hint_tracked, MemberName, Memb
 use crate::components::toast::{use_toasts, ToastStore, ToastVariant};
 use crate::relay::{ConnectionState, Filter, RelayConnection};
 use crate::stores::kanban_ask::{ask_to_move, newest_version};
+use crate::stores::kanban_backlog::{new_card_column, with_backlog, BACKLOG_ID, BACKLOG_NAME};
 use crate::stores::kanban_cases::{shown_move, ShownMove};
 use crate::stores::unanswered::{asked, Waiting};
 use crate::stores::zone_access::use_zone_access;
@@ -480,6 +481,7 @@ pub fn BoardPage() -> impl IntoView {
             .get()
             .iter()
             .filter_map(KanbanBoard::from_event)
+            .map(with_backlog)
             .collect();
         list.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
         list
@@ -595,6 +597,54 @@ pub fn BoardPage() -> impl IntoView {
                             </Show>
                         </div>
                     </div>
+
+                    // The forms stand above the columns: below a long
+                    // board they would open out of sight.
+                    // They keep to the right, under the buttons, clear of the
+                    // subscribed-topics panel that lies over the left edge.
+                    //
+                    // Create board form
+                    <Show when=move || show_create_board.get()>
+                        {move || {
+                            zone_id
+                                .get()
+                                .map(|zid| {
+                                    view! {
+                                        <CreateBoardForm
+                                            zone_id=zid
+                                            on_close=Callback::new(move |()| {
+                                                show_create_board.set(false)
+                                            })
+                                            on_created=Callback::new(move |()| {
+                                                // Guide straight into card
+                                                // creation: the + Card form
+                                                // mounts as soon as the new
+                                                // board arrives from the relay.
+                                                show_create_card.set(true)
+                                            })
+                                        />
+                                    }
+                                })
+                        }}
+                    </Show>
+
+                    // Create card form
+                    <Show when=move || show_create_card.get()>
+                        {move || {
+                            active_board
+                                .get()
+                                .map(|board| {
+                                    view! {
+                                        <CreateCardForm
+                                            board=board
+                                            on_close=Callback::new(move |()| {
+                                                show_create_card.set(false)
+                                            })
+                                        />
+                                    }
+                                })
+                        }}
+                    </Show>
 
                     <Show when=move || loading.get()>
                         <div class="glass-card p-6 animate-pulse">
@@ -754,49 +804,6 @@ pub fn BoardPage() -> impl IntoView {
                                     .into_any()
                             }}
                         </div>
-                    </Show>
-
-                    // Create board form
-                    <Show when=move || show_create_board.get()>
-                        {move || {
-                            zone_id
-                                .get()
-                                .map(|zid| {
-                                    view! {
-                                        <CreateBoardForm
-                                            zone_id=zid
-                                            on_close=Callback::new(move |()| {
-                                                show_create_board.set(false)
-                                            })
-                                            on_created=Callback::new(move |()| {
-                                                // Guide straight into card
-                                                // creation: the + Card form
-                                                // mounts as soon as the new
-                                                // board arrives from the relay.
-                                                show_create_card.set(true)
-                                            })
-                                        />
-                                    }
-                                })
-                        }}
-                    </Show>
-
-                    // Create card form
-                    <Show when=move || show_create_card.get()>
-                        {move || {
-                            active_board
-                                .get()
-                                .map(|board| {
-                                    view! {
-                                        <CreateCardForm
-                                            board=board
-                                            on_close=Callback::new(move |()| {
-                                                show_create_card.set(false)
-                                            })
-                                        />
-                                    }
-                                })
-                        }}
                     </Show>
                 </Show>
             </div>
@@ -1587,6 +1594,7 @@ fn CreateBoardForm(
         let relay = relay.clone();
         wasm_bindgen_futures::spawn_local(async move {
             let columns = vec![
+                (BACKLOG_ID.to_string(), BACKLOG_NAME.to_string()),
                 ("todo".to_string(), "To do".to_string()),
                 ("doing".to_string(), "Doing".to_string()),
                 ("done".to_string(), "Done".to_string()),
@@ -1622,7 +1630,7 @@ fn CreateBoardForm(
     };
 
     view! {
-        <div class="glass-card p-5 mt-4 space-y-3 max-w-md">
+        <div class="glass-card p-5 mb-6 ml-auto space-y-3 max-w-md">
             <h3 class="text-lg font-semibold text-white">"New board"</h3>
             <input
                 type="text"
@@ -1641,7 +1649,7 @@ fn CreateBoardForm(
                 "\"Done\" requires admin approval (decision broker)"
             </label>
             <p class="text-xs text-gray-500">
-                "This names the BOARD, not a task. It starts with To do / Doing / Done columns; the card form opens right after so you can add your first task."
+                "This names the BOARD, not a task. It starts with Backlog / To do / Doing / Done columns; the card form opens right after so you can add your first task."
             </p>
             <div class="flex gap-2">
                 <button
@@ -1674,11 +1682,7 @@ fn CreateCardForm(board: KanbanBoard, on_close: Callback<()>) -> impl IntoView {
     let description = RwSignal::new(String::new());
     let due_input = RwSignal::new(String::new());
 
-    let first_col = board
-        .columns
-        .first()
-        .map(|c| c.id.clone())
-        .unwrap_or_else(|| "todo".to_string());
+    let first_col = new_card_column(&board);
     let board_coord = board.coord();
     let zone = board.zone.clone();
 
@@ -1732,7 +1736,7 @@ fn CreateCardForm(board: KanbanBoard, on_close: Callback<()>) -> impl IntoView {
     };
 
     view! {
-        <div class="glass-card p-5 mt-4 space-y-3 max-w-md">
+        <div class="glass-card p-5 mb-6 ml-auto space-y-3 max-w-md">
             <h3 class="text-lg font-semibold text-white">"New card"</h3>
             <input
                 type="text"
@@ -1895,6 +1899,29 @@ mod tests {
         assert!(!signs_as_admin(true, Some("ab12"), "device-key"));
         assert!(!signs_as_admin(false, Some("ab12"), "ab12"));
         assert!(!signs_as_admin(true, None, "ab12"));
+    }
+
+    #[test]
+    fn the_page_shows_and_declares_the_backlog() {
+        let page = include_str!("board.rs");
+        let page = &page[..page.find("#[cfg(test)]").unwrap()];
+        for part in [
+            ".map(with_backlog)",
+            "(BACKLOG_ID.to_string(), BACKLOG_NAME.to_string())",
+            "new_card_column(&board)",
+        ] {
+            assert_eq!(page.matches(part).count(), 1, "{part}");
+        }
+    }
+
+    /// The forms open where the buttons are, not below a long board.
+    #[test]
+    fn the_forms_stand_above_the_columns() {
+        let page = include_str!("board.rs");
+        let columns = page.find("active_cards.get()").unwrap();
+        for form in ["<CreateBoardForm", "<CreateCardForm"] {
+            assert!(page.find(form).unwrap() < columns, "{form}");
+        }
     }
 
     /// The page needs a browser: hold that a kanban request is shown by its card,
