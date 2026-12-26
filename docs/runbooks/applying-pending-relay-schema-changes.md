@@ -246,13 +246,48 @@ grows, so a read can walk a whole table. The lookups of encrypted posts name the
 still rely on the planner. The worker never runs either command. (Added 2026-12-23.)
 
 **Do not drop or rename `idx_event_tags_lookup` or `idx_event_tags_event`.** The lookups of encrypted posts name them, and fail
-if one is missing: replies, reactions and deletions that need the lookup, a moderator's included, are then refused with
-`try again`, and a topic page answers that it is unavailable. Each new isolate logs `schema check: missing index …`. Migration
-`0004` creates both with the table. To check before a deploy (read-only; it lists what is missing, so it must return no row):
+if one is missing. Nothing is then let through unchecked, but much is refused, some of it about ordinary posts:
+
+- every deletion that names a post by its id, a member's of their own post included;
+- a reply, edit, reaction, comment or report about an encrypted post, or about one the relay does not have, whoever sends it;
+- every topic page.
+
+The refusals say `try again`. Stored reactions, comments and reports on encrypted posts are shown to their authors and admins
+only. With `idx_event_tags_event` alone missing, members' deletions and topic pages still work. Each new isolate logs
+`schema check: missing index …` with the statement that puts it back.
+
+Check before a deploy. The query is read-only and looks at the names only:
 
 ```bash
-wrangler d1 execute <RELAY_DB_NAME> --remote --config <RELAY_CONFIG> --file scripts/sql/encrypted-lookup-indexes.sql
+wrangler d1 execute <RELAY_DB_NAME> --remote --config <RELAY_CONFIG> --command "SELECT name FROM sqlite_master WHERE type = 'index' AND name IN ('idx_event_tags_lookup', 'idx_event_tags_event') ORDER BY name;"
 ```
+
+Both names must be printed. In a terminal:
+
+```text
+┌───────────────────────┐
+│ name                  │
+├───────────────────────┤
+│ idx_event_tags_event  │
+├───────────────────────┤
+│ idx_event_tags_lookup │
+└───────────────────────┘
+```
+
+Piped, or with `--json`, `results` is `[{"name": "idx_event_tags_event"}, {"name": "idx_event_tags_lookup"}]`. One name, or no table
+at all, means an index is missing: do not deploy. Do not use `--file` for this: with `--remote` it prints totals only, so a
+missing index looks like a pass, and it makes the database unavailable while it runs. (Read in the source of wrangler 4.176.2
+and 3.114.17.)
+
+To put a missing index back, run its statement with `--command` in the same way; an index that is there is left as it is:
+
+```sql
+CREATE INDEX IF NOT EXISTS idx_event_tags_lookup ON event_tags(name, value, event_id);
+CREATE INDEX IF NOT EXISTS idx_event_tags_event  ON event_tags(event_id);
+```
+
+Never run `0004_event_tags.sql` for this. On a relay in use it sets the time of every stored tag to 0, so reads ordered by time
+put older posts last, and it brings back the old trigger described above.
 
 ## 5. Deploy
 

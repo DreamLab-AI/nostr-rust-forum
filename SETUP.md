@@ -93,8 +93,8 @@ CREATE INDEX IF NOT EXISTS idx_challenges_created ON challenges(created_at);
 Initialize the relay database schema:
 
 The relay database schema is checked in as a migration. The relay worker also
-creates these tables, and adds any missing column, at startup, so this step only
-matters if you want them before the first request:
+creates these tables, and adds any missing column, at startup, but the tag table
+below needs `events` first:
 
 ```bash
 wrangler d1 execute nostr-bbs-relay --file crates/nostr-bbs-relay-worker/migrations/0009_events.sql
@@ -105,12 +105,20 @@ every save. A table created from an older version of this guide has only the
 first seven columns; add the rest with the two `ALTER TABLE` statements in the
 migration's header.
 
-The worker does not create the tag table or its first two indexes. Create them,
-or tag filters, replies and reactions do not work:
+The worker does not create the tag table or its first two indexes. Without them
+tag filters, replies and reactions do not work. Create them after `0009` above
+(which this file needs) and before the relay's first request:
 
 ```bash
 wrangler d1 execute nostr-bbs-relay --file crates/nostr-bbs-relay-worker/migrations/0004_event_tags.sql
 ```
+
+Add `--remote` to every `wrangler d1 execute` in this guide when you set up the
+deployed database: without it wrangler works on a local copy.
+
+Run it on a new database only. On a relay in use it resets the time of every
+stored tag and brings back an old trigger. If only an index is missing there,
+see `docs/runbooks/applying-pending-relay-schema-changes.md`, section 4.
 
 Do not run `ANALYZE` or `PRAGMA optimize` on the empty or nearly empty relay
 database, although Cloudflare suggests the second after creating an index

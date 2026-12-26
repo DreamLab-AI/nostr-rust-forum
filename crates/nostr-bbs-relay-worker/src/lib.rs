@@ -415,26 +415,40 @@ pub(crate) const SCHEMA_STAMP_WRITE_SQL: &str =
     "INSERT INTO settings (key, value, type, category) VALUES (?1, ?2, 'string', 'system') \
      ON CONFLICT(key) DO UPDATE SET value = excluded.value";
 
-/// The indexes the encrypted-post lookups name (`INDEXED BY`), which migration
-/// 0004 creates with `event_tags` and the schema pass does not.
-pub(crate) const NAMED_INDEXES: [&str; 2] = ["idx_event_tags_lookup", "idx_event_tags_event"];
+/// The indexes the encrypted-post lookups name (`INDEXED BY`), each with the
+/// statement that puts it back. The schema pass does not create them: migration
+/// 0004 does, with `event_tags`, and its statements are copied here. The file
+/// itself is not a repair: on a relay in use it resets every tag's time and
+/// brings back an old trigger (`schema_replay_tests`).
+pub(crate) const NAMED_INDEXES: [(&str, &str); 2] = [
+    (
+        "idx_event_tags_lookup",
+        "CREATE INDEX IF NOT EXISTS idx_event_tags_lookup ON event_tags(name, value, event_id);",
+    ),
+    (
+        "idx_event_tags_event",
+        "CREATE INDEX IF NOT EXISTS idx_event_tags_event  ON event_tags(event_id);",
+    ),
+];
 
-/// Which of [`NAMED_INDEXES`] exist.
+/// Which of [`NAMED_INDEXES`] exist. The operator's check before a deploy too:
+/// the schema runbook gives this text.
 pub(crate) const NAMED_INDEXES_SQL: &str = "SELECT name FROM sqlite_master WHERE type = 'index' \
-     AND name IN ('idx_event_tags_lookup', 'idx_event_tags_event')";
+     AND name IN ('idx_event_tags_lookup', 'idx_event_tags_event') ORDER BY name;";
 
 /// The operator's log line when some of [`NAMED_INDEXES`] are not among
 /// `found`; `None` when all are there.
 pub(crate) fn missing_index_line(found: &[String]) -> Option<String> {
-    let missing: Vec<&str> = NAMED_INDEXES
+    let (missing, repair): (Vec<&str>, Vec<&str>) = NAMED_INDEXES
         .into_iter()
-        .filter(|name| !found.iter().any(|f| f == name))
-        .collect();
+        .filter(|(name, _)| !found.iter().any(|f| f == name))
+        .unzip();
     (!missing.is_empty()).then(|| {
         format!(
-            "schema check: missing index {}: replies, reactions and deletions that need an \
-             encrypted post are refused until it is created (migration 0004)",
-            missing.join(", ")
+            "schema check: missing index {}: posts, deletions and topic pages that need it are \
+             refused until it is created. Run: {}",
+            missing.join(", "),
+            repair.join(" ")
         )
     })
 }

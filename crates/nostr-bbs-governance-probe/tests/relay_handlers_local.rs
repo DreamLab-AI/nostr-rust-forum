@@ -1041,9 +1041,17 @@ fn sealed_original() -> String {
     std::env::var("RELAY_SEALED_ORIGINAL").unwrap()
 }
 
+/// A readable reaction, comment or report on `target`.
+fn about(who: &Identity, kind: u64, target: &str) -> NostrEvent {
+    let author = "a".repeat(64);
+    let tags: &[&[&str]] = &[&["e", target], &["p", &author, "spam"]];
+    signed(who, kind, now_secs(), tags, "+")
+}
+
 /// The script dropped the indexes the encrypted-post lookups name. Whoever
-/// deletes or reacts is told that it failed: a moderator's deletion that was
-/// accepted would leave the encrypted copy behind.
+/// deletes, reacts, comments or reports is told to try again, admins included:
+/// an accepted deletion would leave the encrypted copy behind, and an accepted
+/// comment would be readable text about an encrypted post.
 #[test]
 #[ignore = "needs a local relay: scripts/tests/relay-handlers-local-relay.sh"]
 fn what_needs_an_encrypted_post_is_refused_while_an_index_is_missing() {
@@ -1057,16 +1065,19 @@ fn what_needs_an_encrypted_post_is_refused_while_an_index_is_missing() {
             let deletion = signed(who, 5, now_secs(), &[&["e", &original]], "");
             let answer = session.publish(&deletion, who).await.unwrap();
             refused(&answer, "could not check deletion targets, try again");
+            // Twice: the second answer comes from the relay's memo.
+            for kind in [7, 1111, 1984, 7, 1111, 1984] {
+                let answer = session.publish(&about(who, kind, &original), who).await;
+                let why = "could not check the referenced event, try again";
+                refused(&answer.unwrap(), why);
+            }
         }
-        let mut session = RelaySession::connect(&url, &writer).await.unwrap();
-        let reaction = signed(&writer, 7, now_secs(), &[&["e", &original]], "+");
-        let answer = session.publish(&reaction, &writer).await.unwrap();
-        assert!(!answer.accepted, "{answer:?}");
     });
 }
 
-/// With the indexes back the same deletion is accepted; the script then looks
-/// for the encrypted copy.
+/// With the indexes back the encrypted post is found: an admin's readable
+/// comment on it is refused for what it is, a reaction is accepted, and so is
+/// the deletion; the script then looks for the encrypted copy.
 #[test]
 #[ignore = "needs a local relay: scripts/tests/relay-handlers-local-relay.sh"]
 fn a_moderators_deletion_of_an_encrypted_post_is_accepted() {
@@ -1075,6 +1086,11 @@ fn a_moderators_deletion_of_an_encrypted_post_is_accepted() {
     let original = sealed_original();
     on_one_thread(async {
         let mut session = RelaySession::connect(&url, &admin).await.unwrap();
+        let comment = about(&admin, 1111, &original);
+        let answer = session.publish(&comment, &admin).await.unwrap();
+        refused(&answer, "encrypted zone requires zone-key ciphertext");
+        let reaction = about(&admin, 7, &original);
+        accepted(&session.publish(&reaction, &admin).await.unwrap());
         let deletion = signed(&admin, 5, now_secs(), &[&["e", &original]], "");
         accepted(&session.publish(&deletion, &admin).await.unwrap());
     });

@@ -20,7 +20,7 @@ use wasm_bindgen::JsValue;
 
 use super::nip_handlers::{
     is_reference_kind, parse_trusted_sealers, reference_targets, stored_target_channel,
-    MAX_REFERENCE_TARGETS,
+    TargetLookupError, MAX_REFERENCE_TARGETS,
 };
 use super::read_cache::TtlCache;
 use super::NostrRelayDO;
@@ -142,9 +142,10 @@ pub(crate) fn target_shape(targets: &[NostrEvent]) -> Result<TargetShape, ()> {
     Ok(shape)
 }
 
-/// The channels an id's readers must be able to read, or `Err` when it cannot
-/// be placed (and so is refused).
-pub(crate) type Placement = Result<Vec<String>, ()>;
+/// The channels an id's readers must be able to read, or why there are none:
+/// it cannot be placed, or could not be looked up. The two are never mixed up:
+/// an admin may write about the first and not about the second.
+pub(crate) type Placement = Result<Vec<String>, TargetLookupError>;
 
 /// What [`resolve_batch`] found for one id.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -153,6 +154,8 @@ pub(crate) enum Resolution {
     Direct(Vec<String>),
     /// Nothing (or too much) is stored for it.
     Missing,
+    /// It could not be looked up.
+    Unavailable,
     /// Placed through its own targets, or stored but not placeable.
     Settled(Placement),
 }
@@ -160,9 +163,9 @@ pub(crate) enum Resolution {
 /// Memos of [`Resolution`]s, by target id.
 pub(crate) struct TargetMemos {
     /// Targets placed by their own tags. Unknown ones are kept apart and for
-    /// less time: they may arrive later.
+    /// less time: they may arrive later, or the lookup may work again.
     pub(crate) direct: TtlCache<Vec<String>>,
-    unknown: TtlCache<()>,
+    unknown: TtlCache<TargetLookupError>,
     settled: TtlCache<Placement>,
 }
 
@@ -179,7 +182,10 @@ impl TargetMemos {
     pub(crate) fn remember(&self, id: &str, resolution: Resolution, now: u64) {
         match resolution {
             Resolution::Direct(channels) => self.direct.insert(id, channels, now),
-            Resolution::Missing => self.unknown.insert(id, (), now),
+            Resolution::Missing => self.unknown.insert(id, TargetLookupError::Missing, now),
+            Resolution::Unavailable => {
+                self.unknown.insert(id, TargetLookupError::Unavailable, now);
+            }
             Resolution::Settled(answer) => self.settled.insert(id, answer, now),
         }
     }
@@ -191,8 +197,8 @@ impl TargetMemos {
         if let Some(hit) = self.direct.get(id, now) {
             return Some(Ok(hit));
         }
-        if self.unknown.get(id, now).is_some() {
-            return Some(Err(()));
+        if let Some(why) = self.unknown.get(id, now) {
+            return Some(Err(why));
         }
         if hops == 1 {
             return self.settled.get(id, now);
@@ -283,15 +289,12 @@ pub(crate) async fn resolve_batch<D: ReferenceDb>(
     // `None`: its lookup failed.
     let last_hop = |id: &String| -> Option<Placement> {
         if let Some(events) = first.get(id).or_else(|| second.get(id)) {
-            if events.is_empty() {
-                return Some(Err(()));
-            }
             return Some(match target_shape(events) {
-                Ok(s) if s.next.is_empty() => Ok(s.channels),
-                _ => Err(()),
+                Ok(s) if s.next.is_empty() && !events.is_empty() => Ok(s.channels),
+                _ => Err(TargetLookupError::Missing),
             });
         }
-        known(id)
+        known(id).filter(|answer| *answer != Err(TargetLookupError::Unavailable))
     };
 
     let mut out: Vec<(String, Resolution)> = Vec::new();
@@ -311,7 +314,7 @@ pub(crate) async fn resolve_batch<D: ReferenceDb>(
             continue;
         };
         let resolution = match shape {
-            Err(()) => Resolution::Settled(Err(())),
+            Err(()) => Resolution::Settled(Err(TargetLookupError::Missing)),
             Ok(s) if s.next.is_empty() => Resolution::Direct(s.channels.clone()),
             Ok(s) => {
                 let Some(hops) = s.next.iter().map(last_hop).collect::<Option<Vec<_>>>() else {
@@ -328,7 +331,7 @@ pub(crate) async fn resolve_batch<D: ReferenceDb>(
                                 }
                             }
                         }
-                        Err(()) => placed = Err(()),
+                        Err(why) => placed = Err(why),
                     }
                 }
                 Resolution::Settled(placed.map(|()| channels))

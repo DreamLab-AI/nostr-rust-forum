@@ -7,6 +7,7 @@ use super::*;
 use crate::relay_do::governance_harness::block_on;
 use rusqlite::{params, Connection};
 use std::cell::Cell;
+use TargetLookupError::{Missing, Unavailable};
 
 struct Sqlite {
     c: Connection,
@@ -69,12 +70,12 @@ impl Sqlite {
         );
     }
 
-    fn tick(&self) -> Result<(), ()> {
+    fn tick(&self) -> Result<(), TargetLookupError> {
         self.statements.set(self.statements.get() + 1);
         match self.fail_at.get() {
             Some(0) => {
                 self.fail_at.set(None);
-                Err(())
+                Err(Unavailable)
             }
             n => {
                 self.fail_at.set(n.map(|n| n - 1));
@@ -107,7 +108,7 @@ impl Sqlite {
     }
 
     /// The lookup as it was: one id at a time, following one hop.
-    fn one_by_one(&self, id: &str, hops: u8) -> Result<Vec<String>, ()> {
+    fn one_by_one(&self, id: &str, hops: u8) -> Placement {
         let events = |rows: Vec<TargetRow>| -> Vec<NostrEvent> {
             rows.into_iter()
                 .filter_map(|r| r.into_target().map(|(_, e)| e))
@@ -120,10 +121,12 @@ impl Sqlite {
             let sql = format!("{SEALED_TARGET_SQL} LIMIT {}", MAX_REFERENCE_TARGETS + 1);
             found = events(self.rows(&sql, &[&id, &"[]"]));
             if found.is_empty() || found.len() > MAX_REFERENCE_TARGETS {
-                return Err(());
+                return Err(Missing);
             }
         }
-        let shape = target_shape(&found)?.within(hops)?;
+        let shape = target_shape(&found)
+            .and_then(|shape| shape.within(hops))
+            .map_err(|()| Missing)?;
         let mut channels = shape.channels;
         for next in shape.next {
             for c in self.one_by_one(&next, hops - 1)? {
@@ -138,12 +141,12 @@ impl Sqlite {
 
 impl ReferenceDb for Sqlite {
     async fn by_ids(&self, ids: &[String]) -> Result<Vec<TargetRow>, ()> {
-        self.tick()?;
+        self.tick().map_err(|_| ())?;
         let ids = serde_json::to_string(ids).unwrap();
         Ok(self.rows(TARGETS_BY_IDS_SQL, &[&ids]))
     }
     async fn sealed(&self, originals: &[String]) -> Result<Vec<TargetRow>, ()> {
-        self.tick()?;
+        self.tick().map_err(|_| ())?;
         let ids = serde_json::to_string(originals).unwrap();
         let cap = (MAX_REFERENCE_TARGETS + 1) as i64;
         Ok(self.rows(SEALED_TARGETS_SQL, &[&ids, &"[]", &cap]))
@@ -162,13 +165,14 @@ fn reaction(target: &str) -> NostrEvent {
     }
 }
 
-fn answers(db: &Sqlite, ids: &[String]) -> HashMap<String, Result<Vec<String>, ()>> {
+fn answers(db: &Sqlite, ids: &[String]) -> HashMap<String, Placement> {
     block_on(resolve_batch(db, ids, NOTHING))
         .into_iter()
         .map(|(id, r)| {
             let answer = match r {
                 Resolution::Direct(c) => Ok(c),
-                Resolution::Missing => Err(()),
+                Resolution::Missing => Err(Missing),
+                Resolution::Unavailable => Err(Unavailable),
                 Resolution::Settled(a) => a,
             };
             (id, answer)
@@ -177,7 +181,7 @@ fn answers(db: &Sqlite, ids: &[String]) -> HashMap<String, Result<Vec<String>, (
 }
 
 /// Sort the channels: their order never decides anything.
-fn sorted(r: Result<Vec<String>, ()>) -> Result<Vec<String>, ()> {
+fn sorted(r: Placement) -> Placement {
     r.map(|mut c| {
         c.sort();
         c
@@ -335,7 +339,7 @@ fn two_hops_cost_at_most_four_statements() {
     assert_eq!(db.statements.get(), 4);
     assert_eq!(got["c7"], Ok(vec!["chan".into()]));
     assert_eq!(got["d7"], Ok(vec!["chan".into()]));
-    assert_eq!(got["lost7"], Err(()));
+    assert_eq!(got["lost7"], Err(Missing));
 }
 
 #[test]
@@ -356,7 +360,7 @@ fn a_failed_statement_leaves_its_ids_to_the_per_event_path() {
     db.fail_at.set(Some(2));
     let got = answers(&db, &ids);
     assert_eq!(got.get("comment"), None);
-    assert_eq!(got["gone"], Err(()));
+    assert_eq!(got["gone"], Err(Missing));
 }
 
 #[test]
@@ -420,22 +424,46 @@ fn the_memos_never_answer_more_than_was_found() {
     memos.remember("post", Resolution::Direct(vec!["chan".into()]), 100);
     memos.remember("gone", Resolution::Missing, 100);
     memos.remember("comment", Resolution::Settled(placed()), 100);
-    memos.remember("split", Resolution::Settled(Err(())), 100);
+    memos.remember("split", Resolution::Settled(Err(Missing)), 100);
     for hops in [0, 1] {
         assert_eq!(memos.get("post", hops, 101), Some(placed()));
-        assert_eq!(memos.get("gone", hops, 101), Some(Err(())), "refused");
+        assert_eq!(memos.get("gone", hops, 101), Some(Err(Missing)), "refused");
         assert_eq!(memos.get("never-seen", hops, 101), None);
     }
     // An answer that took a hop is for callers that have one.
     assert_eq!(memos.get("comment", 1, 101), Some(placed()));
     assert_eq!(memos.get("comment", 0, 101), None);
-    assert_eq!(memos.get("split", 1, 101), Some(Err(())), "stays refused");
+    assert_eq!(
+        memos.get("split", 1, 101),
+        Some(Err(Missing)),
+        "stays refused"
+    );
     assert_eq!(memos.get("split", 0, 101), None);
     // Only what is placed by its own tags is kept for long.
     assert_eq!(memos.get("post", 1, 110), Some(placed()));
     for id in ["gone", "comment", "split"] {
         assert_eq!(memos.get(id, 1, 110), None, "{id}");
     }
+}
+
+/// A lookup that failed is remembered as that, not as "not stored": an admin
+/// may write about a post the relay does not have, and a second try within the
+/// memo's time must not find that answer.
+#[test]
+fn the_memos_keep_a_failed_lookup_apart_from_an_absent_post() {
+    let memos = TargetMemos::new(60, 5);
+    memos.remember("failed", Resolution::Unavailable, 100);
+    for hops in [0, 1] {
+        assert_eq!(memos.get("failed", hops, 101), Some(Err(Unavailable)));
+    }
+    assert_eq!(memos.get("failed", 1, 110), None, "asked again soon");
+
+    // A comment whose own target failed is not settled as unplaceable.
+    let db = Sqlite::new();
+    db.put("comment", "member", 1111, &[&["E", "failed"]]);
+    let known = |id: &str| memos.get(id, 0, 101);
+    let got = block_on(resolve_batch(&db, &["comment".to_string()], &known));
+    assert_eq!(got, vec![]);
 }
 
 #[test]
@@ -474,7 +502,7 @@ fn a_malformed_sealed_tag_places_nothing() {
             ],
         );
         let ids = ["original".to_string()];
-        assert_eq!(answers(&db, &ids)["original"], Err(()), "{epoch:?}");
-        assert_eq!(db.one_by_one("original", 1), Err(()), "{epoch:?}");
+        assert_eq!(answers(&db, &ids)["original"], Err(Missing), "{epoch:?}");
+        assert_eq!(db.one_by_one("original", 1), Err(Missing), "{epoch:?}");
     }
 }

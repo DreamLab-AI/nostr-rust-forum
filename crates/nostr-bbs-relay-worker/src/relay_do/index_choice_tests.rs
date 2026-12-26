@@ -19,8 +19,9 @@ use super::broadcast::count_answer;
 use super::filter::{build_admin_kind_count, SqlParam};
 use super::nip_handlers::{
     classify_member_target, member_deletion_refusal, reference_read_decision,
-    sealed_copies_or_refusal, DeletionTargetRow, ReadDecision, RefScope, ViewerContext,
-    DELETE_LOOKUP_REFUSAL, DELETE_SEALED_REFUSAL, MAX_REFERENCE_TARGETS, SEALED_TARGET_SQL,
+    sealed_copies_or_refusal, with_later_copies, DeletionTargetRow, ReadDecision, RefScope,
+    SealedCopy, ViewerContext, DELETE_LOOKUP_REFUSAL, DELETE_SEALED_REFUSAL, MAX_REFERENCE_TARGETS,
+    SEALED_TARGET_SQL,
 };
 use super::reference_lookup::{target_shape, SEALED_TARGETS_SQL};
 use super::storage::{cut_rows, nip40_expired, MAX_ROWS_PER_FRAME};
@@ -727,8 +728,10 @@ fn indexes_named(sql: &str) -> BTreeSet<&str> {
 /// Without an index it names a lookup fails; none answers as if there were
 /// nothing to find. What each failure becomes:
 ///
-/// - one original, several originals: `TargetLookupError::Unavailable`, or an
-///   unplaced target, so the reply or reaction is refused and not shown;
+/// - one original: `TargetLookupError::Unavailable`, so the reply, edit,
+///   reaction, comment or report is refused, an admin's too, and a stored
+///   reaction is shown to its author and admins only;
+/// - several originals: nothing is remembered, and each is looked up alone;
 /// - a member's deletion: `member_deletion_gate` refuses;
 /// - a moderator's deletion: refused before anything is stored (below);
 /// - a topic's root: `Refusal::Unavailable`.
@@ -738,25 +741,15 @@ fn a_lookup_fails_when_an_index_it_names_is_missing() {
         .iter()
         .flat_map(|(_, sql, _, _)| indexes_named(sql))
         .collect();
-    assert_eq!(all, BTreeSet::from(crate::NAMED_INDEXES));
-    // The operator's check before a deploy, read-only.
-    let check = include_str!("../../../../scripts/sql/encrypted-lookup-indexes.sql");
-    let missing_by_script = |c: &Connection| -> Vec<Value> {
-        rows(c, check, &[])
-            .into_iter()
-            .map(|r| r[0].clone())
-            .collect()
-    };
+    assert_eq!(all, crate::NAMED_INDEXES.map(|(name, _)| name).into());
 
-    for dropped in crate::NAMED_INDEXES {
+    for (dropped, repair) in crate::NAMED_INDEXES {
         let c = seeded(Statistics::None);
         assert_eq!(missing(&c), None);
-        assert!(missing_by_script(&c).is_empty());
         c.execute_batch(&format!("DROP INDEX {dropped}")).unwrap();
-        assert_eq!(missing_by_script(&c), [text(dropped)]);
         let line = missing(&c).unwrap();
         assert!(
-            line.contains(&format!("missing index {dropped}:")),
+            line.contains(&format!("missing index {dropped}:")) && line.ends_with(repair),
             "{line}"
         );
         for (name, sql, _, _) in pinned() {
@@ -773,7 +766,42 @@ fn a_lookup_fails_when_an_index_it_names_is_missing() {
             sealed_copies_or_refusal(found.map_err(|e| e.to_string())),
             Err(DELETE_LOOKUP_REFUSAL)
         );
+        c.execute_batch(repair).unwrap();
+        assert_eq!(missing(&c), None);
     }
+}
+
+/// What the relay's log and the runbook tell an operator to run is what the
+/// migration has, and the runbook's check is the relay's own.
+#[test]
+fn the_repair_given_to_operators_is_the_migrations_own() {
+    let migration = include_str!("../../migrations/0004_event_tags.sql");
+    let created: Vec<&str> = migration
+        .lines()
+        .filter(|l| l.starts_with("CREATE INDEX"))
+        .collect();
+    assert_eq!(created, crate::NAMED_INDEXES.map(|(_, sql)| sql));
+
+    let runbook =
+        include_str!("../../../../docs/runbooks/applying-pending-relay-schema-changes.md");
+    for text in [crate::NAMED_INDEXES_SQL, created[0], created[1]] {
+        assert_eq!(runbook.matches(text).count(), 1, "{text}");
+    }
+}
+
+/// A copy stored between the look before the deletion and the deletion itself
+/// goes too; a second look that fails leaves the first one's.
+#[test]
+fn a_copy_stored_while_a_deletion_is_under_way_is_found() {
+    let copy = |id: &str| SealedCopy {
+        id: id.into(),
+        pubkey: "admin".into(),
+    };
+    let first = [copy("a")];
+    let later = Ok(vec![copy("a"), copy("b")]);
+    assert_eq!(with_later_copies(&first, later), [copy("a"), copy("b")]);
+    assert_eq!(with_later_copies(&first, Err("busy".into())), first);
+    assert_eq!(with_later_copies(&first, Ok(vec![])), first);
 }
 
 /// The operator's line for the indexes `c` has.

@@ -11,11 +11,12 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
   schema change.
   - Statistics taken on a nearly empty relay could make SQLite read every post to find one. Each lookup by an original id
     (a reply or reaction, a member's or moderator's deletion, a topic's root) now names its indexes and their order.
-  - Behaviour change: a moderator's deletion is refused, and can be tried again, when the relay cannot look up the encrypted
-    copies of what it names. Before, it was accepted and the encrypted copy could stay.
-  - For operators, before deploying: these lookups need `idx_event_tags_lookup` and `idx_event_tags_event`, which migration
-    `0004` creates with the table. `scripts/sql/encrypted-lookup-indexes.sql` is a read-only check. The relay logs a line when
-    one is missing.
+  - Behaviour change: when the relay cannot look a post up, nobody can act on it, and the refusal says "try again". A
+    moderator's deletion was accepted before and the encrypted copy could stay; an admin's reaction, comment or report was
+    accepted, so a readable comment on an encrypted post could be stored.
+  - For operators, before deploying: these lookups need `idx_event_tags_lookup` and `idx_event_tags_event`. Section 4 of
+    `docs/runbooks/applying-pending-relay-schema-changes.md` has a read-only check and the statement that puts each one back.
+    The relay logs that statement when one is missing. Do not run migration `0004` on a relay in use.
   - The rule not to run `ANALYZE` or `PRAGMA optimize` on an empty or nearly empty relay database has no end: other reads
     still rely on the planner. The entry for 1.0.0-beta.27 said otherwise and is corrected.
 - **Every kanban board has a Backlog column**, `nostr-bbs-client-core`, both clients. The clients show one, first, on a board
