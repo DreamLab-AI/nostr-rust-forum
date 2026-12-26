@@ -625,7 +625,7 @@ mod tests {
     /// future genuinely parked, which cannot happen — so we panic loudly
     /// rather than spin.
     fn block_on<F: std::future::Future>(fut: F) -> F::Output {
-        let mut fut = Box::pin(fut);
+        let mut fut = std::pin::pin!(fut);
         let waker = std::task::Waker::noop();
         let mut cx = std::task::Context::from_waker(waker);
         match fut.as_mut().poll(&mut cx) {
