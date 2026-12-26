@@ -14,6 +14,7 @@ use leptos::prelude::*;
 use nostr_bbs_client_core::auth::use_auth;
 use nostr_bbs_client_core::relay::{Filter, NotConfirmed, RelayConnection};
 use nostr_bbs_client_core::stores::kanban_ask::{ask_to_move, newest_version};
+use nostr_bbs_client_core::stores::kanban_backlog::{new_card_column, with_backlog};
 use nostr_bbs_client_core::stores::unanswered::{asked, send_once, settled, Waiting};
 use nostr_bbs_client_core::stores::zones::{load_zones, resolve_zone_param};
 use nostr_bbs_client_core::toast::{use_toasts, ToastVariant};
@@ -106,7 +107,7 @@ pub fn KanbanView(zone: String) -> impl IntoView {
         };
         let z_match = zid_sub.clone();
         let on_ev = Rc::new(move |ev: NostrEvent| {
-            if let Some(b) = KanbanBoard::from_event(&ev) {
+            if let Some(b) = KanbanBoard::from_event(&ev).map(with_backlog) {
                 if b.zone.as_deref() == Some(z_match.as_str()) {
                     let coord = b.coord();
                     boards.update(|m| {
@@ -156,8 +157,7 @@ pub fn KanbanView(zone: String) -> impl IntoView {
             boards
                 .get_untracked()
                 .get(&b_coord)
-                .and_then(|b| b.columns.first())
-                .map(|c| c.id.clone())
+                .map(new_card_column)
                 .unwrap_or_else(|| "todo".into())
         } else {
             col

@@ -14,6 +14,7 @@ pub mod deletion_sync;
 #[allow(dead_code)]
 pub mod indexed_db;
 pub mod kanban_ask;
+pub mod kanban_backlog;
 pub mod kanban_cases;
 pub mod mute;
 pub mod notifications;
