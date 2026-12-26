@@ -600,6 +600,8 @@ pub fn BoardPage() -> impl IntoView {
 
                     // The forms stand above the columns: below a long
                     // board they would open out of sight.
+                    // They keep to the right, under the buttons, clear of the
+                    // subscribed-topics panel that lies over the left edge.
                     //
                     // Create board form
                     <Show when=move || show_create_board.get()>
@@ -1628,7 +1630,7 @@ fn CreateBoardForm(
     };
 
     view! {
-        <div class="glass-card p-5 mb-6 space-y-3 max-w-md">
+        <div class="glass-card p-5 mb-6 ml-auto space-y-3 max-w-md">
             <h3 class="text-lg font-semibold text-white">"New board"</h3>
             <input
                 type="text"
@@ -1734,7 +1736,7 @@ fn CreateCardForm(board: KanbanBoard, on_close: Callback<()>) -> impl IntoView {
     };
 
     view! {
-        <div class="glass-card p-5 mb-6 space-y-3 max-w-md">
+        <div class="glass-card p-5 mb-6 ml-auto space-y-3 max-w-md">
             <h3 class="text-lg font-semibold text-white">"New card"</h3>
             <input
                 type="text"
