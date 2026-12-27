@@ -818,7 +818,8 @@ fn missing(c: &Connection) -> Option<String> {
 }
 
 /// The handler looks for the encrypted copies, and refuses, before it spends an
-/// approval or stores the kind-5; the deletion then uses what was found.
+/// approval or stores the kind-5; the deletion then uses what was found, and
+/// what a second look adds (run in `scripts/tests/relay-handlers-local-relay.sh`).
 #[test]
 fn a_moderators_deletion_is_refused_before_anything_is_stored() {
     let src: String = include_str!("nip_handlers.rs").split_whitespace().collect();
@@ -831,6 +832,9 @@ fn a_moderators_deletion_is_refused_before_anything_is_stored() {
     let deleted = at("self.process_deletion(&event,can_delete_any,&sealed_copies).await;");
     assert!(looked_up < refused && refused < claimed);
     assert!(claimed < stored && stored < deleted);
+    let again = at("letlater=self.sealed_copies(deletion_event).await");
+    let used = at("delete_sealed_envelopes(&db,&with_later_copies(sealed_copies,later),now)");
+    assert!(again < used);
 }
 
 /// What fixes the plans above is needed, each part of it: without any one,

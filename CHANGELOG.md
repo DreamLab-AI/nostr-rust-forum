@@ -7,6 +7,9 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 
 ## [Unreleased]
 
+- **A reaction, comment or report is judged by every post it names, whoever writes it**, `nostr-bbs-relay-worker`. A readable
+  comment is refused when any post it names is encrypted. All three are refused when any post named is not on the relay, or
+  when more than eight are named. No schema change.
 - **The encrypted-post lookups no longer depend on planner statistics**, `nostr-bbs-relay-worker`. Results are unchanged. No
   schema change.
   - Statistics taken on a nearly empty relay could make SQLite read every post to find one. Each lookup by an original id

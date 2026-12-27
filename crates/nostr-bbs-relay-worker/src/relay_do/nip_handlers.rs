@@ -3042,8 +3042,9 @@ pub(crate) fn parse_trusted_sealers(raw: &str) -> Vec<String> {
     out
 }
 
-/// The most targets one reference-kind event may name; more is treated as
-/// unknown (gated), which bounds the lookups per event.
+/// The most targets one reference-kind event may name, which bounds the lookups
+/// per event. One that names more is refused, and read as one whose target is
+/// unknown.
 pub(crate) const MAX_REFERENCE_TARGETS: usize = 8;
 
 /// The ids a reference-kind event points at: every `e` and `E` tag value,
@@ -3070,12 +3071,58 @@ pub(crate) enum RefScope {
     Unscoped,
     /// The zones of the targets' channels (each must be readable).
     Zones(Vec<String>),
-    /// A target is not stored, or there are too many targets: treated as
-    /// gated (F4, fail closed).
+    /// A target is not stored, or there are too many targets: gated (F4, fail
+    /// closed). Read by the author and admins only, written about by nobody.
     Unknown,
-    /// A lookup failed, so nothing is known about the targets: read as
-    /// [`RefScope::Unknown`], and written about by nobody, admins included.
+    /// A lookup failed, so nothing is known about the targets: as
+    /// [`RefScope::Unknown`], but the write can be tried again.
     Unavailable,
+}
+
+/// Where `targets` live together, from the channels each is in and the zone of
+/// each channel. Every target counts: one that is unknown never hides another
+/// whose lookup failed, and is never passed over because another is known.
+pub(crate) async fn scope_of_targets<E>(
+    targets: &[String],
+    channels_of: impl AsyncFn(&str) -> Result<Vec<String>, TargetLookupError>,
+    zone_of: impl AsyncFn(&str) -> Result<Option<String>, E>,
+) -> RefScope {
+    if targets.is_empty() {
+        return RefScope::Unscoped;
+    }
+    if targets.len() > MAX_REFERENCE_TARGETS {
+        return RefScope::Unknown;
+    }
+    let mut unknown = false;
+    let mut zones: Vec<String> = Vec::new();
+    for target in targets {
+        let channels = match channels_of(target).await {
+            Ok(channels) => channels,
+            Err(TargetLookupError::Missing) => {
+                unknown = true;
+                continue;
+            }
+            Err(TargetLookupError::Unavailable) => return RefScope::Unavailable,
+        };
+        for channel in channels {
+            match zone_of(&channel).await {
+                Ok(Some(zone)) => {
+                    if !zones.contains(&zone) {
+                        zones.push(zone);
+                    }
+                }
+                Ok(None) => {}
+                Err(_) => return RefScope::Unavailable,
+            }
+        }
+    }
+    if unknown {
+        RefScope::Unknown
+    } else if zones.is_empty() {
+        RefScope::Unscoped
+    } else {
+        RefScope::Zones(zones)
+    }
 }
 
 /// Refusal of a reaction, comment or report whose target could not be looked
@@ -3119,9 +3166,10 @@ pub(crate) fn reference_read_decision(
 }
 
 /// Why a reference-kind write is refused, if it is: a target that could not be
-/// looked up (whoever writes), an unknown target, a zone the author may not write, or a plaintext comment (kind 1111) into an
-/// encrypted zone (which stores no readable text). Admins pass the access
-/// check but not the ciphertext rule, as for kind 42.
+/// looked up, an unknown target, a zone the author may not write, or a
+/// plaintext comment (kind 1111) into an encrypted zone (which stores no
+/// readable text). Admins pass the zone's access check and no other, as for
+/// kind 42: an unknown target may be in an encrypted zone.
 pub(crate) fn reference_write_rejection(
     scope: &RefScope,
     kind: u64,
@@ -3134,7 +3182,6 @@ pub(crate) fn reference_write_rejection(
     match scope {
         RefScope::Unscoped => None,
         RefScope::Unavailable => Some(REFERENCE_LOOKUP_REFUSAL),
-        RefScope::Unknown if is_admin => None,
         RefScope::Unknown => Some("blocked: referenced event unknown"),
         RefScope::Zones(zs) => {
             for z in zs {
@@ -3471,37 +3518,12 @@ impl NostrRelayDO {
         event: &NostrEvent,
         zone_cfg: &ZoneConfig,
     ) -> RefScope {
-        let targets = reference_targets(event);
-        if targets.is_empty() {
-            return RefScope::Unscoped;
-        }
-        if targets.len() > MAX_REFERENCE_TARGETS {
-            return RefScope::Unknown;
-        }
-        let mut zones: Vec<String> = Vec::new();
-        for target in &targets {
-            let channels = match self.reference_target_channels(target, 1).await {
-                Ok(channels) => channels,
-                Err(TargetLookupError::Missing) => return RefScope::Unknown,
-                Err(TargetLookupError::Unavailable) => return RefScope::Unavailable,
-            };
-            for channel in channels {
-                match self.cached_channel_zone(&channel, zone_cfg).await {
-                    Ok(Some(zone)) => {
-                        if !zones.contains(&zone) {
-                            zones.push(zone);
-                        }
-                    }
-                    Ok(None) => {}
-                    Err(_) => return RefScope::Unavailable,
-                }
-            }
-        }
-        if zones.is_empty() {
-            RefScope::Unscoped
-        } else {
-            RefScope::Zones(zones)
-        }
+        scope_of_targets(
+            &reference_targets(event),
+            async |target: &str| self.reference_target_channels(target, 1).await,
+            async |channel: &str| self.cached_channel_zone(channel, zone_cfg).await,
+        )
+        .await
     }
 
     /// The pinned zones (ADR-2037) of the channels a reference-kind event's
@@ -9731,14 +9753,24 @@ mod reference_kind_gate_tests {
         );
         // Admins skip the access check but not the ciphertext rule.
         assert!(reference_write_rejection(&z, 1111, true, no, no, enc, no).is_some());
-        // Unknown targets: refused unless admin.
-        assert!(
-            reference_write_rejection(&RefScope::Unknown, 7, false, yes, yes, enc, yes).is_some()
-        );
-        assert_eq!(
-            reference_write_rejection(&RefScope::Unknown, 7, true, yes, yes, enc, yes),
-            None
-        );
+        // Unknown targets: refused, whoever writes.
+        for kind in [7u64, 1111, 1984] {
+            for is_admin in [true, false] {
+                assert_eq!(
+                    reference_write_rejection(
+                        &RefScope::Unknown,
+                        kind,
+                        is_admin,
+                        yes,
+                        yes,
+                        enc,
+                        yes
+                    ),
+                    Some("blocked: referenced event unknown"),
+                    "kind {kind}, admin {is_admin}"
+                );
+            }
+        }
         assert_eq!(
             reference_write_rejection(&RefScope::Unscoped, 1111, false, no, no, enc, no),
             None
