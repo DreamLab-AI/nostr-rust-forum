@@ -448,9 +448,8 @@ fn the_memos_never_answer_more_than_was_found() {
     }
 }
 
-/// A lookup that failed is remembered as that, not as "not stored": an admin
-/// may write about a post the relay does not have, and a second try within the
-/// memo's time must not find that answer.
+/// A lookup that failed is remembered as that, not as "not stored": the two
+/// refusals differ, and only the first says to try again.
 #[test]
 fn the_memos_keep_a_failed_lookup_apart_from_an_absent_post() {
     let memos = TargetMemos::new(60, 5);
