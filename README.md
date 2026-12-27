@@ -16,6 +16,12 @@ Use it for a layered community, team discussion, private messaging or a review s
 - **Pick up where you left off.** Per-reader markers highlight unseen threads in both the forum and retro BBS.
 - **Connect a Stratum workspace.** Operators can enable BBS text sessions, voice with an animated capybara, node telemetry and delegated administration.
 
+## Follow a case across services
+
+A reviewer receives a request to remove a mistaken parent link in a knowledge graph. Open the case, check the exact proposal and sign the decision with an authorised key. Keep the case identifier. The relay can confirm receipt while the page still contains the old link. Look for the application record from [VisionClaw](https://github.com/DreamLab-AI/VisionClaw) before telling the author the edit landed.
+
+**Upgrading to [beta.29](CHANGELOG.md).** The relay, auth and pod workers share the rules for suspended and silenced administrators. Deploy the three together and [check the relay indexes](docs/runbooks/applying-pending-relay-schema-changes.md). The four library crates move together too. An operator who only rebuilds the browser client leaves the worker rules unchanged.
+
 ## Quick start
 
 Copy the example configuration and read the setup path before provisioning infrastructure:
@@ -163,7 +169,7 @@ ledger](docs/adr/README.md) records decisions, implementation and activation on 
 
 ## Where it sits in VisionFlow
 
-[VisionFlow](https://github.com/DreamLab-AI/VisionFlow) owns the estate architecture. This kit owns communication and review surfaces; [DreamLab's website](https://github.com/DreamLab-AI/dreamlab-ai-website) consumes selected revisions and supplies its operator overlay. Agentbox (now a private repository; its public successor is [Stratum](https://github.com/DreamLab-AI/stratum)) runs agents and product-specific bridges; [VisionClaw](https://github.com/DreamLab-AI/VisionClaw) owns knowledge application and mutation paths. [solid-pod-rs](https://github.com/DreamLab-AI/solid-pod-rs) supplies foundation functionality with tier-specific consumption.
+[VisionFlow](https://github.com/DreamLab-AI/VisionFlow) owns the estate architecture. This kit owns communication and review surfaces; [DreamLab's website](https://github.com/DreamLab-AI/dreamlab-ai-website) consumes selected revisions and supplies its operator overlay. [Stratum](https://github.com/DreamLab-AI/stratum) runs agent workspaces; [VisionClaw](https://github.com/DreamLab-AI/VisionClaw) owns knowledge application and mutation paths. [solid-pod-rs](https://github.com/DreamLab-AI/solid-pod-rs) supplies foundation functionality with tier-specific consumption.
 
 An event signed here does not establish every other service's state. The estate's compatibility and acceptance records describe those seams.
 
