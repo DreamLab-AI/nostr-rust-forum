@@ -387,7 +387,7 @@ In source and tested; not deployed, and the fold has not been run. No header fie
 
 ## Status note, 2026-12-27: an admin's own suspension
 
-In source and tested; not deployed. No header field changes.
+In source and tested. No header field changes.
 
 - **A suspended or silenced admin changes nothing on the relay.** Every admin route that writes, and topic groups, refuse them
   with the reason their events are refused with (`admin_standing.rs`). Admin routes that only read stay open to them.
