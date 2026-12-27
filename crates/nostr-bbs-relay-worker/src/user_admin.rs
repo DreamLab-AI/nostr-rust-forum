@@ -58,6 +58,16 @@ const KEEP_SANCTION_ON_DEVICES_SQL: &str = "UPDATE whitelist SET \
      silenced = MAX(silenced, \
        (SELECT COALESCE(MAX(o.silenced), 0) FROM whitelist o WHERE lower(o.pubkey) = ?1)) \
      WHERE pubkey IN (SELECT device_pubkey FROM device_keys WHERE lower(owner_pubkey) = ?1)";
+/// What a deletion runs, in one transaction: the member's row goes last. There is
+/// nobody to hand a sanction to on a relay that never had `device_keys`.
+fn deletion(device_keys: bool) -> &'static [&'static str] {
+    const ALL: [&str; 2] = [KEEP_SANCTION_ON_DEVICES_SQL, DELETE_MEMBER_SQL];
+    if device_keys {
+        &ALL
+    } else {
+        &ALL[1..]
+    }
+}
 const DELETE_ALIASES_SQL: &str =
     "DELETE FROM pubkey_aliases WHERE lower(old_pubkey) = ?1 OR lower(new_pubkey) = ?1";
 pub(crate) const SET_SUSPENDED_SQL: &str =
@@ -361,19 +371,13 @@ pub async fn handle_delete_user(mut req: Request, env: &Env) -> Result<Response>
 
     // Remove the whitelist row (revokes all relay access). A sanction on it stays
     // with the member's device keys, in the same transaction.
-    let mut statements = Vec::new();
-    match crate::trust::has_device_keys(env).await {
-        Ok(true) => statements.push(KEEP_SANCTION_ON_DEVICES_SQL),
-        Ok(false) => {}
-        Err(crate::trust::LookupFailed) => {
-            let reason = nostr_bbs_core::admin_standing::LOOKUP_FAILED_REASON;
-            return json_response(env, &json!({ "error": reason }), 503);
-        }
-    }
-    statements.push(DELETE_MEMBER_SQL);
-    let bound = statements
-        .into_iter()
-        .map(|sql| db.prepare(sql).bind(&[js_str(&target)]))
+    let Ok(device_keys) = crate::trust::has_device_keys(env).await else {
+        let reason = nostr_bbs_core::admin_standing::LOOKUP_FAILED_REASON;
+        return json_response(env, &json!({ "error": reason }), 503);
+    };
+    let bound = deletion(device_keys)
+        .iter()
+        .map(|sql| db.prepare(*sql).bind(&[js_str(&target)]))
         .collect::<Result<Vec<_>>>()?;
     let removed = db.batch(bound).await?;
     let removed = removed.last().map_or(0, crate::zone_rotation::changes_of);
@@ -701,7 +705,8 @@ pub async fn handle_notes_get(req: &Request, env: &Env, pubkey: &str) -> Result<
     let auth_header = req.headers().get("Authorization").ok().flatten();
 
     if let Err((body, status)) =
-        auth::require_nip98_admin(auth_header.as_deref(), &request_url, "GET", None, env).await
+        auth::require_nip98_active_admin(auth_header.as_deref(), &request_url, "GET", None, env)
+            .await
     {
         return json_response(env, &body, status);
     }
@@ -1246,8 +1251,8 @@ mod tests {
                 (&low, until, silenced),
             )
             .unwrap();
-            c.execute(KEEP_SANCTION_ON_DEVICES_SQL, [&low]).unwrap();
-            assert_eq!(c.execute(DELETE_MEMBER_SQL, [&low]).unwrap(), 1);
+            let run = |sql: &&str| c.execute(sql, [&low]).unwrap();
+            assert_eq!(deletion(true).iter().map(run).last(), Some(1));
             let state = |key: &str| -> (Option<i64>, i64) {
                 let sql = "SELECT suspended_until, silenced FROM whitelist WHERE pubkey = ?1";
                 c.query_row(sql, [key], |row| Ok((row.get(0)?, row.get(1)?)))
@@ -1259,6 +1264,17 @@ mod tests {
             assert_eq!(state("theirs"), (None, 0));
             assert_eq!(state("other"), (None, 0));
         }
+    }
+
+    /// Without a table of device keys the deletion does not name it.
+    #[test]
+    fn a_member_is_deleted_without_device_keys() {
+        assert_eq!(deletion(false), [DELETE_MEMBER_SQL]);
+        let src = include_str!("user_admin.rs");
+        let handler = src.split_once("async fn handle_delete_user(").unwrap().1;
+        let handler = &handler[..handler.find("\n}\n").unwrap()];
+        assert!(handler.contains("deletion(device_keys)"));
+        assert!(!handler.contains("DELETE_MEMBER_SQL"));
     }
 
     #[test]

@@ -28,7 +28,7 @@ use serde_json::json;
 use wasm_bindgen::JsValue;
 use worker::{Env, Fetch, Method, Request, Response, Result};
 
-use crate::admin::{canonical_url, now_secs, require_active_admin, require_admin, require_authed};
+use crate::admin::{canonical_url, now_secs, require_active_admin, require_authed};
 use crate::http::{error_json, json_response};
 
 /// Maximum byte length accepted for an admin-only real name. Generous enough
@@ -686,7 +686,7 @@ pub async fn handle_admin_registrations(
     origin: &str,
 ) -> Result<Response> {
     let url = canonical_url(origin, "/api/admin/registrations");
-    if let Err((body, status)) = require_admin(auth_header, &url, "GET", None, env).await {
+    if let Err((body, status)) = require_active_admin(auth_header, &url, "GET", None, env).await {
         return json_response(env, &body, status);
     }
 

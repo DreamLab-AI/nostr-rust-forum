@@ -41,6 +41,7 @@ delivery and trust levels live in the sibling doc `IDENTITY-keys-and-trust.md`.
 ### Workspace topology
 
 A Cargo workspace (`resolver = "2"`, `edition = "2021"`, `rust-version = "1.89"`,
+or 1.94 for the index builder, which runs the search model natively,
 `Cargo.toml`) of 20 member crates (counted at `0065dd9`; the layer list below
 names the original four layers and is not exhaustive: poker, sidestr-admin,
 zone-migrate, jev and governance-probe have since joined) (`Cargo.toml`
@@ -124,9 +125,9 @@ path uses upsert-with-`DO NOTHING` to survive the SELECT-then-branch race
 ### Kit publishing & versioning
 
 The `nostr-bbs-*` crates are the publishable kit surface (legacy ADR-103). The
-current version, in the tree and on crates.io, is **`1.0.0-beta.28`** (2026-12-27)
-(`crates/nostr-bbs-core/Cargo.toml:3`; workspace path deps are pinned to `1.0.0-beta.28` in
-`Cargo.toml:225-228`). The release before it was `1.0.0-beta.27` (2026-12-23).
+current version, in the tree and on crates.io, is **`1.0.0-beta.29`** (2026-12-27)
+(`crates/nostr-bbs-core/Cargo.toml:3`; workspace path deps are pinned to `1.0.0-beta.29` in
+`Cargo.toml:225-228`). The release before it was `1.0.0-beta.28` (2026-12-27).
 `solid-pod-rs` is a **caret** requirement, `0.5.0-alpha.30` with `default-features =
 false` and `features = ["core"]` (`Cargo.toml:219`; `Cargo.lock` resolves `0.5.0-alpha.30`); `Cargo.lock` still fixes what a
 build resolves, so a newer alpha arrives only through a reviewed `cargo update`.

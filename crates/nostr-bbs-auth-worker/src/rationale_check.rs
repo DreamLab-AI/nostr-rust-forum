@@ -30,7 +30,7 @@ use serde_json::{json, Value};
 use wasm_bindgen::JsValue;
 use worker::{console_log, Env, Response, Result};
 
-use crate::admin::{canonical_url, require_authed};
+use crate::admin::{canonical_url, require_authed, try_later};
 use crate::http::{error_json, json_response};
 
 /// Shared rubric id/version (ES-05).
@@ -282,7 +282,10 @@ pub async fn handle_check(
         return error_json(env, "case not found", 404);
     };
     // The advice is about the case's text, so it is for whoever may read that.
-    let is_admin = crate::admin::is_admin(&caller, env).await;
+    let is_admin = match crate::admin::is_admin(&caller, env).await {
+        Ok(is_admin) => is_admin,
+        Err(_) => return try_later(env),
+    };
     if !crate::governance_api::case_is_served(
         case_id,
         &row.summary,

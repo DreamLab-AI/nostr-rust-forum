@@ -9,11 +9,9 @@
 //! See [`nostr_bbs_core::admin_shared`] for the canonical algorithm and shared
 //! SQL query constants.
 
-use nostr_bbs_core::admin_shared::IsAdminRow;
-use nostr_bbs_core::admin_standing::refusal_status;
+use nostr_bbs_core::admin_standing::{refusal_status, LookupFailed, LOOKUP_FAILED_REASON};
 use nostr_bbs_core::nip98::Nip98Token;
-use nostr_bbs_rate_limit::admin_standing::admin_refusal;
-use wasm_bindgen::JsValue;
+use nostr_bbs_rate_limit::admin_standing::{self, admin_refusal};
 use worker::{js_sys, Env};
 
 /// Seconds-since-epoch from the JS runtime. `std::time::SystemTime` is
@@ -52,39 +50,14 @@ pub async fn verify(
 ///
 /// Returns `false` on DB error or missing rows — never leaks ambient
 /// authority across error branches.
-pub async fn is_admin(pubkey: &str, env: &Env) -> bool {
+///
+/// `Err` when the flag could not be read, which is not "no admin".
+pub async fn is_admin(pubkey: &str, env: &Env) -> std::result::Result<bool, LookupFailed> {
     // Canonicalize to lowercase hex. Admin identities are stored lowercase (the
     // static ADMIN_PUBKEYS set and the D1 rows), but a NIP-98 token can carry
     // mixed-case hex; without normalization a legitimate admin presenting an
     // upper-case pubkey would miss every lookup and be silently denied.
-    let pubkey_lc = pubkey.to_ascii_lowercase();
-    let pubkey = pubkey_lc.as_str();
-
-    // Static admin set (ADMIN_PUBKEYS): deploy-time bootstrap/fallback.
-    if let Ok(raw) = env
-        .var(nostr_bbs_core::ADMIN_PUBKEYS_VAR)
-        .map(|v| v.to_string())
-    {
-        if nostr_bbs_core::is_static_admin(pubkey, &raw) {
-            return true;
-        }
-    }
-
-    // RELAY_DB (nostr-bbs-relay): authority for whitelist.is_admin
-    if let Ok(relay_db) = env.d1("RELAY_DB") {
-        if let Ok(stmt) = relay_db
-            .prepare(nostr_bbs_core::WHITELIST_IS_ADMIN_SQL)
-            .bind(&[JsValue::from_str(pubkey)])
-        {
-            if let Ok(Some(row)) = stmt.first::<IsAdminRow>(None).await {
-                if row.is_admin == 1 {
-                    return true;
-                }
-            }
-        }
-    }
-
-    false
+    admin_standing::is_admin(&pubkey.to_ascii_lowercase(), env, "RELAY_DB").await
 }
 
 /// Gate a request on valid NIP-98 auth + admin membership.
@@ -114,15 +87,15 @@ pub async fn require_admin(
             )
         })?;
 
-    if !is_admin(&token.pubkey, env).await {
-        return Err((serde_json::json!({ "error": "Admin required" }), 403));
+    match is_admin(&token.pubkey, env).await {
+        Ok(true) => Ok(token.pubkey),
+        Ok(false) => Err((serde_json::json!({ "error": "Admin required" }), 403)),
+        Err(LookupFailed) => Err(try_again()),
     }
-
-    Ok(token.pubkey)
 }
 
-/// [`require_admin`], for a request that writes: a suspended or silenced admin is
-/// refused, by the relay's own rule ([`nostr_bbs_core::admin_standing`]). No route
+/// [`require_admin`], for a request that writes, or reads what is written about
+/// members: a suspended or silenced admin is refused, by the relay's own rule ([`nostr_bbs_core::admin_standing`]). No route
 /// of this worker lifts a suspension or silence, so none is the exception to it:
 /// the last admin lifts their own state on the relay.
 pub async fn require_active_admin(
@@ -144,9 +117,26 @@ pub async fn require_active_admin(
 
 /// Whether `pubkey` writes with an admin's rights, on a route that is open to
 /// others too: a suspended or silenced admin has only the rights everyone has
-/// there, and so has one whose standing could not be looked up.
-pub async fn is_active_admin(pubkey: &str, env: &Env) -> bool {
-    is_admin(pubkey, env).await && refusal(pubkey, env).await.is_none()
+/// there. `Err` when that could not be looked up: the route answers
+/// [`try_later`], for "not yours" would be wrong of an admin.
+pub async fn is_active_admin(pubkey: &str, env: &Env) -> std::result::Result<bool, LookupFailed> {
+    if !is_admin(pubkey, env).await? {
+        return Ok(false);
+    }
+    match refusal(pubkey, env).await {
+        Some(LOOKUP_FAILED_REASON) => Err(LookupFailed),
+        refused => Ok(refused.is_none()),
+    }
+}
+
+/// The response when a lookup that decides failed.
+pub fn try_later(env: &Env) -> worker::Result<worker::Response> {
+    crate::http::error_json(env, LOOKUP_FAILED_REASON, 503)
+}
+
+/// The same, as the checks above answer it.
+fn try_again() -> (serde_json::Value, u16) {
+    (serde_json::json!({ "error": LOOKUP_FAILED_REASON }), 503)
 }
 
 /// Why an admin's request that writes is refused, if it is.
@@ -242,7 +232,9 @@ mod tests {
                 }
             }
         }
-        assert_eq!(writes, 19);
+        // 19 that write, and the reads of moderation actions, both lists of
+        // reports and registrations.
+        assert_eq!(writes, 23);
         // Invites (create, revoke), recipient keys (revoke, epoch) and receipts.
         assert_eq!(either, 5);
         plain.sort();
@@ -259,6 +251,18 @@ mod tests {
             "recipient_keys.rs",
         ];
         assert_eq!(plain, reads);
+    }
+
+    /// A device key is refused before anybody is made an admin.
+    #[test]
+    fn a_grant_asks_whether_it_is_a_device_key() {
+        let src = include_str!("admins.rs");
+        let body = src.split_once("async fn handle_add(").unwrap().1;
+        let body = &body[..body.find("\n}\n").unwrap()];
+        let asked = body
+            .find("if let Some(reason) = admin_grant_refusal(")
+            .unwrap();
+        assert!(asked < body.find("prepare(").unwrap());
     }
 
     #[test]

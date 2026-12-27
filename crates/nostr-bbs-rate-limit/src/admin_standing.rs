@@ -5,9 +5,10 @@
 use nostr_bbs_core::admin_standing::{
     self as rule, Admins, LookupFailed, SuspensionRow, SUSPENSION_SQL,
 };
+use nostr_bbs_core::nip98::is_canonical_pubkey;
 use nostr_bbs_core::{
-    admin_pubkeys_from_env_str, feature_gate::DEVICE_KEYS_ENABLED_VAR, switches, PubkeyRow,
-    ADMIN_PUBKEYS_VAR, WHITELIST_ADMIN_LIST_SQL,
+    admin_pubkeys_from_env_str, feature_gate::DEVICE_KEYS_ENABLED_VAR, is_static_admin, switches,
+    IsAdminRow, PubkeyRow, ADMIN_PUBKEYS_VAR, WHITELIST_ADMIN_LIST_SQL, WHITELIST_IS_ADMIN_SQL,
 };
 use serde::Deserialize;
 use wasm_bindgen::JsValue;
@@ -120,9 +121,65 @@ pub async fn admin_grant_refusal(pubkey: &str, env: &Env, relay_db: &str) -> Opt
     )
 }
 
+/// Whether `pubkey` is flagged as an admin on the relay. No row is no admin, and a
+/// lookup that failed is neither. `relay_db`: the binding of the relay's database.
+pub async fn is_flagged_admin(
+    pubkey: &str,
+    env: &Env,
+    relay_db: &str,
+) -> Result<bool, LookupFailed> {
+    let db = env.d1(relay_db).map_err(|_| LookupFailed)?;
+    let stmt = db.prepare(WHITELIST_IS_ADMIN_SQL);
+    let stmt = stmt.bind(&[JsValue::from_str(pubkey)]);
+    let row = stmt.map_err(|_| LookupFailed)?;
+    let row = row.first::<IsAdminRow>(None).await;
+    let row = row.map_err(|_| LookupFailed)?;
+    Ok(row.is_some_and(|row| row.is_admin == 1))
+}
+
+/// Whether `pubkey` is an admin: one of the configuration
+/// ([`ADMIN_PUBKEYS_VAR`]), which takes no lookup, or
+/// [flagged](is_flagged_admin). `relay_db`: the binding of the relay's database.
+pub async fn is_admin(pubkey: &str, env: &Env, relay_db: &str) -> Result<bool, LookupFailed> {
+    Ok(
+        is_static_admin(pubkey, &configured(env))
+            || is_flagged_admin(pubkey, env, relay_db).await?,
+    )
+}
+
+/// The admins of the configuration, as written there.
+fn configured(env: &Env) -> String {
+    let set = env.var(ADMIN_PUBKEYS_VAR).map(|v| v.to_string());
+    set.unwrap_or_default()
+}
+
+/// Whether `pubkey` is a member of the relay, suspended ones included.
+const MEMBER_SQL: &str = "SELECT pubkey FROM whitelist WHERE pubkey = ?1";
+
+/// Whether `pubkey` is a member of the relay, or an admin of the configuration.
+/// `relay_db`: the binding of the relay's database.
+pub async fn is_member(pubkey: &str, env: &Env, relay_db: &str) -> Result<bool, LookupFailed> {
+    if is_static_admin(pubkey, &configured(env)) {
+        return Ok(true);
+    }
+    let db = env.d1(relay_db).map_err(|_| LookupFailed)?;
+    let stmt = db
+        .prepare(MEMBER_SQL)
+        .bind(&[JsValue::from_str(pubkey)])
+        .map_err(|_| LookupFailed)?;
+    let row = stmt.first::<PubkeyRow>(None).await;
+    Ok(row.map_err(|_| LookupFailed)?.is_some())
+}
+
 struct Relay<'a> {
     env: &'a Env,
     db: &'a str,
+}
+
+/// Those of `admins` who could sign in: a key in another spelling never verifies.
+fn who_sign_in(mut admins: Vec<String>) -> Vec<String> {
+    admins.retain(|key| is_canonical_pubkey(key));
+    admins
 }
 
 impl Admins for Relay<'_> {
@@ -131,17 +188,19 @@ impl Admins for Relay<'_> {
         let rows = db.prepare(WHITELIST_ADMIN_LIST_SQL).all().await;
         let rows = rows.and_then(|found| found.results::<PubkeyRow>());
         let rows = rows.map_err(|_| LookupFailed)?;
-        let fixed = self.env.var(ADMIN_PUBKEYS_VAR);
-        let fixed = fixed.map(|v| v.to_string()).unwrap_or_default();
-        let mut admins = admin_pubkeys_from_env_str(&fixed);
+        let mut admins = admin_pubkeys_from_env_str(&configured(self.env));
         admins.extend(rows.into_iter().map(|row| row.pubkey));
-        Ok(admins)
+        Ok(who_sign_in(admins))
     }
 
     /// Whether or not this worker honours device keys: the other one may.
     async fn owner(&self, key: &str) -> Result<Option<String>, LookupFailed> {
         let link = device_link(key, self.env, self.db).await?;
         Ok(link.map(|link| link.owner_pubkey))
+    }
+
+    async fn is_member(&self, key: &str) -> Result<bool, LookupFailed> {
+        is_member(key, self.env, self.db).await
     }
 
     async fn suspension(&self, key: &str) -> Result<(bool, bool), LookupFailed> {
@@ -215,6 +274,20 @@ mod tests {
         assert!(link("a").is_err());
     }
 
+    /// An entry that is no key in the spelling that verifies counts for nobody.
+    #[test]
+    fn an_entry_nobody_signs_in_with_is_not_counted() {
+        let key = "ab".repeat(32);
+        let entries = [
+            key.clone(),
+            key.to_uppercase(),
+            format!("{key}0"),
+            "npub1xyz".into(),
+            key[..63].into(),
+        ];
+        assert_eq!(who_sign_in(entries.into()), [key]);
+    }
+
     /// The admins counted are those flagged on the table the relay makes.
     #[test]
     fn the_flagged_admins_are_listed() {
@@ -229,5 +302,9 @@ mod tests {
         let mut found = db.prepare(WHITELIST_ADMIN_LIST_SQL).unwrap();
         let found = found.query_map([], |row| row.get::<_, String>(0)).unwrap();
         assert_eq!(found.map(Result::unwrap).collect::<Vec<_>>(), ["a"]);
+        for (key, member) in [("a", true), ("b", true), ("c", false)] {
+            let found = db.prepare(MEMBER_SQL).unwrap().exists([key]).unwrap();
+            assert_eq!(found, member, "{key}");
+        }
     }
 }

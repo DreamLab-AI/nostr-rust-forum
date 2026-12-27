@@ -6,10 +6,15 @@ All notable changes to `nostr-bbs-core` are recorded here. Format follows
 
 ## [Unreleased]
 
+## [1.0.0-beta.29] — 2026-12-27
+
+Moves in lockstep with `nostr-bbs-config`, `nostr-bbs-mesh` and `nostr-bbs-rate-limit`.
+
 - `solid-pod-rs` 0.5.0-alpha.27 to 0.5.0-alpha.30 (caret requirement, optional, feature `did`).
-- New module `admin_standing`: whether an admin who is suspended or silenced may change something, for every worker that has
-  admin routes. `admin_refusal` gives the answer, over what the caller reads through the `Admins` trait. `grant_refusal`
-  says whether a key can be made an admin: a device key cannot.
+- New module `admin_standing`: whether an admin who is suspended or silenced may change something, for a worker's admin
+  routes. `admin_refusal` gives the answer, over what the caller reads through the `Admins` trait. `grant_refusal`
+  says whether a key can be made an admin: a device key cannot. `Admins::is_member` says whether a device key still has an
+  owner to answer for it, and `OWNER_GONE` is the refusal without one.
 
 ## [1.0.0-beta.28] — 2026-12-27
 

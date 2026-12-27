@@ -27,6 +27,7 @@
 //! `/pay/.withdraw` answer 410: the first debited sats for a token nothing
 //! recorded, the second credited sats for a token nothing debited.
 
+use nostr_bbs_core::admin_standing::{refusal_status, LOOKUP_FAILED_REASON};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use solid_pod_rs::payments::{
@@ -723,6 +724,9 @@ pub struct Caller<'a> {
 
 /// Everything a pay route needs besides the database and the explorer.
 pub struct PayContext<'a> {
+    /// Why the caller, if an admin, may change nothing
+    /// ([`nostr_bbs_core::admin_standing`]).
+    pub admin_refused: Option<&'static str>,
     /// The pay configuration.
     pub config: &'a PayConfig,
     /// Unix seconds.
@@ -731,6 +735,11 @@ pub struct PayContext<'a> {
     pub master_secret: Option<&'a [u8; 32]>,
     /// Job expiry, seconds.
     pub job_expiry_secs: i64,
+}
+
+/// Is this route an admin's?
+pub fn route_takes_an_admin(pay_path: &str) -> bool {
+    pay_path == ".cleanup"
 }
 
 /// Does this route need the master secret? (Only these two read it.)
@@ -1317,14 +1326,14 @@ pub async fn recover_orphaned_jobs<D: LedgerDb + ?Sized>(
 
 /// Admin check: relay `whitelist.is_admin` (shared SQL
 /// from [`nostr_bbs_core::admin_shared`]).
-async fn is_admin<D: LedgerDb + ?Sized>(db: &D, pubkey: &str) -> bool {
+async fn is_admin<D: LedgerDb + ?Sized>(db: &D, pubkey: &str) -> Result<bool, String> {
     let listed = db
         .first(Stmt::new(
             nostr_bbs_core::WHITELIST_IS_ADMIN_SQL,
             vec![pubkey.into()],
         ))
-        .await;
-    matches!(listed, Ok(Some(row)) if u64_field(&row, "is_admin") == 1)
+        .await?;
+    Ok(listed.is_some_and(|row| u64_field(&row, "is_admin") == 1))
 }
 
 /// `POST /pay/.cleanup`: admin-only orphan recovery.
@@ -1333,8 +1342,13 @@ async fn cleanup<D: LedgerDb + ?Sized>(
     ctx: &PayContext<'_>,
     caller: Caller<'_>,
 ) -> PayReply {
-    if !is_admin(db, caller.pubkey).await {
-        return PayReply::err(403, "Admin access required");
+    match is_admin(db, caller.pubkey).await {
+        Ok(true) => {}
+        Ok(false) => return PayReply::err(403, "Admin access required"),
+        Err(_) => return PayReply::err(503, LOOKUP_FAILED_REASON),
+    }
+    if let Some(reason) = ctx.admin_refused {
+        return PayReply::err(refusal_status(reason), reason);
     }
     match recover_orphaned_jobs(db, caller.request_id, ctx.now).await {
         Ok(n) => PayReply::ok(json!({ "status": "ok", "recovered_jobs": n })),

@@ -224,6 +224,8 @@ struct Relay {
     silenced: Vec<&'static str>,
     banned: Vec<&'static str>,
     admins: Vec<&'static str>,
+    /// Who is no longer a member.
+    gone: Vec<&'static str>,
     /// Owners looked up now, not from memory.
     lookups: std::cell::Cell<usize>,
     /// The lookups that fail: `owner`, `owner now`, or a member's suspension.
@@ -273,6 +275,11 @@ impl Standings for Relay {
 
     async fn is_admin(&self, key: &str) -> bool {
         self.admins.contains(&key)
+    }
+
+    async fn is_member(&self, key: &str) -> Result<bool, LookupFailed> {
+        self.looked_up("member")?;
+        Ok(!self.gone.contains(&key))
     }
 
     fn now(&self) -> i64 {
@@ -479,4 +486,37 @@ fn topic_groups_refuse_by_the_answer() {
         "ifletSome(refusal)=admin_refusal(author,None,&self.env).await{returnErr(refusal);}";
     let asked = src.find(refused).unwrap();
     assert!(asked < src.find("self.groups_for(channel).await?;").unwrap());
+}
+
+/// An admin's device key whose owner is no longer a member publishes nothing but
+/// what a banned member may. One that is no admin is judged by itself.
+#[test]
+fn an_admins_device_key_needs_its_owner() {
+    let relay = |signed_in: &'static str| Relay {
+        signed_in: Some(signed_in),
+        devices: vec![("device", "owner", true)],
+        admins: vec!["device"],
+        gone: vec!["owner"],
+        ..Relay::default()
+    };
+    for (signed_in, author) in [("device", "device"), ("me", "device"), ("device", "me")] {
+        let mut relay = relay(signed_in);
+        for revoked in [false, true] {
+            relay.revoked = revoked;
+            assert_eq!(
+                answer(&relay, 1, author),
+                Some(OWNER_GONE),
+                "{signed_in}, {author}"
+            );
+        }
+        assert_eq!(answer(&relay, 3, author), None);
+        relay.failing = vec!["member"];
+        assert_eq!(answer(&relay, 1, author), Some(LOOKUP_FAILED_REASON));
+        relay.failing.clear();
+        relay.admins.clear();
+        assert_eq!(answer(&relay, 1, author), None);
+        relay.admins.push("device");
+        relay.gone.clear();
+        assert_eq!(answer(&relay, 1, author), None);
+    }
 }

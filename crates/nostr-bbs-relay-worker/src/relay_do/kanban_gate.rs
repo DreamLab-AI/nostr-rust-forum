@@ -600,16 +600,17 @@ impl NostrRelayDO {
         if decision_window_exhausted(rows_read, decision.is_some()) {
             return KanbanGate::Refused(ApprovalRefusal::Unverifiable);
         }
-        // Whether somebody decided on their own request hangs on both.
+        // Whether somebody decided on their own request hangs on both, and a
+        // device key is its owner's here after it is revoked too.
         let decider_principal = match decision {
-            Some((ev, _)) => match self.effective_pubkey(&ev.pubkey).await {
-                Ok(principal) => Some(principal.to_ascii_lowercase()),
+            Some((ev, _)) => match self.answering_member(&ev.pubkey).await {
+                Ok(member) => Some(member.to_ascii_lowercase()),
                 Err(_) => return KanbanGate::Refused(ApprovalRefusal::Unverifiable),
             },
             None => None,
         };
-        let requester_principal = match self.effective_pubkey(&request.pubkey).await {
-            Ok(principal) => principal.to_ascii_lowercase(),
+        let requester_principal = match self.answering_member(&request.pubkey).await {
+            Ok(member) => member.to_ascii_lowercase(),
             Err(_) => return KanbanGate::Refused(ApprovalRefusal::Unverifiable),
         };
         let consumed_by = match self.kanban_consumed_by(&request_id).await {
@@ -1662,12 +1663,27 @@ mod tests {
         assert_eq!(log_statements(gates), [refusal; 3]);
         assert_eq!(log_statements(release), [""; 0]);
         let reached = reached_functions(handler, &[gates, release, own]);
-        for name in ["is_deleted", "rotation_memo", "effective_pubkey"] {
+        for name in ["is_deleted", "rotation_memo", "answering_member"] {
             assert!(reached.iter().any(|(n, _)| *n == name), "{name}");
         }
         for (name, body) in reached {
             assert_eq!(log_statements(body), [""; 0], "{name}");
         }
+    }
+
+    /// Whoever decides on a request and whoever made it are told apart by the member
+    /// who answers for each key, never by whom it acts for.
+    #[test]
+    fn a_decision_on_ones_own_request_is_told_by_the_owner() {
+        let src = include_str!("kanban_gate.rs");
+        let code = src.split_once("#[cfg(test)]").unwrap().0;
+        for key in ["&ev.pubkey", "&request.pubkey"] {
+            assert!(
+                code.contains(&format!("self.answering_member({key})")),
+                "{key}"
+            );
+        }
+        assert!(!code.contains("effective_pubkey"));
     }
 
     /// The functions defined in `src`, by name, each up to its closing brace.

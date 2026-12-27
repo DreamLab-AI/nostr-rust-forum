@@ -3,8 +3,8 @@
 # is torn down only by its owner or an admin, that every search route but the
 # status asks for an admin, whom the auth worker serves a kanban case, and that a
 # suspended or silenced admin writes nothing there, nor through a device key, there
-# or on the relay. Also
-# for whom the pod lists a folder and what it says about a file it serves.
+# or on the relay, and changes nothing of another's pod. Also for whom the pod lists
+# a folder and what it says about a file it serves.
 #
 # Runs each with `wrangler dev --local` (workerd and miniflare; local D1, R2 and
 # KV under a throwaway directory, no remote binding, no credentials) and
@@ -115,7 +115,7 @@ reader_pk="$(key READER)"
 cd "$pod"
 replay="CREATE TABLE IF NOT EXISTS nip98_replay (event_id TEXT PRIMARY KEY, expires_at INTEGER NOT NULL);"
 wrangle d1 execute nostr-bbs-auth --command "$replay"
-wrangle d1 execute nostr-bbs-relay --command "CREATE TABLE whitelist (pubkey TEXT PRIMARY KEY, is_admin INTEGER NOT NULL DEFAULT 0, cohorts TEXT NOT NULL DEFAULT '[]', expires_at INTEGER); \
+wrangle d1 execute nostr-bbs-relay --command "CREATE TABLE whitelist (pubkey TEXT PRIMARY KEY, is_admin INTEGER NOT NULL DEFAULT 0, cohorts TEXT NOT NULL DEFAULT '[]', expires_at INTEGER, suspended_until INTEGER, silenced INTEGER NOT NULL DEFAULT 0); \
   INSERT INTO whitelist (pubkey, is_admin) VALUES ('$admin_pk', 1), ('$owner_pk', 0), ('$other_pk', 0);"
 echo note >"$state/note.txt"
 for pk in "$owner_pk" "$other_pk"; do
@@ -189,6 +189,17 @@ export FORUM_ORIGIN="http://127.0.0.1:$((port + 1))"
 start /health --var "EXPECTED_ORIGIN:$FORUM_ORIGIN" --var "MEDIA_TICKET_KEY:$(openssl rand -hex 32)" \
   --var "$zones"
 log "running the pod tests"
+standing() { wrangle d1 execute nostr-bbs-relay --command "UPDATE whitelist SET $1 WHERE pubkey = '$admin_pk';"; }
+standing "suspended_until = 99999999999"
+GATES_REFUSAL="blocked: account suspended" run_test a_sanctioned_admin_changes_no_pod
+standing "suspended_until = 1, silenced = 1"
+GATES_REFUSAL="blocked: account silenced (read-only)" run_test a_sanctioned_admin_changes_no_pod
+standing "silenced = 0"
+wrangle d1 execute nostr-bbs-relay --command "ALTER TABLE whitelist RENAME COLUMN silenced TO was_silenced;"
+GATES_REFUSAL="error: the relay is busy and could not check membership; try again" \
+  run_test a_sanctioned_admin_changes_no_pod
+wrangle d1 execute nostr-bbs-relay --command "ALTER TABLE whitelist RENAME COLUMN was_silenced TO silenced;"
+GATES_REFUSAL="" run_test a_sanctioned_admin_changes_no_pod
 run_test a_pod_is_torn_down_by_its_owner_or_an_admin
 run_test a_folder_is_listed_for_its_owner_and_whom_it_names
 run_test a_pod_file_cannot_run_a_script_whatever_its_type
@@ -232,6 +243,8 @@ for migration in 0009_events 0004_event_tags 0002_governance 0005_governance_rec
   wrangle d1 execute nostr-bbs-relay --file "$root/crates/nostr-bbs-relay-worker/migrations/$migration.sql"
 done
 cat >"$state/cases.sql" <<SQL
+CREATE TABLE reports (report_event_id TEXT, reporter_pubkey TEXT, reported_event_id TEXT, reported_pubkey TEXT,
+  reason TEXT, reason_text TEXT, status TEXT, created_at INTEGER);
 INSERT INTO whitelist (pubkey, added_at, is_admin, cohorts) VALUES
   ('$admin_pk', 1, 1, '[]'), ('$owner_pk', 1, 0, '["a"]'),
   ('$reader_pk', 1, 0, '["a"]'), ('$other_pk', 1, 0, '[]');
@@ -251,7 +264,6 @@ start /health --config "$config"
 log "running the auth test"
 run_test a_kanban_case_is_served_to_admins_and_whoever_asked
 run_test the_auth_worker_reads_a_switch_without_quotes
-standing() { wrangle d1 execute nostr-bbs-relay --command "UPDATE whitelist SET $1 WHERE pubkey = '$admin_pk';"; }
 GATES_REFUSAL="" run_test a_sanctioned_admin_writes_nothing
 standing "suspended_until = 99999999999"
 GATES_REFUSAL="blocked: account suspended" run_test a_sanctioned_admin_writes_nothing

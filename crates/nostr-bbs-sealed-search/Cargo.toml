@@ -6,6 +6,8 @@ edition = "2021"
 description = "Sealed per-zone vector search for end-to-end-encrypted forum zones (browser + builder)"
 license = "AGPL-3.0-only"
 repository = "https://github.com/DreamLab-AI/nostr-rust-forum"
+# On `wasm32`, or without `model`. A native build with `model` needs 1.94 on
+# x86-64 (`candle-core` 0.11.1), which the index builder states.
 rust-version = "1.89"
 
 [features]
@@ -16,8 +18,8 @@ seal = ["dep:age", "dep:bech32"]
 model = ["dep:getrandom3", "dep:candle-core", "dep:candle-nn", "dep:unicode-normalization", "dep:unicode-general-category"]
 
 [dependencies]
-candle-core = { version = "0.9", default-features = false, optional = true }
-candle-nn = { version = "0.9", default-features = false, optional = true }
+candle-core = { version = "0.11.1", default-features = false, optional = true }
+candle-nn = { version = "0.11.1", default-features = false, optional = true }
 age = { version = "0.11", default-features = false, optional = true }
 hkdf = { workspace = true }
 hmac = { workspace = true }

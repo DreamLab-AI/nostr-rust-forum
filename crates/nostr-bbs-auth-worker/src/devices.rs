@@ -36,7 +36,7 @@ use nostr_bbs_core::feature_gate::DEVICE_KEYS_ENABLED_VAR;
 use serde::Deserialize;
 use serde_json::json;
 use wasm_bindgen::JsValue;
-use worker::{Env, Response, Result};
+use worker::{Env, Error, Response, Result};
 
 use crate::admin::{canonical_url, is_admin, now_secs, require_authed};
 use crate::http::{error_json, json_response};
@@ -271,7 +271,8 @@ async fn is_known_principal(
     pubkey_lc: &str,
 ) -> Result<bool> {
     // Admin set (static ∪ whitelist.is_admin).
-    if is_admin(pubkey_lc, env).await {
+    let admin = is_admin(pubkey_lc, env).await;
+    if admin.map_err(|_| Error::RustError(LOOKUP_FAILED_REASON.into()))? {
         return Ok(true);
     }
     for sql in PRINCIPAL_SQL {

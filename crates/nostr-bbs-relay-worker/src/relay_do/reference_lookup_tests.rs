@@ -999,7 +999,8 @@ fn a_refusal_does_not_say_whether_a_hidden_thing_exists() {
         .find("let scope = self.resolve_reference_scope(&event")
         .unwrap()..];
     let position = |text: &str| handler.find(text).unwrap();
-    let asked = position("if let Some(reason) = reference_unseen(&scope, is_admin, can_read) {");
+    let asked = position("match judged_by_groups(self, &principal, judge).await {");
+    assert!(position("reference_unseen(&scope, is_admin, ") < asked);
     assert!(asked < position("self.reference_pinned_zones(&event"));
     assert!(asked < position("trust::has_zone_write_access("));
 }
