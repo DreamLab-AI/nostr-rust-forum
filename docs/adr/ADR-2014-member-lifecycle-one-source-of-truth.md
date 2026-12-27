@@ -390,7 +390,8 @@ In source and tested; not deployed, and the fold has not been run. No header fie
 In source and tested. No header field changes.
 
 - **A suspended or silenced admin changes nothing on the relay.** Every admin route that writes, and topic groups, refuse them
-  with the reason their events are refused with (`nostr_bbs_core::admin_standing`). Admin routes that only read stay open to them.
+  with the reason their events are refused with (`nostr_bbs_core::admin_standing`). Admin routes that only read stay open to them,
+  but for those that show what is written about members: notes, the audit log, moderation actions, reports and registrations.
 - **One exception, so that a relay is never left without an admin.** An admin lifts their own suspension or silence when no
   other admin is in good standing: neither suspended nor silenced, and for a device key nor is its owner. The admins of
   `ADMIN_PUBKEYS` count. Lifting another's state is no exception, or two sanctioned admins could free each other.
@@ -405,4 +406,12 @@ In source and tested. No header field changes.
   acting for them.
 - **A failed lookup refuses.** When a suspension, a silence or a device key's owner cannot be looked up, a write is refused with
   "try again", as for a ban. A relay on which no device key was ever registered has no table of them, and that is no failure.
-  What is read under a failed owner lookup is what the device key itself may read.
+  What is read under a failed owner lookup is what the device key itself may read. Whether somebody is an admin is a lookup
+  too: when it fails, an admin route answers `503`.
+- **The pod worker asks too**, of an admin who changes something of another's: a storage limit, provisioning, tearing down,
+  settling payment reservations, and deleting a file in a zone. An owner's own pod is not asked about.
+- **A device key needs its owner.** An admin's device key whose owner is neither a member nor in `ADMIN_PUBKEYS` changes
+  nothing and does not count as in good standing: nobody is left to answer for it.
+- **Who counts.** An entry that is not a key in lower-case hex never signs in, so it is not counted. An admin whose key is lost
+  cannot be told from one who is away, and is counted. If that leaves nobody who can act, the operator lists a new key in
+  `ADMIN_PUBKEYS`: that admin is in good standing and lifts the others' states.

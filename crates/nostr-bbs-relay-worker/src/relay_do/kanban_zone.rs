@@ -21,6 +21,7 @@ use nostr_bbs_core::{
     ZONE_TAG,
 };
 
+use super::membership::{judged_by_groups, Groups};
 use super::nip_handlers::{reference_unseen, RefScope, ViewerContext};
 use super::read_cache::TtlCache;
 use super::reference_lookup::{Limit, RefZone, ZoneRule};
@@ -615,11 +616,14 @@ impl NostrRelayDO {
         principal: &str,
         is_admin: bool,
     ) -> Result<Option<String>, &'static str> {
-        let (cohorts, _) = self.cached_viewer_cohorts(principal).await;
         let zones = ZoneConfig::load(&self.env);
-        let can_read = |zone: &str| zones.can_read(zone, &cohorts, false);
         let boards = self.boards();
-        boards.write_zone(event, is_admin, can_read).await
+        let judge = async |(cohorts, _): &Groups| {
+            let can_read = |zone: &str| zones.can_read(zone, cohorts, false);
+            boards.write_zone(event, is_admin, can_read).await
+        };
+        let (zone, _) = judged_by_groups(self, principal, judge).await?;
+        Ok(zone)
     }
 
     /// Who may read a kanban event.
@@ -650,14 +654,17 @@ impl NostrRelayDO {
             return None;
         }
         quoted(event)?;
-        let (cohorts, _) = self.cached_viewer_cohorts(principal).await;
         let zones = ZoneConfig::load(&self.env);
-        let can_read = |zone: &str| zones.can_read(zone, &cohorts, false);
         let boards = self.boards();
-        let refusal = boards.quote_refusal(event, is_admin, can_read);
-        if let Some(reason) = refusal.await {
-            return Some(reason);
-        }
+        let judge = async |(cohorts, _): &Groups| {
+            let can_read = |zone: &str| zones.can_read(zone, cohorts, false);
+            let refusal = boards.quote_refusal(event, is_admin, can_read);
+            refusal.await.map_or(Ok(()), Err)
+        };
+        let (cohorts, _) = match judged_by_groups(self, principal, judge).await {
+            Ok(((), groups)) => groups,
+            Err(reason) => return Some(reason),
+        };
         let zone = read_zone_tag(event)?;
         if is_admin {
             return None;
@@ -994,12 +1001,14 @@ mod tests {
              self.kanban_card_event(pubkey, d).await }",
             "async fn request(&self, id: &str) -> Result<Option<NostrEvent>, ()> { \
              self.kanban_request_event(id).await }",
-            "let boards = self.boards(); boards.write_zone(event, is_admin, can_read).await }",
+            "boards.write_zone(event, is_admin, can_read).await }; \
+             let (zone, _) = judged_by_groups(self, principal, judge).await?; Ok(zone)",
             "{ self.boards().readers(event).await }",
             "{ self.boards().quote_readers(event).await }",
-            "let boards = self.boards(); \
-             let refusal = boards.quote_refusal(event, is_admin, can_read); \
-             if let Some(reason) = refusal.await { return Some(reason); }",
+            "let refusal = boards.quote_refusal(event, is_admin, can_read); \
+             refusal.await.map_or(Ok(()), Err) }; \
+             let (cohorts, _) = match judged_by_groups(self, principal, judge).await { \
+             Ok(((), groups)) => groups, Err(reason) => return Some(reason), };",
         ] {
             assert!(own.contains(lines), "{lines}");
         }

@@ -10,7 +10,13 @@
 //! An admin is in good standing when neither they nor, for a device key, their
 //! owner is suspended or silenced. The admins of the deployment's configuration
 //! ([`ADMIN_PUBKEYS_VAR`](crate::ADMIN_PUBKEYS_VAR)) count, as they do everywhere
-//! else. What could not be looked up refuses, and can be tried again.
+//! else. A device key whose owner is no longer a member is not: nobody is left to
+//! answer for it. What could not be looked up refuses, and can be tried again.
+//!
+//! An admin entry that cannot sign in, because it is not a key in the one spelling
+//! that verifies, is not counted. One whose key is lost cannot be told from any
+//! other and is. The operator gets past it by listing a new key in the
+//! configuration: that admin is in good standing and lifts the others' states.
 //!
 //! The rule asks through [`Admins`]; `nostr-bbs-rate-limit` answers from the
 //! relay's database.
@@ -88,6 +94,9 @@ pub fn refusal_status(reason: &str) -> u16 {
     }
 }
 
+/// The refusal of an admin's device key whose owner is no longer a member.
+pub const OWNER_GONE: &str = "blocked: the owner of this device key is no longer a member";
+
 /// The refusal to make a device key an admin. It acts for its owner, and an admin
 /// acts for themselves.
 pub const DEVICE_KEY_REFUSAL: &str = "blocked: a device key cannot be made an admin";
@@ -108,6 +117,8 @@ pub trait Admins {
     fn admins(&self) -> impl Future<Output = Result<Vec<String>, LookupFailed>>;
     /// The member whose device key it is or, once revoked, was.
     fn owner(&self, key: &str) -> impl Future<Output = Result<Option<String>, LookupFailed>>;
+    /// Whether the key is a member's, or an admin's of the configuration.
+    fn is_member(&self, key: &str) -> impl Future<Output = Result<bool, LookupFailed>>;
     /// Whether the member is `(suspended, silenced)`.
     fn suspension(&self, key: &str) -> impl Future<Output = Result<(bool, bool), LookupFailed>>;
 }
@@ -123,15 +134,21 @@ async fn standing<A: Admins>(relay: &A, key: &str) -> (Option<&'static str>, Opt
             None
         }
     };
+    let mut gone = false;
     if let Some(owner) = &owner {
         standings.push(relay.suspension(owner).await);
+        match relay.is_member(owner).await {
+            Ok(member) => gone = !member,
+            Err(failed) => standings.push(Err(failed)),
+        }
     }
-    (suspension_refusal(&standings), owner)
+    let refused = suspension_refusal(&standings).or(gone.then_some(OWNER_GONE));
+    (refused, owner)
 }
 
 /// Why a request of `admin`'s, who is known to be one, is refused, if it is.
-/// `lifts` is the member whose
-/// suspension or silence it lifts, for a request that does only that.
+/// `lifts` is the member whose suspension or silence it lifts, for a request that
+/// does only that.
 pub async fn admin_refusal<A: Admins>(
     relay: &A,
     admin: &str,
@@ -140,7 +157,7 @@ pub async fn admin_refusal<A: Admins>(
     let (refused, owner) = standing(relay, admin).await;
     let why = refused?;
     let own = lifts.is_some_and(|key| key == admin || Some(key) == owner.as_deref());
-    if !own || why == LOOKUP_FAILED_REASON {
+    if !own || !matches!(why, SUSPENDED | SILENCED) {
         return Some(why);
     }
     let Ok(admins) = relay.admins().await else {

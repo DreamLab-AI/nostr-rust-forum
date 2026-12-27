@@ -34,6 +34,21 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
   - The rule is in `nostr-bbs-core` (`admin_standing`), and what it reads in `nostr-bbs-rate-limit` (`admin_standing`).
   - When the relay cannot look up a suspension, a silence or the owner of a device key, it refuses with "try again", as it does
     for a ban. The admin routes then answer `503`.
+- **The same rule for the pod worker, and for what is read about members**, `nostr-bbs-pod-worker`,
+  `nostr-bbs-relay-worker`, `nostr-bbs-auth-worker`, `nostr-bbs-core`, `nostr-bbs-rate-limit`. No schema change.
+  - A suspended or silenced admin sets no pod's storage limit, provisions or tears down no pod of another's, settles no
+    payment reservations and deletes no file of another's in a zone. Their own pod stays theirs.
+  - Notes on a member, the audit log, moderation actions, reports and registrations are read by an admin in good standing.
+  - An admin's device key needs an owner who is a member, or an admin of `ADMIN_PUBKEYS`: without one it is no admin in
+    good standing, and is refused as a suspended admin is.
+  - An admin entry that is not a key in lower-case hex signs in nowhere and is not counted as an admin in good standing.
+    If the only other admin has lost their key, the operator lists a new key in `ADMIN_PUBKEYS`.
+  - When it cannot be looked up whether somebody is an admin, the answer is `503`, to try again, and not "not an admin".
+  - In a pod's zone media, a revoked device key answers for its owner's suspension, and a device key that cannot be looked
+    up is `503`.
+- **Kanban: nobody decides on their own request with a device key**, revoked or not, `nostr-bbs-relay-worker`.
+- **A member who has just been given a group is not told that a board is unknown**, `nostr-bbs-relay-worker`. Before that
+  refusal the relay reads the member's groups again, once. Groups that cannot be read are "try again".
 - **What names something the relay cannot place is its author's**, `nostr-bbs-relay-worker`. No schema change.
   - A reaction or comment on something this relay no longer holds is shown only to its writer, and so is one the relay cannot
     place for another reason. Admins do not see it. They still read every report.

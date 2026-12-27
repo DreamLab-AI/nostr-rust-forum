@@ -22,6 +22,7 @@
 //! (solidpayorg/teller `lib/teller.mjs`).
 
 use nostr_bbs_core::d1_helpers::{js_i64, js_str};
+use nostr_bbs_rate_limit::admin_standing::admin_refusal;
 use serde_json::Value;
 use wasm_bindgen::JsValue;
 use worker::*;
@@ -219,7 +220,16 @@ pub async fn handle_pay_route(
         None
     };
 
+    // Asked only for the one route that takes an admin.
+    let admin_refused = match caller {
+        Some(caller) if pay_ledger::route_takes_an_admin(pay_path) => {
+            admin_refusal(caller.pubkey, None, env, "RELAY_DB").await
+        }
+        _ => None,
+    };
+
     let ctx = PayContext {
+        admin_refused,
         config,
         now: now_epoch_secs(),
         master_secret: master_secret.as_deref(),

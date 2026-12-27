@@ -706,14 +706,11 @@ impl Key {
         }
     }
 
-    /// Roughly its part of a statement's text.
+    /// Its part of a statement's text, as it is written there, and a little for
+    /// itself.
     fn cost(&self) -> usize {
         const EACH: usize = 16;
-        EACH + match self {
-            Self::Id(id) | Self::Envelopes(id) => id.len(),
-            Self::Address(_, author, d) => author.len() + d.len(),
-            Self::List(_, author) => author.len(),
-        }
+        EACH + self.json().len()
     }
 }
 
