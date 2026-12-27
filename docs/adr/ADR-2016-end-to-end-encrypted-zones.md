@@ -164,7 +164,10 @@ leaves room to migrate.
   once per page load at an admin's sign-in to every eligible member the
   device's ledger has no record of. An admin signed in through a NIP-07
   extension is told how many grants are waiting rather than sent a sweep,
-  since an extension may prompt for each encryption and signature. No server
+  since an extension may prompt for each encryption and signature. Counting
+  them takes signatures too, so it is done only with automatic opening on
+  ("What starts it, with an extension" below); without it, Admin →
+  Encryption shows them. No server
   or agent holds a key to grant on anyone's behalf.
 - Which members hold a key is known only for grants sent from the granting
   admin's device.
@@ -322,6 +325,15 @@ only after pressing the button once, and again after a key was replaced. A messa
 far it has read its grants from passing it, so it is offered again after a reload. A live poker table follows the same rule:
 the house's moves arrive as messages, so it shows the same button and switch, and it says hello to the house once, since
 each hello is two requests to the extension.
+
+**The member's own synced copies.** Read marks and followed topics are kept on the relay, encrypted to the member. Reading
+one costs an extension one request and writing one costs two, so they follow the same rule: with the choice on they sync by
+themselves, and with it off they sync at the end of a run the member starts, whose number of requests includes them. Until
+then they stay on the device.
+
+**An administrator's member list, and a first profile.** The notice that somebody has joined needs a signed read of the
+member list, so with an extension it follows the same rule: by itself with the choice on, one request of the run with it
+off. A first profile is only ever signed in a run the member starts, after the relay has said that there is none.
 
 **When a zone has a newer key.** The client learns of it from a post that names the key, or from the relay refusing a post
 under the old one (ADR-2040). Either way "Check my keys" appears until a newer key is held. Before that nothing on the page

@@ -8,7 +8,9 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::spawn_local;
 
 use crate::auth::use_auth;
-use crate::components::draft_indicator::{clear_draft, load_draft, save_draft, DraftIndicator};
+use crate::components::draft_indicator::{
+    clear_draft, follow_returned, load_draft, save_draft, with_unsent, DraftIndicator,
+};
 use crate::components::emoji_picker::EmojiPicker;
 use crate::components::mention_autocomplete::{
     local_candidates, merge_candidates, search_profiles, MentionAutocomplete, MentionCandidate,
@@ -513,6 +515,7 @@ pub(crate) fn MessageInput(
     let draft_closure: PendingTimerClosure = StoredValue::new(None);
     let schedule_draft_save = {
         let cid = channel_id.clone();
+        let owner_at_open = owner_at_open.clone();
         move || {
             let Some(ref cid) = cid else { return };
             if let Some(tid) = draft_timer.get_untracked() {
@@ -553,11 +556,19 @@ pub(crate) fn MessageInput(
     // pushes the failed text here, so nothing is silently lost.
     if let Some(restore) = restore_failed {
         let untouched = initial_content.clone().unwrap_or_default();
+        let keep = schedule_draft_save.clone();
         Effect::new(move |_| {
             if let Some(failed) = restore.get() {
                 content.update(|now| *now = with_unsent(now, &untouched, failed));
                 restore.set(None);
+                keep();
             }
+        });
+    }
+    // A post sent before the member left this page and came back.
+    if let (Some(scope), Some(owner)) = (channel_id.as_ref(), owner_at_open.as_ref()) {
+        follow_returned(owner, scope, move |unsent| {
+            content.update(|now| *now = with_unsent(now, "", unsent));
         });
     }
 
@@ -1606,19 +1617,6 @@ pub(crate) fn MessageInput(
 
 // -- Tests --------------------------------------------------------------------
 
-/// The composer's text once `unsent`, which could not be sent, is back in it.
-/// `now` is what it holds, and `untouched` what it opened with: anything
-/// written since stays, below.
-fn with_unsent(now: &str, untouched: &str, unsent: String) -> String {
-    if now.trim().is_empty() || now == untouched {
-        unsent
-    } else if now.contains(&unsent) {
-        now.to_string()
-    } else {
-        format!("{unsent}\n\n{now}")
-    }
-}
-
 /// The name a picture goes out under once it has been resized to a JPEG.
 fn jpeg_name(name: &str) -> String {
     let stem = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
@@ -1654,16 +1652,6 @@ pub(crate) fn is_send_shortcut(key: &str, ctrl: bool, meta: bool, composing: boo
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn unsent_text_comes_back_without_costing_what_was_written_since() {
-        let back = |now: &str, untouched: &str| with_unsent(now, untouched, "mine".into());
-        assert_eq!(back("", ""), "mine");
-        assert_eq!(back(" \n", ""), "mine");
-        assert_eq!(back("the post", "the post"), "mine", "an edit opened again");
-        assert_eq!(back("more", ""), "mine\n\nmore");
-        assert_eq!(back("mine, again", ""), "mine, again");
-    }
 
     #[test]
     fn an_upload_is_posted_only_where_it_was_started() {

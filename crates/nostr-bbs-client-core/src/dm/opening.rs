@@ -49,6 +49,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
+use std::pin::Pin;
 use std::rc::Rc;
 
 use async_trait::async_trait;
@@ -287,6 +288,10 @@ struct Book {
     auto: bool,
     /// Why that choice was turned off here.
     turned_off: Option<Why>,
+    /// A run the member started is on, the extras at its end included.
+    pressed: bool,
+    /// What the last such run could not do.
+    extra_failed: Option<Extra>,
 }
 
 /// Why a run ended early.
@@ -476,7 +481,13 @@ impl Book {
             aside: self.wanted(Run::Mail, true).count(),
             aside_requests: cost(true) - unasked,
             for_keys: self.wanted(Run::Keys, false).count(),
-            stage: self.held.status().stage,
+            stage: if self.pressed {
+                Stage::Running
+            } else {
+                self.held.status().stage
+            },
+            extras: extras_cost(&self.account),
+            extra_failed: self.extra_failed,
             no_nip44: self.no_nip44,
             extension: self.extension,
             auto: self.auto,
@@ -494,6 +505,9 @@ struct Status {
     aside_requests: usize,
     /// Messages the key sync waits for, without those set aside.
     for_keys: usize,
+    /// Requests for what a run does after the messages.
+    extras: Extras,
+    extra_failed: Option<Extra>,
     stage: Stage,
     no_nip44: bool,
     extension: bool,
@@ -606,6 +620,7 @@ mod marks_store {
 thread_local! {
     static BOOK: RefCell<Book> = RefCell::default();
     static STATUS: ArcRwSignal<Status> = ArcRwSignal::new(Status::default());
+    static OFFERS: RefCell<Vec<Offer>> = RefCell::default();
 }
 
 /// Change the book, then tell the pages if the status changed.
@@ -746,6 +761,7 @@ pub fn key_check_status() -> key_check::Status {
     let s = STATUS.with(Clone::clone).get();
     key_check::Status {
         left: s.for_keys,
+        extras: s.extras.total(),
         stage: s.stage,
     }
 }
@@ -758,13 +774,22 @@ pub fn keys_wait() -> bool {
 
 /// The member asked for their keys: open the messages the key sync waits for.
 pub fn check_keys() {
-    crate::utils::host::spawn_local(open_held(Run::Keys));
+    crate::utils::host::spawn_local(press(Run::Keys));
 }
 
 /// The member pressed the button for messages.
 #[cfg(test)]
 pub(crate) async fn open_for_tests() {
-    open_held(Run::Mail).await;
+    press(Run::Mail).await;
+}
+
+/// The member's switch, for `account`.
+#[cfg(test)]
+pub(crate) fn set_auto_for_tests(account: &str, on: bool) {
+    with_book(|b| {
+        b.for_account(account);
+        b.set_auto(on);
+    });
 }
 
 /// Set the wrap `id` aside for `account`, as a failure does.
@@ -792,7 +817,7 @@ pub fn sent_here(wrap_id: &str) -> bool {
 }
 
 /// `answer`, or `None` when the extension takes too long.
-async fn in_time<T>(answer: impl Future<Output = T>) -> Option<T> {
+pub(crate) async fn in_time<T>(answer: impl Future<Output = T>) -> Option<T> {
     #[cfg(target_arch = "wasm32")]
     return crate::zone_crypto::store::with_timeout(answer, ANSWER_TIMEOUT_MS).await;
     #[cfg(not(target_arch = "wasm32"))]
@@ -850,12 +875,42 @@ async fn ask_extension(job: &Job) -> Answer {
     }
 }
 
-/// Open the held messages, one at a time, until the extension refuses or does
-/// not answer. One run at a time; messages that arrive meanwhile join it.
-async fn open_held(mut run: Run) {
-    if !with_book(|b| b.start(run)) {
+/// A run the member asked for: the messages it is for, then the extras
+/// ([`Extra`]), unless the extension did not open a message. One at a time.
+async fn press(run: Run) {
+    let begun = with_book(|b| {
+        let free = !b.pressed && b.held.status().stage != Stage::Running;
+        b.pressed |= free;
+        free
+    });
+    if !begun {
         return;
     }
+    let account = BOOK.with(|b| b.borrow().account.clone());
+    let had_some = with_book(|b| b.start(run));
+    if had_some {
+        open_started(run).await;
+    }
+    let stopped = had_some && BOOK.with(|b| b.borrow().held.status().stage == Stage::Stopped);
+    if !stopped {
+        do_extras().await;
+    }
+    with_book(|b| {
+        if b.account == account {
+            b.pressed = false;
+        }
+    });
+}
+
+/// Open the held messages, one at a time, until the extension refuses or does
+/// not answer. One run at a time; messages that arrive meanwhile join it.
+async fn open_held(run: Run) {
+    if with_book(|b| b.start(run)) {
+        open_started(run).await;
+    }
+}
+
+async fn open_started(mut run: Run) {
     let account = BOOK.with(|b| b.borrow().account.clone());
     loop {
         let Some((id, job)) = with_book(|b| b.take_next(run)) else {
@@ -903,6 +958,148 @@ pub const AT_THE_TABLE: &str = "The house's moves reach you as private messages.
 /// The label of the switch.
 pub const AUTO_LABEL: &str = "Open new messages automatically on this device";
 
+/// Said under the switch.
+pub const AUTO_NOTE: &str = "It also keeps your read marks and followed topics the same on all your devices. While it is off, they are only brought up to date when you press the button that opens your messages.";
+
+/// Whether an extension may be asked for `account` without a press: for the
+/// member's synced copies (read marks, followed topics) and an administrator's
+/// notices. A key the page holds asks nobody. For an `extension` it waits for
+/// the switch, or for a run the member starts ([`Extra`]).
+pub fn may_ask_unpressed(account: &str, extension: bool) -> bool {
+    !extension || choice::load(account)
+}
+
+/// What a run the member starts does after the messages, in this order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Extra {
+    /// The member's first profile, when the relay said that there is none.
+    FirstProfile,
+    /// Their read marks, kept the same on all their devices.
+    ReadMarks,
+    /// Their followed topics, likewise.
+    FollowedTopics,
+    /// An administrator's look at who has joined.
+    NewMembers,
+}
+
+/// Requests the extras take now, for the words of the line.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Extras {
+    profile: usize,
+    copies: usize,
+    members: usize,
+}
+
+impl Extras {
+    fn total(self) -> usize {
+        self.profile + self.copies + self.members
+    }
+
+    /// What a button for the extras alone does.
+    fn label(self) -> String {
+        let parts: Vec<&str> = [
+            (self.profile, "publish your profile"),
+            (self.copies, "sync read marks and followed topics"),
+            (self.members, "check for new members"),
+        ]
+        .into_iter()
+        .filter_map(|(cost, what)| (cost > 0).then_some(what))
+        .collect();
+        let label = parts.join(", ");
+        label[..1].to_uppercase() + &label[1..]
+    }
+}
+
+/// An extra of `account`, for the runs the member starts.
+struct Offer {
+    extra: Extra,
+    account: String,
+    /// The most requests it takes now; 0 when nothing is pending.
+    cost: usize,
+    /// Does it; `false` stops the run.
+    act: Act,
+}
+
+/// Does an extra. What takes too long counts as failed.
+pub type Act = Rc<dyn Fn() -> Pin<Box<dyn Future<Output = bool>>>>;
+
+/// Do `extra` for `account` at the end of the next run the member starts, at
+/// a cost of at most `cost` requests. Replaces the last offer of it.
+pub(crate) fn offer_extra(extra: Extra, account: &str, cost: usize, act: Act) {
+    OFFERS.with(|o| {
+        let mut o = o.borrow_mut();
+        o.retain(|offer| offer.extra != extra);
+        o.push(Offer {
+            extra,
+            account: account.to_string(),
+            cost,
+            act,
+        });
+        o.sort_by_key(|offer| offer.extra);
+    });
+    with_book(|b| {
+        b.for_account(account);
+        b.extension = true;
+    });
+}
+
+/// Nothing is pending for `extra` any more.
+pub(crate) fn withdraw_extra(extra: Extra) {
+    OFFERS.with(|o| o.borrow_mut().retain(|offer| offer.extra != extra));
+    with_book(|_| ());
+}
+
+/// The requests the extras of `account` take now.
+fn extras_cost(account: &str) -> Extras {
+    let mut sum = Extras::default();
+    OFFERS.with(|o| {
+        for offer in o.borrow().iter().filter(|o| o.account == account) {
+            *match offer.extra {
+                Extra::FirstProfile => &mut sum.profile,
+                Extra::ReadMarks | Extra::FollowedTopics => &mut sum.copies,
+                Extra::NewMembers => &mut sum.members,
+            } += offer.cost;
+        }
+    });
+    sum
+}
+
+/// The end of a run the member started: do the extras, one after another.
+async fn do_extras() {
+    let account = BOOK.with(|b| b.borrow().account.clone());
+    let jobs: Vec<(Extra, Act)> = OFFERS.with(|o| {
+        o.borrow()
+            .iter()
+            .filter(|offer| offer.account == account && offer.cost > 0)
+            .map(|offer| (offer.extra, offer.act.clone()))
+            .collect()
+    });
+    if jobs.is_empty() {
+        return;
+    }
+    let mut failed = None;
+    for (extra, act) in jobs {
+        if sign_out::has_begun() || BOOK.with(|b| b.borrow().account != account) {
+            break;
+        }
+        if !act().await {
+            failed = Some(extra);
+            break;
+        }
+    }
+    with_book(|b| {
+        if b.account == account {
+            b.extra_failed = failed;
+        }
+    });
+}
+
+/// Follow the switch, for what starts once it is turned on.
+pub fn use_auto() -> Memo<bool> {
+    let status = STATUS.with(Clone::clone);
+    Memo::new(move |_| status.get().auto)
+}
+
 fn shown(s: Status) -> Option<Shown> {
     if !s.extension {
         return None;
@@ -918,6 +1115,9 @@ fn shown(s: Status) -> Option<Shown> {
     let them = |n| if n == 1 { "it" } else { "them" };
     let messages = count(s.messages);
     let mut text = match s.stage {
+        Stage::Running if s.messages == 0 && s.aside == 0 => {
+            "Working. Your signing extension may ask you.".to_string()
+        }
         _ if s.messages == 0 => String::new(),
         Stage::Offered => {
             format!("{messages} to open. Your signing extension has to open each one. One that cannot be opened costs one more request.")
@@ -938,6 +1138,16 @@ fn shown(s: Status) -> Option<Shown> {
             }
         ));
     }
+    if let Some(extra) = s.extra_failed {
+        text.push_str(match extra {
+            Extra::FirstProfile => " Your profile could not be published.",
+            Extra::ReadMarks | Extra::FollowedTopics => {
+                " Your read marks and followed topics could not be synced."
+            }
+            Extra::NewMembers => " The check for new members did not go through.",
+        });
+        text.push_str(" The relay may not have answered, or your signing extension may be locked or have refused.");
+    }
     if let Some(why) = s.turned_off {
         let why = match why {
             Why::Refused => "your signing extension did not open a message",
@@ -950,12 +1160,24 @@ fn shown(s: Status) -> Option<Shown> {
     Some(Shown {
         text: text.trim_start().to_string(),
         button: match s.stage {
-            _ if s.messages == 0 && s.aside == 0 => None,
+            Stage::Running if s.messages == 0 => Some(Button {
+                label: "Working".to_string(),
+                can_ask: false,
+            }),
+            _ if s.messages == 0 && s.aside == 0 && s.extras.total() == 0 => None,
+            _ if s.messages == 0 && s.aside == 0 => Some(Button {
+                label: format!(
+                    "{} (may ask your extension {})",
+                    s.extras.label(),
+                    times(s.extras.total())
+                ),
+                can_ask: true,
+            }),
             Stage::Running => Some(Button {
                 label: format!("Opening, {} left", s.messages),
                 can_ask: false,
             }),
-            _ if s.messages == 0 && s.aside_requests == 0 => Some(Button {
+            _ if s.messages == 0 && s.aside_requests + s.extras.total() == 0 => Some(Button {
                 label: format!("Try {} again", them(s.aside)),
                 can_ask: true,
             }),
@@ -963,7 +1185,7 @@ fn shown(s: Status) -> Option<Shown> {
                 label: format!(
                     "Try {} again (may ask your extension {})",
                     them(s.aside),
-                    times(s.aside_requests)
+                    times(s.aside_requests + s.extras.total())
                 ),
                 can_ask: true,
             }),
@@ -971,7 +1193,7 @@ fn shown(s: Status) -> Option<Shown> {
                 label: format!(
                     "Open {} (may ask your extension {})",
                     them(s.messages),
-                    times(s.requests)
+                    times(s.requests + s.extras.total())
                 ),
                 can_ask: true,
             }),
@@ -991,7 +1213,7 @@ impl OpenMessagesLine {
     /// Open the held messages, or try those set aside once more when there are
     /// no others. Does nothing while a run is on.
     pub fn open(self) {
-        wasm_bindgen_futures::spawn_local(open_held(Run::Mail));
+        crate::utils::host::spawn_local(press(Run::Mail));
     }
 
     /// The member's choice to open messages as they arrive, for this account
@@ -1147,6 +1369,18 @@ mod tests {
             Ok(Opened::Legacy(t)) => t.to_string(),
             Err(e) => panic!("{e:?}"),
         }
+    }
+
+    #[test]
+    fn an_extension_is_asked_unpressed_only_with_the_switch_on() {
+        let account = "cc".repeat(32);
+        assert!(may_ask_unpressed(&account, false), "a key the page holds");
+        assert!(!may_ask_unpressed(&account, true));
+        choice::save(&account, true);
+        assert!(may_ask_unpressed(&account, true));
+        assert!(!may_ask_unpressed(&"dd".repeat(32), true), "by account");
+        choice::save(&account, false);
+        assert!(!may_ask_unpressed(&account, true));
     }
 
     #[test]
@@ -1823,6 +2057,124 @@ mod tests {
         let off = shown(off).unwrap();
         assert_eq!(off.button, None);
         assert_eq!(off.text, "Opening new messages automatically was turned off, because your signing extension did not answer.");
+    }
+
+    type Done = Rc<RefCell<Vec<Extra>>>;
+
+    /// Offers an extra that notes itself when done, and then costs nothing.
+    fn offer(me: &str, extra: Extra, cost: usize, ok: bool, to: &Done) {
+        let (account, to) = (me.to_string(), to.clone());
+        offer_extra(
+            extra,
+            me,
+            cost,
+            Rc::new(move || {
+                let (account, to) = (account.clone(), to.clone());
+                Box::pin(async move {
+                    assert_eq!(key_check_status().stage, Stage::Running);
+                    to.borrow_mut().push(extra);
+                    if ok {
+                        offer(&account, extra, 0, ok, &to);
+                    }
+                    ok
+                })
+            }),
+        );
+    }
+
+    fn button() -> Option<String> {
+        shown(BOOK.with(|b| b.borrow().status()))?
+            .button
+            .map(|b| b.label)
+    }
+
+    #[test]
+    fn a_run_the_member_starts_ends_with_their_synced_copies() {
+        for run in [Run::Mail, Run::Keys] {
+            let me = extension();
+            let account = me.signer.public_key().to_string();
+            let done = Done::default();
+            offer(&account, Extra::ReadMarks, 3, true, &done);
+            offer(&account, Extra::FollowedTopics, 1, true, &done);
+            let ev = me.mail("hello");
+            assert!(me.sync(&ev, false).is_none());
+            let _ = me.open(&ev);
+            assert_eq!(
+                button().unwrap(),
+                "Open it (may ask your extension up to 6 times)"
+            );
+            assert_eq!(key_check_status().extras, 4);
+            block_on(open_held(Run::Auto));
+            assert!(done.borrow().is_empty(), "nothing without a press");
+            block_on(press(run));
+            assert_eq!(me.asked.get(), 2);
+            assert_eq!(*done.borrow(), [Extra::ReadMarks, Extra::FollowedTopics]);
+            assert_eq!(button(), None);
+            // Later changes have a button of their own.
+            offer(&account, Extra::ReadMarks, 2, true, &done);
+            assert_eq!(
+                button().unwrap(),
+                "Sync read marks and followed topics (may ask your extension up to 2 times)"
+            );
+            block_on(press(Run::Mail));
+            assert_eq!(done.borrow().len(), 3, "only what is pending");
+        }
+    }
+
+    #[test]
+    fn the_button_names_what_it_does_and_does_it_in_order() {
+        let me = extension();
+        let account = me.signer.public_key().to_string();
+        let done = Done::default();
+        offer(&account, Extra::NewMembers, 1, true, &done);
+        assert_eq!(
+            button().unwrap(),
+            "Check for new members (may ask your extension once)"
+        );
+        offer(&account, Extra::ReadMarks, 3, true, &done);
+        offer(&account, Extra::FirstProfile, 1, true, &done);
+        assert_eq!(
+            button().unwrap(),
+            "Publish your profile, sync read marks and followed topics, check for new members (may ask your extension up to 5 times)"
+        );
+        block_on(press(Run::Mail));
+        assert_eq!(
+            *done.borrow(),
+            [Extra::FirstProfile, Extra::ReadMarks, Extra::NewMembers]
+        );
+        offer(&account, Extra::NewMembers, 1, true, &done);
+        withdraw_extra(Extra::NewMembers);
+        assert_eq!(button(), None);
+    }
+
+    #[test]
+    fn a_refusal_ends_the_run_before_the_next_copy() {
+        let me = extension();
+        let account = me.signer.public_key().to_string();
+        let done = Done::default();
+        offer(&account, Extra::ReadMarks, 3, false, &done);
+        offer(&account, Extra::FollowedTopics, 1, true, &done);
+        block_on(press(Run::Mail));
+        assert_eq!(*done.borrow(), [Extra::ReadMarks]);
+        let line = shown(BOOK.with(|b| b.borrow().status())).unwrap();
+        assert!(line.text.contains("could not be synced"));
+        assert!(line.button.unwrap().can_ask, "they can ask again");
+        // Another account's page shows and syncs none of it.
+        let other = extension();
+        let _ = other.open(&other.mail("x"));
+        assert_eq!(BOOK.with(|b| b.borrow().status()).extras.total(), 0);
+    }
+
+    #[test]
+    fn a_message_not_opened_leaves_the_copies_alone() {
+        let me = extension();
+        let done = Done::default();
+        offer(me.signer.public_key(), Extra::ReadMarks, 3, true, &done);
+        let _ = me.open(&me.mail("x"));
+        me.refuse_from.set(1);
+        block_on(press(Run::Mail));
+        assert!(done.borrow().is_empty());
+        assert!(!BOOK.with(|b| b.borrow().pressed));
     }
 
     impl Setup {

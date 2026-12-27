@@ -143,9 +143,31 @@ pub struct CaseProjectionState {
     /// The read is not available to this viewer (logged out, or refused).
     /// Latched so a surface does not hammer an endpoint it cannot read.
     pub unavailable: bool,
+    /// The last read failed. Latched until [`CaseProjectionStore::retry`]:
+    /// every attempt is a signature, which an extension member is asked for.
+    pub failed: bool,
     /// At least one successful read has completed.
     pub loaded: bool,
 }
+
+impl CaseProjectionState {
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    fn answered(&mut self, result: Result<String, String>) {
+        self.loading = false;
+        match result {
+            Ok(body) => {
+                self.cases = parse_cases(&body);
+                self.loaded = true;
+            }
+            Err(why) if why.contains("401") || why.contains("403") => self.unavailable = true,
+            Err(_) => self.failed = true,
+        }
+    }
+}
+
+/// Said, beside a button that calls both stores' `retry`, when the case list
+/// or a case's receipts could not be read.
+pub const CASES_NOT_READ: &str = "The relay's records of these cases could not be read. Risk levels, samples and progress may be missing.";
 
 #[derive(Clone, Copy)]
 pub struct CaseProjectionStore {
@@ -167,7 +189,14 @@ impl CaseProjectionStore {
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     pub fn needs_load(&self) -> bool {
         let s = self.state.read();
-        !s.loading && !s.unavailable && !s.loaded
+        !s.loading && !s.unavailable && !s.failed && !s.loaded
+    }
+
+    /// Try again after a failed read, when the member asks for it.
+    pub fn retry(&self) {
+        if self.state.with_untracked(|s| s.failed) {
+            self.state.update(|s| s.failed = false);
+        }
     }
 
     /// Fetch the case projection (NIP-98, any authenticated member).
@@ -187,24 +216,13 @@ impl CaseProjectionStore {
             );
             let result =
                 crate::auth::nip98::fetch_with_nip98_get_signer(&url, signer.as_ref()).await;
-            store.state.update(|s| {
-                s.loading = false;
-                match result {
-                    Ok(body) => {
-                        s.cases = parse_cases(&body);
-                        s.loaded = true;
-                    }
-                    Err(e) => {
-                        let msg = e.to_string();
-                        if msg.contains("401") || msg.contains("403") {
-                            s.unavailable = true;
-                        }
-                        web_sys::console::warn_1(
-                            &format!("[governance] case projection read failed: {msg}").into(),
-                        );
-                    }
-                }
-            });
+            let result = result.map_err(|e| e.to_string());
+            if let Err(why) = &result {
+                web_sys::console::warn_1(
+                    &format!("[governance] case projection read failed: {why}").into(),
+                );
+            }
+            store.state.update(|s| s.answered(result));
         });
     }
 }
@@ -226,6 +244,31 @@ mod tests {
         assert_eq!(cases["case-2"].effective_tier.as_deref(), Some("high"));
         assert_eq!(cases["case-1"].created_by.as_deref(), Some("aa"));
         assert_eq!(cases["case-2"].created_by, None);
+    }
+
+    #[test]
+    fn a_failed_read_is_not_repeated_until_the_member_asks() {
+        leptos::prelude::Owner::new().with(|| {
+            let store = CaseProjectionStore {
+                state: RwSignal::new(CaseProjectionState::default()),
+            };
+            let answer = |r: Result<&str, &str>| {
+                let r = r.map(str::to_string).map_err(str::to_string);
+                store.state.update(|s| s.answered(r))
+            };
+            assert!(store.needs_load());
+            answer(Err("HTTP 500"));
+            assert!(!store.needs_load(), "one attempt");
+            store.retry();
+            assert!(store.needs_load());
+            answer(Err("HTTP 403"));
+            store.retry();
+            assert!(!store.needs_load(), "a refusal is final");
+            store.state.set(CaseProjectionState::default());
+            answer(Ok(r#"{"cases":[{"id":"a"}]}"#));
+            assert!(!store.needs_load());
+            assert_eq!(store.state.with_untracked(|s| s.cases.len()), 1);
+        });
     }
 
     #[test]

@@ -167,14 +167,12 @@ pub fn CreateEventModal(
                         }
                         Err(why) => {
                             let msg = if why.contains("whitelist") {
-                                "Your account isn't active yet — try refreshing the page."
-                                    .to_string()
-                            } else if why.trim().is_empty() {
-                                "Event rejected by relay".to_string()
+                                crate::zone_crypto::store::INACTIVE.to_string()
                             } else {
-                                format!("Event not published: {why}")
+                                crate::relay::not_done("Event not published", &why)
                             };
                             let _ = error_msg.try_set(Some(msg.clone()));
+                            let msg = crate::relay::unless_kept(msg, submitting.is_disposed());
                             toasts_spawn.show(msg, ToastVariant::Error);
                         }
                     }

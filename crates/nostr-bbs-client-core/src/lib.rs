@@ -16,6 +16,7 @@ pub mod emoji;
 pub mod name_cache;
 pub mod poker;
 pub mod relay;
+pub mod replaceable;
 pub mod stores;
 pub mod stratum;
 pub mod toast;

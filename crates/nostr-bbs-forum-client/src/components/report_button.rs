@@ -115,9 +115,10 @@ pub fn ReportButton(
                             toasts.show("Report submitted", ToastVariant::Success);
                             let _ = show.try_set(false);
                         }
-                        Err(why) => {
-                            toasts.show(format!("Report not sent: {why}"), ToastVariant::Error)
-                        }
+                        Err(why) => toasts.show(
+                            crate::relay::not_done("Report not sent", &why),
+                            ToastVariant::Error,
+                        ),
                     }
                 }
                 Err(e) => {

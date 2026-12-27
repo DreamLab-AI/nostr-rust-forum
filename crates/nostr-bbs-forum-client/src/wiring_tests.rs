@@ -217,14 +217,72 @@ fn every_word_about_private_messages_is_about_their_text() {
     assert!(above.contains("{PICTURE_NOTE}</p>"));
 }
 
+/// The profile and the relay list are published without a press, so only as a
+/// member's first, once the relay has said that there is none.
 #[test]
-fn the_relay_list_is_not_signed_before_the_relay_sign_in() {
+fn what_is_published_unasked_replaces_nothing() {
     let app = code(include_str!("app.rs"));
-    let effect = between(&app, "let published_relay_list =", "let pubkey =");
-    assert!(effect.contains(
-        "let relay_authed = relay.authenticated(); let auth_k10002 = auth; \
-         Effect::new(move |_| { if !relay_authed.get() { return; }"
-    ));
+    let unasked = between(&app, "let looked_for =", "let kind0_sub_started =");
+    assert_eq!(
+        unasked
+            .matches("if !relay_authed.get() { return; }")
+            .count(),
+        2
+    );
+    assert_eq!(unasked.matches("match sign_first(").count(), 1);
+    assert_eq!(unasked.matches("let list = sign_first(").count(), 1);
+    assert_eq!(unasked.matches("publish_kind0_retrying(").count(), 2);
+    assert!(unasked.contains("Ok(Some(event)) => publish_kind0_retrying(relay, event, 4),"));
+    assert!(unasked.contains("Ok(Some(event)) => relay.publish(&event),"));
+    let (profile, _) = unasked.split_once("sign_first(").unwrap();
+    assert!(profile.contains("if signer.raw_key_bytes().is_none() { let conn = relay.clone();"));
+    assert!(
+        profile.contains("offer_first_profile(relay, signer, Rc::new(content), Rc::new(publish));")
+    );
+    assert!(
+        profile.contains("looked_for.try_set_value(None); } return; }"),
+        "never both"
+    );
+    let list = unasked.rsplit("let looked_for =").next().unwrap();
+    assert!(list.contains("let holds_key = |s: &Rc<dyn Signer>| s.raw_key_bytes().is_some();"));
+    assert!(
+        list.contains("auth.get_signer().filter(holds_key)"),
+        "no extension"
+    );
+    assert_eq!(unasked.matches("relay.publish").count(), 1);
+    assert!(!app.contains("sign_event_async(unsigned)"));
+}
+
+/// Who waits for a zone key costs an extension several signatures.
+#[test]
+fn the_key_sweep_waits_for_the_switch_with_an_extension() {
+    let app = code(include_str!("app.rs"));
+    let sweep = between(&app, "let swept_for:", "sweep_grant.sweep(is_admin);");
+    let allowed = "auto.track(); let allowed = me .as_deref() .is_some_and(|me| may_ask_unpressed(me, extension));";
+    assert!(sweep.contains(allowed));
+    assert!(sweep.contains("|| !allowed { return; } swept_for.set_value(me);"));
+}
+
+/// A profile the member edits starts from the one the relay holds.
+#[test]
+fn a_profile_is_read_before_it_is_changed() {
+    let setup = code(include_str!("pages/setup.rs"));
+    let save = between(&setup, "let on_submit =", "relay.publish(&signed)");
+    let read = save
+        .find("read_current(&relay, &pubkey_hex, 0, None)")
+        .unwrap();
+    assert!(
+        read < save
+            .find("named_event(&pubkey_hex, current.as_ref(), &trimmed, &bio)")
+            .unwrap()
+    );
+    let settings = code(include_str!("pages/settings.rs"));
+    let load = between(
+        &settings,
+        "let sub_id = relay.subscribe_with_receipt(",
+        "on_cleanup(",
+    );
+    assert!(load.contains("if signed_in && generation_current("));
 }
 
 #[test]
@@ -406,12 +464,9 @@ fn a_refused_topic_edit_or_event_keeps_its_text() {
         "let here = resolved_channel.try_get_untracked().flatten().is_some_and(|c| c.id == cid);"
     ));
     // Said where the member is by then.
-    let said =
-        "Err(e) => { toasts.show( format!(\"Topic not created: {e}\"), ToastVariant::Error, );";
+    let said = "unless_kept( not_done(\"Topic not created\", &e), creating.is_disposed(), )";
     assert!(category.contains(said));
-    assert!(
-        section.contains("toasts.show(format!(\"Topic not created: {e}\"), ToastVariant::Error);")
-    );
+    assert!(section.contains("unless_kept(not_done(\"Topic not created\", &e), !here)"));
     let thread = code(include_str!("pages/thread.rs"));
     let edit = between(&thread, "let publish_edit = {", "let publish_delete = {");
     // Not sealed, not signed, refused: each puts the text back.
@@ -422,16 +477,34 @@ fn a_refused_topic_edit_or_event_keeps_its_text() {
         .expect("waits for the relay");
     assert!(!before.contains("editing_id.try_set") && !before.contains("editing_id.set"));
     let reply = between(&thread, "let do_send_reply = {", "let send_callback =");
-    assert_eq!(reply.matches("put_back(original);").count(), 3);
+    for unsent in [
+        "put_back(e, original);",
+        "put_back(why, original)",
+        "e}.\"), original);",
+    ] {
+        assert_eq!(reply.matches(unsent).count(), 1, "{unsent}");
+    }
     assert!(reply.contains(
         "match zone_writer.publish(&relay, &signed).await { \
-         Ok(()) => on_own_reply(signed, reply_root), \
-         Err(why) => { toasts.show(why, ToastVariant::Error); put_back(original); } }"
+         Ok(()) => on_own_reply(signed, reply_root), Err(why) => put_back(why, original), }"
     ));
     assert!(reply.contains(
-        "if opened_root.try_get_untracked().flatten() == Some(written_for) { \
-         let _ = restore_failed.try_set(Some(text)); }"
+        "let on_its_way = unsettled(); spawn_local(async move { let _on_its_way = on_its_way;"
     ));
+    let main = code(include_str!("main.rs"));
+    let reload = "once_settled(move || reload_once(&window));";
+    assert!(main.contains(reload) && main.matches("reload_once(").count() == 2);
+    let put_back = between(reply, "let put_back =", "spawn_local(");
+    let (here, gone) = put_back.split_once("return; }").unwrap();
+    assert!(here.contains(
+        "if opened_root.try_get_untracked().flatten().as_ref() == Some(&written_for) { \
+         let _ = restore_failed.try_set(Some(text));"
+    ));
+    // Into the draft the composer of that topic opens.
+    assert!(gone.contains("return_unsent(&writer, &written_for, text);"));
+    assert!(gone.contains("format!(\"{why} {KEPT_AS_DRAFT}\")"));
+    assert!(thread.contains("view! { <MessageInput channel_id=draft on_send=noop_send"));
+    assert!(edit.contains("unless_kept(why, !still_open())"));
     assert_eq!(thread.matches("restore_failed=edit_restore").count(), 2);
     let event = code(include_str!("components/create_event_modal.rs"));
     assert!(event.contains("match relay.publish_and_wait(&event).await { Ok(()) => {"));
@@ -446,6 +519,41 @@ fn a_refused_topic_edit_or_event_keeps_its_text() {
         .split_once("if let Err(why) = relay.publish_and_wait(&event).await {")
         .expect("waits for the relay");
     assert!(after.contains(".send_message(") && after.contains("on_close.run(())"));
+}
+
+/// What a form says after waiting goes through `not_done`, which claims nothing
+/// when the relay was silent.
+#[test]
+fn no_form_calls_silence_a_refusal() {
+    for (form, what) in [
+        (include_str!("pages/category.rs"), "Topic not created"),
+        (include_str!("pages/section.rs"), "Topic not created"),
+        (
+            include_str!("components/create_event_modal.rs"),
+            "Event not published",
+        ),
+        (
+            include_str!("components/poker_schedule.rs"),
+            "Event not published",
+        ),
+        (include_str!("components/thread_view.rs"), "Reply not sent"),
+        (
+            include_str!("components/report_button.rs"),
+            "Report not sent",
+        ),
+    ] {
+        assert!(form.contains(&format!("not_done(\"{what}\", &")), "{what}");
+        assert!(!form.contains(&format!("\"{what}: ")), "{what}");
+    }
+}
+
+/// A failed read is repeated by the member's press only.
+#[test]
+fn governance_reads_that_failed_have_a_button() {
+    let page = code(include_str!("pages/governance.rs"));
+    let notice = between(&page, "{CASES_NOT_READ}", "</Show>");
+    assert!(notice.contains(".retry(); receipts.retry();"));
+    assert_eq!(page.matches(".retry()").count(), 2);
 }
 
 /// The relay may answer when the page has gone: running one of its callbacks
@@ -468,7 +576,7 @@ fn a_form_that_waits_for_the_relay_can_be_left_and_sends_once() {
         assert!(!unguarded.contains(".run(") && guarded.contains("on_close.run(())"));
         assert!(!unguarded.contains(".set("), "a signal of the page");
     }
-    assert!(game.contains("toasts.show(msg.clone(), ToastVariant::Error);"));
+    assert!(game.contains("toasts.show(unless_kept(msg.clone(), gone), ToastVariant::Error);"));
     assert!(comment.contains("if content.trim().is_empty() || sending.get_untracked()"));
     assert!(report.contains("if reason.is_empty() || submitting.get_untracked()"));
     assert!(category.contains("if creating.get_untracked() { return; }"));

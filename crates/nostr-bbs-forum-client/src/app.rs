@@ -5,6 +5,8 @@ use leptos_router::components::{FlatRoutes, Redirect, Route, Router, A};
 use leptos_router::hooks::{use_location, use_navigate};
 use leptos_router::path;
 use leptos_router::NavigateOptions;
+use nostr_bbs_core::signer::Signer;
+use std::rc::Rc;
 
 use crate::auth::{provide_auth, use_auth};
 use crate::components::back_button::BackButton;
@@ -20,6 +22,7 @@ use crate::components::profile_modal::ProfileModal;
 use crate::components::screen_reader::{provide_announcer, ScreenReaderAnnouncer};
 use crate::components::toast::{provide_toasts, use_toasts, ToastContainer, ToastVariant};
 use crate::components::user_display::provide_name_cache;
+use crate::dm::opening::may_ask_unpressed;
 use crate::pages::{
     AdminPage, BoardPage, CategoryPage, ChannelPage, ConnectPage, DmChatPage, DmListPage,
     EventsPage, ForumsPage, GlossaryPage, GovernancePage, HomePage, JoinPage, KnowledgePage,
@@ -27,6 +30,7 @@ use crate::pages::{
     SettingsPage, SetupPage, SignupPage, TablePage, ThreadPage, WalletPage,
 };
 use crate::relay::{ConnectionState, RelayConnection};
+use crate::replaceable::{offer_first_profile, sign_first};
 use crate::stores::case_projection::provide_case_projection_store;
 use crate::stores::channels::{provide_channel_store, use_channel_store};
 use crate::stores::custom_emoji::provide_custom_emoji_store;
@@ -107,6 +111,27 @@ fn dev_auth_panel() -> impl IntoView {
 
 #[cfg(not(feature = "dev-auth"))]
 fn dev_auth_panel() -> impl IntoView {}
+
+/// The content of a member's first profile: the display name given when they
+/// registered, and a claimed username with its NIP-05 name. Neither is
+/// required.
+fn first_profile(nickname: &str, claimed: Option<&str>) -> String {
+    let mut profile = serde_json::Map::new();
+    let display_name = if nickname.is_empty() {
+        claimed
+    } else {
+        Some(nickname)
+    };
+    if let Some(name) = display_name {
+        profile.insert("display_name".into(), name.into());
+        profile.insert("name".into(), claimed.unwrap_or(name).into());
+    }
+    if let Some(username) = claimed {
+        let nip05 = crate::components::onboarding_modal::nip05_for(username);
+        profile.insert("nip05".into(), nip05.into());
+    }
+    serde_json::Value::Object(profile).to_string()
+}
 
 /// Publish a kind-0 profile, retrying if the relay rejects it because the author
 /// is not yet whitelisted. A brand-new joiner is authenticated client-side and
@@ -565,209 +590,60 @@ pub fn App() -> impl IntoView {
         }
     });
 
-    // Publish kind-0 profile event on first relay connect to trigger auto-whitelist.
-    // Without this, new users who register/login are authenticated client-side but
-    // the relay never sees them, so kind-42 messages get rejected ("not whitelisted").
+    // Publish a member's FIRST profile (kind 0): the relay admits a new member
+    // once it has seen one, and refuses their posts until then. A member who
+    // has a profile is known to it already, and theirs is left as it is: what
+    // this device remembers may be older or less.
     {
-        let published_profile = RwSignal::new(false);
-        let relay_state = relay.connection_state();
-        let auth_k0 = auth;
+        let looked_for = StoredValue::new(None::<String>);
+        let relay_authed = relay.authenticated();
+        let relay = relay.clone();
         Effect::new(move |_| {
-            if relay_state.get() != ConnectionState::Connected {
+            // Not before the relay has signed us in: it refuses the write.
+            if !relay_authed.get() {
                 return;
             }
-            if !is_authed.get() {
-                published_profile.set(false);
+            let Some(pubkey) = auth.pubkey().get().filter(|_| is_authed.get()) else {
+                looked_for.set_value(None);
                 return;
-            }
-            if published_profile.get_untracked() {
-                return;
-            }
-
-            let auth = auth_k0;
-            let r = expect_context::<RelayConnection>();
-            let pubkey = match auth.pubkey().get_untracked() {
-                Some(pk) => pk,
-                None => return,
             };
-
-            // kind-0 is replaceable: this auto-whitelist publish must not
-            // clobber an existing username claim's `name`/`nip05` fields
-            // (QA HIGH bug #5b — the claimed handle vanished on the next
-            // connect). The nickname is only ever the display name.
-            let nickname = auth.nickname().get_untracked().unwrap_or_default();
-            let nickname = nickname.trim().to_string();
-            let claimed = crate::components::onboarding_modal::claimed_username_cached(&pubkey);
-
-            // No display name AND no claimed handle: there is nothing safe to
-            // put in a kind-0 that would not overwrite an existing profile with
-            // blanks. But the relay only auto-whitelists a pubkey once it has
-            // seen that pubkey's kind-0, so a brand-new NIP-07 user (whose
-            // nickname never hydrates) would be authenticated yet permanently
-            // unable to post. Resolve without clobbering: consult the relay's
-            // existing kind-0 first — if one is already present the user is
-            // already whitelisted, so leave it untouched; only when none exists
-            // do we publish a minimal kind-0 purely to register for whitelist.
-            if nickname.is_empty() && claimed.is_none() {
-                published_profile.set(true);
-                let pk = pubkey.clone();
-                let r_whitelist = r.clone();
-                wasm_bindgen_futures::spawn_local(async move {
-                    if let Some(entry) = crate::stores::profile_cache::fetch_profile(&pk).await {
-                        let has_profile = entry
-                            .display_name
-                            .as_deref()
-                            .map(str::trim)
-                            .is_some_and(|s| !s.is_empty())
-                            || entry
-                                .name
-                                .as_deref()
-                                .map(str::trim)
-                                .is_some_and(|s| !s.is_empty());
-                        if has_profile {
-                            // Relay already holds this pubkey's kind-0 (and has
-                            // auto-whitelisted it) — never overwrite it.
-                            return;
-                        }
-                    }
-                    let now = (js_sys::Date::now() / 1000.0) as u64;
-                    let unsigned = nostr_bbs_core::UnsignedEvent {
-                        pubkey: pk.clone(),
-                        created_at: now,
-                        kind: 0,
-                        tags: vec![],
-                        content: "{}".to_string(),
-                    };
-                    match auth.sign_event_async(unsigned).await {
-                        Ok(signed) => {
-                            publish_kind0_retrying(r_whitelist, signed, 4);
-                            web_sys::console::log_1(
-                                &format!(
-                                    "[app] Published minimal kind-0 for auto-whitelist: {}",
-                                    crate::utils::Abbrev::Name.apply(&pk)
-                                )
-                                .into(),
-                            );
-                        }
-                        Err(e) => {
-                            web_sys::console::warn_1(
-                                &format!("[app] Failed to publish minimal kind-0: {e}").into(),
-                            );
-                        }
-                    }
-                });
+            if looked_for.get_value().as_ref() == Some(&pubkey) {
                 return;
             }
-
-            // We have a display name and/or a claimed handle — (re)publish a
-            // full, non-clobbering kind-0. When the display name is absent but a
-            // handle is claimed, surface the handle as the display name.
-            let display_name = if nickname.is_empty() {
-                claimed.clone().unwrap_or_default()
-            } else {
-                nickname.clone()
+            let Some(signer) = auth.get_signer() else {
+                return;
             };
-            // Set the session guard up front so a relay reconnect cannot re-fire
-            // this effect while the async publish below is in flight.
-            published_profile.set(true);
-
+            looked_for.set_value(Some(pubkey.clone()));
+            let content = move || {
+                let nickname = auth.nickname().get_untracked().unwrap_or_default();
+                let claimed = crate::components::onboarding_modal::claimed_username_cached(&pubkey);
+                first_profile(nickname.trim(), claimed.as_deref())
+            };
+            let relay = relay.clone();
             wasm_bindgen_futures::spawn_local(async move {
-                // kind-0 is replaceable, so rebuilding it here from only
-                // name/nip05 would CLOBBER fields this effect does not carry —
-                // most visibly the avatar `picture`, but also `about`/`birthday`
-                // set via Settings. Consult the relay's existing kind-0 first:
-                // if it already holds this identity the user is registered and
-                // there is nothing to add, so leave it untouched; when a publish
-                // IS needed, merge over the existing profile so the avatar and
-                // any claimed nip05 survive.
-                let existing = crate::stores::profile_cache::fetch_profile(&pubkey).await;
-
-                if let Some(e) = &existing {
-                    let has_label = e
-                        .display_name
-                        .as_deref()
-                        .map(str::trim)
-                        .is_some_and(|s| !s.is_empty())
-                        || e.name
-                            .as_deref()
-                            .map(str::trim)
-                            .is_some_and(|s| !s.is_empty());
-                    let identity_current = match &claimed {
-                        Some(u) => {
-                            e.name.as_deref() == Some(u.as_str())
-                                && e.nip05.as_deref()
-                                    == Some(
-                                        crate::components::onboarding_modal::nip05_for(u).as_str(),
-                                    )
-                        }
-                        None => {
-                            e.display_name.as_deref().map(str::trim) == Some(display_name.trim())
-                        }
-                    };
-                    if has_label && identity_current {
-                        // Already registered with this identity — do not clobber.
-                        return;
+                // An extension signs it in a run the member starts, never
+                // because a page loaded. Saving a profile publishes one too.
+                if signer.raw_key_bytes().is_none() {
+                    let conn = relay.clone();
+                    let publish = move |event| publish_kind0_retrying(conn.clone(), event, 4);
+                    let offered =
+                        offer_first_profile(relay, signer, Rc::new(content), Rc::new(publish));
+                    if offered.await.is_err() {
+                        let _ = looked_for.try_set_value(None);
                     }
+                    return;
                 }
-
-                // Seed from the existing profile so a set avatar / claimed nip05
-                // is preserved, then override the fields this effect manages.
-                let mut obj = serde_json::Map::new();
-                if let Some(e) = &existing {
-                    if let Some(pic) = e.picture.as_deref().filter(|s| !s.is_empty()) {
-                        obj.insert("picture".into(), serde_json::Value::String(pic.to_string()));
-                    }
-                    if let Some(nip) = e.nip05.as_deref().filter(|s| !s.is_empty()) {
-                        obj.insert("nip05".into(), serde_json::Value::String(nip.to_string()));
-                    }
-                }
-                obj.insert(
-                    "display_name".into(),
-                    serde_json::Value::String(display_name.clone()),
-                );
-                match &claimed {
-                    Some(username) => {
-                        obj.insert("name".into(), serde_json::Value::String(username.clone()));
-                        obj.insert(
-                            "nip05".into(),
-                            serde_json::Value::String(
-                                crate::components::onboarding_modal::nip05_for(username),
-                            ),
-                        );
-                    }
-                    None => {
-                        obj.insert("name".into(), serde_json::Value::String(nickname.clone()));
-                    }
-                }
-                let content =
-                    serde_json::to_string(&serde_json::Value::Object(obj)).unwrap_or_default();
-
-                let now = (js_sys::Date::now() / 1000.0) as u64;
-                let unsigned = nostr_bbs_core::UnsignedEvent {
-                    pubkey: pubkey.clone(),
-                    created_at: now,
-                    kind: 0,
-                    tags: vec![],
-                    content,
-                };
-
-                match auth.sign_event_async(unsigned).await {
-                    Ok(signed) => {
-                        // Retry on relay rejection: a new joiner publishes this
-                        // before the username-claim whitelists them, so the first
-                        // attempt is dropped and the display name would be lost.
-                        publish_kind0_retrying(r, signed, 4);
-                        web_sys::console::log_1(
-                            &format!(
-                                "[app] Published kind-0 profile for auto-whitelist: {}",
-                                crate::utils::Abbrev::Name.apply(&pubkey)
-                            )
-                            .into(),
-                        );
-                    }
+                let content = content();
+                match sign_first(&relay, signer.as_ref(), 0, vec![], content).await {
+                    // A new joiner may be let in only a moment later (the
+                    // username claim does it), hence the repeats.
+                    Ok(Some(event)) => publish_kind0_retrying(relay, event, 4),
+                    Ok(None) => {}
                     Err(e) => {
+                        // Looked for again when the relay next signs us in.
+                        let _ = looked_for.try_set_value(None);
                         web_sys::console::warn_1(
-                            &format!("[app] Failed to publish kind-0: {e}").into(),
+                            &format!("[app] No profile published: {e}").into(),
                         );
                     }
                 }
@@ -775,60 +651,49 @@ pub fn App() -> impl IntoView {
         });
     }
 
-    // Publish kind-10002 (relay list) on first login so peers can discover our relay.
-    // This is a replaceable event, so publishing again is idempotent.
+    // Publish a kind-10002 (relay list) naming our relay, so peers can find it,
+    // for a member who has none here. One that exists is left alone: it may
+    // name other relays too. An extension is not asked to sign one nobody
+    // asked for; the member's choice to receive messages from outside
+    // publishes theirs (`zone_crypto::public_inbox`).
     {
-        let published_relay_list = RwSignal::new(false);
+        const KIND_RELAY_LIST: u64 = crate::dm::routing::KIND_RELAY_LIST;
+        let looked_for = StoredValue::new(None::<String>);
         let relay_authed = relay.authenticated();
-        let auth_k10002 = auth;
+        let relay = relay.clone();
         Effect::new(move |_| {
-            // Not before the relay has signed us in: the relay refuses the
-            // write until then, and a signing extension that answers one
-            // request at a time should be asked for the sign-in first.
             if !relay_authed.get() {
                 return;
             }
-            if !is_authed.get() {
-                published_relay_list.set(false);
+            let Some(pubkey) = auth.pubkey().get().filter(|_| is_authed.get()) else {
+                looked_for.set_value(None);
+                return;
+            };
+            let holds_key = |s: &Rc<dyn Signer>| s.raw_key_bytes().is_some();
+            let Some(signer) = auth.get_signer().filter(holds_key) else {
+                return;
+            };
+            if looked_for.get_value().as_ref() == Some(&pubkey) {
                 return;
             }
-            if published_relay_list.get_untracked() {
-                return;
-            }
-
-            let auth = auth_k10002;
-            let r = expect_context::<RelayConnection>();
-            let pubkey = match auth.pubkey().get_untracked() {
-                Some(pk) => pk,
-                None => return,
-            };
-
-            let relay_url = crate::utils::relay_url::relay_url();
-            let now = (js_sys::Date::now() / 1000.0) as u64;
-            let unsigned = nostr_bbs_core::UnsignedEvent {
-                pubkey: pubkey.clone(),
-                created_at: now,
-                kind: 10002,
-                tags: vec![vec!["r".to_string(), relay_url]],
-                content: String::new(),
-            };
-
+            looked_for.set_value(Some(pubkey));
+            let relay = relay.clone();
             wasm_bindgen_futures::spawn_local(async move {
-                match auth.sign_event_async(unsigned).await {
-                    Ok(signed) => {
-                        r.publish(&signed);
-                        published_relay_list.set(true);
-                        web_sys::console::log_1(
-                            &format!(
-                                "[app] Published kind-10002 relay list for: {}",
-                                crate::utils::Abbrev::Name.apply(&pubkey)
-                            )
-                            .into(),
-                        );
-                    }
+                let ours = vec![vec!["r".to_string(), crate::utils::relay_url::relay_url()]];
+                let list = sign_first(
+                    &relay,
+                    signer.as_ref(),
+                    KIND_RELAY_LIST,
+                    ours,
+                    String::new(),
+                );
+                match list.await {
+                    Ok(Some(event)) => relay.publish(&event),
+                    Ok(None) => {}
                     Err(e) => {
+                        let _ = looked_for.try_set_value(None);
                         web_sys::console::warn_1(
-                            &format!("[app] Failed to publish kind-10002: {e}").into(),
+                            &format!("[app] No relay list published: {e}").into(),
                         );
                     }
                 }
@@ -907,7 +772,9 @@ pub fn App() -> impl IntoView {
     // browser grants each zone key it holds to every eligible member it has
     // no record of granting — members who joined by invite or auto-approve,
     // or were allocated from a device without the key. Waits for the relay
-    // session, the admin flag and the admin's stored keys.
+    // session, the admin flag and the admin's stored keys. An extension only
+    // reports who waits, for several signed requests, so with one it also
+    // waits for the switch; Admin → Encryption shows the same.
     if let Some(auto_grant) = crate::zone_crypto::auto_grant::AutoGrant::capture() {
         let relay_authed = relay.authenticated();
         let access = use_zone_access();
@@ -916,13 +783,20 @@ pub fn App() -> impl IntoView {
         let auth_for_sweep = use_auth();
         let swept_for: StoredValue<Option<String>> = StoredValue::new(None);
         let sweep_grant = auto_grant.clone();
+        let auto = crate::dm::opening::use_auto();
         Effect::new(move |_| {
             let me = auth_for_sweep.pubkey().get();
+            let extension = auth_for_sweep.state().get().is_nip07;
+            auto.track();
+            let allowed = me
+                .as_deref()
+                .is_some_and(|me| may_ask_unpressed(me, extension));
             if me.is_none()
                 || swept_for.get_value() == me
                 || !relay_authed.get()
                 || !is_admin.get()
                 || !keys_loaded.get()
+                || !allowed
             {
                 return;
             }
@@ -2004,5 +1878,32 @@ mod tests {
             .expect("home link in the header");
         assert!(link.contains("home_mark()"));
         assert!(!link.contains("<span"), "no text beside the home mark");
+    }
+}
+
+#[cfg(test)]
+mod first_profile_tests {
+    use super::first_profile;
+    use crate::components::onboarding_modal::nip05_for;
+    use serde_json::{from_str, json, Value};
+
+    #[test]
+    fn a_first_profile_holds_the_names_the_member_gave() {
+        let is = |nickname: &str, claimed: Option<&str>| -> Value {
+            from_str(&first_profile(nickname, claimed)).unwrap()
+        };
+        assert_eq!(is("", None), json!({}));
+        assert_eq!(
+            is("Mem", None),
+            json!({"display_name": "Mem", "name": "Mem"})
+        );
+        assert_eq!(
+            is("Mem", Some("mem")),
+            json!({"display_name": "Mem", "name": "mem", "nip05": nip05_for("mem")})
+        );
+        assert_eq!(
+            is("", Some("mem")),
+            json!({"display_name": "mem", "name": "mem", "nip05": nip05_for("mem")})
+        );
     }
 }

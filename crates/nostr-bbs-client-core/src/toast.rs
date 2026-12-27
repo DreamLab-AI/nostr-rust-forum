@@ -23,13 +23,14 @@ pub enum ToastVariant {
     Info,
 }
 
-/// What a member reads when their profile was not saved, for the relay's
-/// `message`. A banned or muted member reads only that.
-pub fn profile_refusal(message: &str) -> (String, ToastVariant) {
-    if nostr_bbs_core::is_banned_or_muted_refusal(message) {
+/// What a member reads when what they changed was not saved: `failed` with
+/// `why`, as [`not_done`](crate::relay::not_done) says it. A banned or muted
+/// member reads only that it was not saved.
+pub fn not_saved(failed: &str, why: &str) -> (String, ToastVariant) {
+    if nostr_bbs_core::is_banned_or_muted_refusal(why) {
         ("Your change was not saved.".into(), ToastVariant::Info)
     } else {
-        (format!("Profile not saved: {message}"), ToastVariant::Error)
+        (crate::relay::not_done(failed, why), ToastVariant::Error)
     }
 }
 
@@ -124,11 +125,11 @@ mod tests {
 
     #[test]
     fn a_banned_member_reads_only_that_nothing_was_saved() {
-        let (text, variant) = profile_refusal(nostr_bbs_core::BANNED_OR_MUTED_REFUSAL);
+        let (text, variant) = not_saved("Failed", nostr_bbs_core::BANNED_OR_MUTED_REFUSAL);
         assert_eq!(text, "Your change was not saved.");
         assert_eq!(variant, ToastVariant::Info);
-        let (text, variant) = profile_refusal("blocked: pubkey not whitelisted");
-        assert!(text.ends_with("blocked: pubkey not whitelisted"));
+        let (text, variant) = not_saved("Failed", "blocked: pubkey not whitelisted");
+        assert_eq!(text, "Failed: blocked: pubkey not whitelisted");
         assert_eq!(variant, ToastVariant::Error);
     }
 }

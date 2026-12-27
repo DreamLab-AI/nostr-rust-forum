@@ -65,6 +65,8 @@ struct Session {
     busy: bool,
     stopped: bool,
     verify: bool,
+    /// Another device wrote a copy that was not read here yet.
+    newer: bool,
     last: Option<(String, State)>,
     // Receipt time and version timestamp of an uncontested, verified read.
     // An outstanding write or a change hint invalidates this shortcut.
@@ -91,6 +93,8 @@ enum Trigger {
     Resume,
     Scheduled,
     Hide,
+    /// Part of a run the member started (`dm::opening`).
+    Pressed,
 }
 
 struct Driver {
@@ -111,22 +115,52 @@ async fn open(signer: &dyn Signer, content: &str) -> Result<State, Error> {
     serde_json::from_str(&plain).map_err(|_| Error::Unreadable)
 }
 
+/// The requests a sync of `here` may take, with the relay's copy `known` or
+/// not, or known to be out of date (`newer`).
+fn requests(known: Option<&State>, newer: bool, here: &State) -> usize {
+    let read = usize::from(known.is_none() || newer);
+    let write = match known {
+        Some(copy) => copy != here,
+        None => *here != State::default(),
+    };
+    read + if write { 2 } else { 0 }
+}
+
 impl Driver {
     fn start(self: &Rc<Self>, trigger: Trigger) {
-        let Some(pk) = self.reads.current.get_untracked() else {
-            return;
-        };
+        if let Some(sync) = self.begin(trigger) {
+            leptos::task::spawn_local(async move {
+                sync.await;
+            });
+        }
+    }
+
+    /// A sync if one is due; it gives whether it went through.
+    fn begin(self: &Rc<Self>, trigger: Trigger) -> Option<impl Future<Output = bool> + 'static> {
+        let pk = self.reads.current.get_untracked()?;
         if !self.reads.active(&pk) || !self.relay.authenticated().get_untracked() {
-            return;
+            return None;
+        }
+        let pressed = trigger == Trigger::Pressed;
+        if !pressed && !crate::dm::opening::may_ask_unpressed(&pk, self.extension()) {
+            // The marks on this device are all there is to wait for.
+            if !self.reads.ready.get_untracked() {
+                self.reads.ready.set(true);
+            }
+            return None;
         }
         let now = now_secs();
         let mut s = self.session.borrow_mut();
+        if pressed {
+            // The member asked, whatever was refused before.
+            (s.stopped, s.retry, s.next_prompt) = (false, 0, 0);
+        }
         if s.stopped || s.busy || s.retry > now || s.next_prompt > now {
-            return;
+            return None;
         }
         let force = trigger == Trigger::Resume;
-        if !force && !s.verify && !self.reads.dirty.get_untracked() {
-            return;
+        if !force && !pressed && !s.verify && !self.reads.dirty.get_untracked() {
+            return None;
         }
         if force && self.reads.ready.get_untracked() {
             self.reads.ready.set(false);
@@ -147,33 +181,83 @@ impl Driver {
         s.verify = false;
         drop(s);
         let driver = self.clone();
-        leptos::task::spawn_local(async move {
+        Some(async move {
             let result = driver.run(&pk, reuse).await;
             if !driver.reads.active(&pk) {
-                return;
+                return true;
             }
             if !driver.reads.ready.get_untracked() {
                 driver.reads.ready.set(true);
             }
-            let mut s = driver.session.borrow_mut();
-            s.busy = false;
-            match result {
-                Ok(()) => {
-                    s.failures = 0;
-                    s.retry = 0;
-                }
-                Err(reason) => {
-                    s.stopped = reason.ends_session();
-                    s.failures += 1;
-                    s.retry = now_secs() + sync::failure_backoff_ms(s.failures) / 1000;
-                    s.verify = true;
+            let ok = result.is_ok();
+            {
+                let mut s = driver.session.borrow_mut();
+                s.busy = false;
+                match result {
+                    Ok(()) => {
+                        s.failures = 0;
+                        s.retry = 0;
+                        s.newer = false;
+                    }
+                    Err(reason) => {
+                        s.stopped = reason.ends_session();
+                        s.failures += 1;
+                        s.retry = now_secs() + sync::failure_backoff_ms(s.failures) / 1000;
+                        s.verify = true;
+                    }
                 }
             }
-        });
+            driver.offer_copy();
+            ok
+        })
+    }
+
+    fn extension(&self) -> bool {
+        self.auth.state().with_untracked(|s| s.is_nip07)
+    }
+
+    /// Offer the copy to the runs the member starts, with an extension that
+    /// does not sync it by itself.
+    fn offer_copy(self: &Rc<Self>) {
+        let Some(pk) = self.reads.current.get_untracked() else {
+            return;
+        };
+        if !self.extension() {
+            return;
+        }
+        let driver = self.clone();
+        crate::dm::opening::offer_extra(
+            crate::dm::opening::Extra::ReadMarks,
+            &pk,
+            self.copy_cost(&pk),
+            Rc::new(move || {
+                let sync = driver.begin(Trigger::Pressed);
+                Box::pin(async move {
+                    match sync {
+                        Some(sync) => sync.await,
+                        None => true,
+                    }
+                })
+            }),
+        );
+    }
+
+    /// The most requests a sync takes now: one to read the relay's copy, two
+    /// to write this device's.
+    fn copy_cost(&self, pk: &str) -> usize {
+        if crate::dm::opening::may_ask_unpressed(pk, true) || !crate::auth::nip07::nip07_has_nip44()
+        {
+            return 0;
+        }
+        let s = self.session.borrow();
+        let now = now_secs();
+        let here = self.reads.state.with_untracked(|s| s.snapshot(now));
+        let known = s.last.as_ref().map(|(_, copy)| copy.snapshot(now));
+        requests(known.as_ref(), s.newer, &here)
     }
 
     async fn run(&self, pk: &str, reuse: bool) -> Result<(), Error> {
-        let extension = self.auth.state().with_untracked(|s| s.is_nip07);
+        let extension = self.extension();
         if extension && !crate::auth::nip07::nip07_has_nip44() {
             return Err(Error::NoNip44);
         }
@@ -226,6 +310,9 @@ impl Driver {
             }
             self.session.borrow_mut().last = Some((ev.id, remote.clone()));
             self.reads.update(&remote);
+        } else {
+            // Read, and there is none: an empty copy, under no event's id.
+            self.session.borrow_mut().last = Some((String::new(), State::default()));
         }
         if !self.reads.ready.get_untracked() {
             self.reads.ready.set(true);
@@ -301,11 +388,19 @@ pub(super) fn start(reads: ReadStateStore, auth: AuthStore, relay: RelayConnecti
     });
     let d = driver.clone();
     let connected = driver.relay.authenticated();
+    let auto = crate::dm::opening::use_auto();
     Effect::new(move |_| {
         let pk = reads.current.get();
+        let _ = auto.get();
         if connected.get() && pk.is_some() {
             d.start(Trigger::Resume);
         }
+    });
+    let d = driver.clone();
+    Effect::new(move |_| {
+        reads.state.track();
+        let _ = (reads.current.get(), auto.get());
+        d.offer_copy();
     });
     let d = driver.clone();
     Interval::new(45_000, move || d.start(Trigger::Scheduled)).forget();
@@ -359,7 +454,12 @@ pub(super) fn start(reads: ReadStateStore, auth: AuthStore, relay: RelayConnecti
                     {
                         return;
                     }
-                    d.session.borrow_mut().verify = true;
+                    {
+                        let mut s = d.session.borrow_mut();
+                        s.verify = true;
+                        s.newer = true;
+                    }
+                    d.offer_copy();
                     let d = d.clone();
                     crate::utils::set_timeout_once(move || d.start(Trigger::Scheduled), 500);
                 }),
@@ -400,4 +500,16 @@ fn leaving_only_reuses_a_fresh_uncontested_fetch() {
     assert!(!s.fresh_for_hide(99));
     s.verify = true;
     assert!(!s.fresh_for_hide(101));
+}
+
+#[test]
+fn a_sync_costs_one_request_to_read_and_two_to_write() {
+    let empty = State::default();
+    let mut marks = State::default();
+    marks.receipt(&"ab".repeat(32), 1_800_000_000, true);
+    assert_eq!(requests(None, false, &empty), 1);
+    assert_eq!(requests(None, false, &marks), 3);
+    assert_eq!(requests(Some(&marks), false, &marks), 0);
+    assert_eq!(requests(Some(&empty), false, &marks), 2);
+    assert_eq!(requests(Some(&marks), true, &marks), 1);
 }

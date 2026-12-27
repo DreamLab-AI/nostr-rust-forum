@@ -96,6 +96,7 @@ pub fn App() -> impl IntoView {
     });
     provide_context(mesh_access);
     provide_toasts();
+    provide_context(crate::views::thread::PostsWaiting::default());
     provide_notification_store();
     provide_name_cache();
     provide_profile_cache();

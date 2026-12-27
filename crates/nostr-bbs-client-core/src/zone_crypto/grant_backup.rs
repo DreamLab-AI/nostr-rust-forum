@@ -39,12 +39,13 @@ use std::collections::HashSet;
 use std::rc::Rc;
 
 use nostr_bbs_core::signer::Signer;
-use nostr_bbs_core::{verify_event_strict, NostrEvent, UnsignedEvent};
+use nostr_bbs_core::{NostrEvent, UnsignedEvent};
 
 use super::grant_ledger::valid_entry;
 use super::inbox_key::Slot;
 use super::store::ZoneKeyStore;
-use crate::relay::{Filter, RelayConnection};
+use crate::relay::RelayConnection;
+use crate::replaceable::read_current;
 
 /// Kind of the backup (NIP-78 application data, replaceable per `d`).
 pub const KIND_APP_DATA: u64 = 30078;
@@ -80,30 +81,6 @@ pub fn queue_wait_ms(frames_ahead: usize) -> u32 {
 /// The `d` tag of `(zone, epoch)`'s backup.
 pub fn d_tag(zone: &str, epoch: u32) -> String {
     format!("nostr-bbs/grant-ledger/v1/{zone}/{epoch}")
-}
-
-fn tag_d(ev: &NostrEvent) -> Option<&str> {
-    nostr_bbs_core::governance::extract_d_tag(&ev.tags)
-}
-
-/// The newest valid backup of `(zone, epoch)` among `events`: kind 30078,
-/// authored by `owner`, the right `d` tag, id and signature verified.
-pub fn pick<'a>(
-    events: &'a [NostrEvent],
-    owner: &str,
-    zone: &str,
-    epoch: u32,
-) -> Option<&'a NostrEvent> {
-    let want = d_tag(zone, epoch);
-    events
-        .iter()
-        .filter(|e| {
-            e.kind == KIND_APP_DATA
-                && e.pubkey == owner
-                && tag_d(e) == Some(want.as_str())
-                && verify_event_strict(e).is_ok()
-        })
-        .max_by_key(|e| e.created_at)
 }
 
 /// Build and sign the backup of `entries` with the admin's identity signer.
@@ -167,29 +144,9 @@ async fn fetch_remote(
     relay
         .wait_until_sent(queue_wait_ms(relay.queued_frames()))
         .await;
-    let slot: Rc<Slot<Result<(), String>>> = Slot::new();
-    let events: Rc<RefCell<Vec<NostrEvent>>> = Rc::default();
-    let sink = events.clone();
-    let done = slot.clone();
-    let sub = relay.subscribe(
-        vec![Filter {
-            authors: Some(vec![owner.clone()]),
-            kinds: Some(vec![KIND_APP_DATA]),
-            d_tags: Some(vec![d_tag(zone, epoch)]),
-            ..Default::default()
-        }],
-        Rc::new(move |ev| sink.borrow_mut().push(ev)),
-        Some(Rc::new(move || done.fill(Ok(())))),
-    );
-    let late = slot.clone();
-    let _timer = gloo::timers::callback::Timeout::new(RELAY_WAIT_MS, move || {
-        late.fill(Err("timed out waiting for the relay".into()))
-    });
-    let outcome = slot.wait().await;
-    relay.unsubscribe(&sub);
-    outcome?;
-    let found = events.borrow().clone();
-    Ok(pick(&found, &owner, zone, epoch).cloned())
+    let d = d_tag(zone, epoch);
+    let current = read_current(relay, &owner, KIND_APP_DATA, Some(&d)).await;
+    current.map_err(|e| e.to_string())
 }
 
 /// What [`pull_detailed`] found.
@@ -469,28 +426,6 @@ mod tests {
         // Another admin cannot read it.
         let other = admin();
         assert!(futures::executor::block_on(open(&other, &ev)).is_err());
-    }
-
-    #[test]
-    fn pick_takes_the_newest_valid_backup_of_the_right_zone_epoch_and_author() {
-        let a = admin();
-        let me = a.public_key().to_string();
-        let old = futures::executor::block_on(build(&a, "zone2", 4, &entries(1), 100)).unwrap();
-        let new = futures::executor::block_on(build(&a, "zone2", 4, &entries(3), 200)).unwrap();
-        let other_epoch =
-            futures::executor::block_on(build(&a, "zone2", 5, &entries(9), 300)).unwrap();
-        let other_zone =
-            futures::executor::block_on(build(&a, "zone3", 4, &entries(9), 300)).unwrap();
-        // A forged event under another author is ignored even if newer.
-        let b = admin();
-        let foreign = futures::executor::block_on(build(&b, "zone2", 4, &entries(9), 900)).unwrap();
-        // A tampered copy fails signature verification.
-        let mut tampered = new.clone();
-        tampered.created_at = 999;
-        let all = vec![old, tampered, other_epoch, other_zone, foreign, new.clone()];
-        let got = pick(&all, &me, "zone2", 4).unwrap();
-        assert_eq!(got.id, new.id);
-        assert!(pick(&all, &me, "zone9", 4).is_none());
     }
 
     #[test]

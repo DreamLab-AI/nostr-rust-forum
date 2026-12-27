@@ -318,6 +318,29 @@ pub struct ReceiptStoreState {
     /// Set when the read is unavailable to this viewer (non-admin, or the relay
     /// refused). Surfaces as "stages unavailable", never as "not applied".
     pub unavailable: bool,
+    /// A read failed. Latched for every case until [`ReceiptStore::retry`]:
+    /// every attempt is a signature, which an extension member is asked for.
+    pub failed: bool,
+}
+
+impl ReceiptStoreState {
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    fn answered(&mut self, case: &str, result: Result<String, String>) {
+        self.in_flight.remove(case);
+        match result {
+            Ok(body) => {
+                let rows: Vec<ReceiptView> = parse_receipts(&body)
+                    .into_iter()
+                    .filter(|r| r.case_id.is_empty() || r.case_id == case)
+                    .collect();
+                self.cases.insert(case.to_string(), reduce_case(rows));
+            }
+            // Not entitled to read: never retried, and the absence never
+            // reads as "not applied".
+            Err(why) if why.contains("401") || why.contains("403") => self.unavailable = true,
+            Err(_) => self.failed = true,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -346,7 +369,25 @@ impl ReceiptStore {
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     pub fn needs_load(&self, d_tag: &str) -> bool {
         let s = self.state.read();
-        !s.unavailable && !s.cases.contains_key(d_tag) && !s.in_flight.contains_key(d_tag)
+        !s.unavailable
+            && !s.failed
+            && !s.cases.contains_key(d_tag)
+            && !s.in_flight.contains_key(d_tag)
+    }
+
+    /// Whether to fetch this case now. An extension (`one_at_a_time`) is asked
+    /// about one case at a time, so a refusal ends it after one request; the
+    /// caller's effect runs again when the answer is in.
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    fn may_start(&self, d_tag: &str, one_at_a_time: bool) -> bool {
+        self.needs_load(d_tag) && !(one_at_a_time && !self.state.read().in_flight.is_empty())
+    }
+
+    /// Try again after a failed read, when the member asks for it.
+    pub fn retry(&self) {
+        if self.state.with_untracked(|s| s.failed) {
+            self.state.update(|s| s.failed = false);
+        }
     }
 
     /// Fetch one case's receipt trail (NIP-98 admin).
@@ -358,7 +399,7 @@ impl ReceiptStore {
     pub fn load_case(&self, d_tag: &str, signer: std::rc::Rc<dyn nostr_bbs_core::signer::Signer>) {
         use wasm_bindgen_futures::spawn_local;
 
-        if !self.needs_load(d_tag) {
+        if !self.may_start(d_tag, signer.raw_key_bytes().is_none()) {
             return;
         }
         let key = d_tag.to_string();
@@ -374,29 +415,13 @@ impl ReceiptStore {
             );
             let result =
                 crate::auth::nip98::fetch_with_nip98_get_signer(&url, signer.as_ref()).await;
-            store.state.update(|s| {
-                s.in_flight.remove(&key);
-                match result {
-                    Ok(body) => {
-                        let rows: Vec<ReceiptView> = parse_receipts(&body)
-                            .into_iter()
-                            .filter(|r| r.case_id.is_empty() || r.case_id == key)
-                            .collect();
-                        s.cases.insert(key.clone(), reduce_case(rows));
-                    }
-                    Err(e) => {
-                        let msg = e.to_string();
-                        // Not entitled to read: say so once, never retry, and
-                        // never let the absence read as "not applied".
-                        if msg.contains("401") || msg.contains("403") {
-                            s.unavailable = true;
-                        }
-                        web_sys::console::warn_1(
-                            &format!("[governance] receipt read failed: {msg}").into(),
-                        );
-                    }
-                }
-            });
+            let result = result.map_err(|e| e.to_string());
+            if let Err(why) = &result {
+                web_sys::console::warn_1(
+                    &format!("[governance] receipt read failed: {why}").into(),
+                );
+            }
+            store.state.update(|s| s.answered(&key, result));
         });
     }
 }
@@ -415,6 +440,40 @@ mod tests {
             acknowledgement: None,
             applied_at: None,
         }
+    }
+
+    #[test]
+    fn a_failed_read_stops_every_case_until_the_member_asks() {
+        leptos::prelude::Owner::new().with(|| {
+            let store = ReceiptStore {
+                state: RwSignal::new(ReceiptStoreState::default()),
+            };
+            let started = |case: &str| {
+                store.state.update(|s| {
+                    s.in_flight.insert(case.into(), ());
+                })
+            };
+            assert!(store.may_start("a", true));
+            started("a");
+            assert!(!store.may_start("a", false), "already asked");
+            assert!(!store.may_start("b", true), "an extension, one at a time");
+            assert!(store.may_start("b", false));
+            store
+                .state
+                .update(|s| s.answered("a", Err("HTTP 500".into())));
+            assert!(!store.may_start("a", true) && !store.may_start("b", true));
+            store.retry();
+            assert!(store.may_start("a", true));
+            store
+                .state
+                .update(|s| s.answered("a", Ok(r#"{"receipts":[]}"#.into())));
+            assert!(!store.may_start("a", true) && store.may_start("b", true));
+            store
+                .state
+                .update(|s| s.answered("b", Err("HTTP 403".into())));
+            store.retry();
+            assert!(!store.may_start("c", true), "a refusal is final");
+        });
     }
 
     #[test]

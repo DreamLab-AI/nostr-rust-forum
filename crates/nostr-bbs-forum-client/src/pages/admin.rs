@@ -28,6 +28,7 @@ use crate::components::admin_checklist::AdminChecklist;
 use crate::components::copy_key::{CopyKey, KeyedTextView};
 use crate::components::toast::{use_toasts, ToastVariant};
 use crate::relay::{ConnectionState, RelayConnection};
+use crate::stores::admin_alerts::{notices_wait, NOTICES_WAIT};
 use crate::stores::zone_access::use_zone_access;
 use crate::utils::Abbrev;
 
@@ -603,6 +604,7 @@ fn ChannelsTab() -> impl IntoView {
 fn UsersTab() -> impl IntoView {
     let admin = use_admin();
     let auth = use_auth();
+    let auto = crate::dm::opening::use_auto();
     let users = admin.state.users;
     let is_loading = admin.state.is_loading;
 
@@ -913,6 +915,10 @@ fn UsersTab() -> impl IntoView {
                     </div>
                 }
             }).collect_view()}
+
+            <Show when=move || notices_wait(auth.state().get().is_nip07, auto.get())>
+                <p class="text-sm text-gray-400" data-testid="notices-wait">{NOTICES_WAIT}</p>
+            </Show>
 
             // User table
             <div>

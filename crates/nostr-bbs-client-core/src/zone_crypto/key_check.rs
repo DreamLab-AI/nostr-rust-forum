@@ -36,6 +36,9 @@ pub enum Stage {
 pub struct Status {
     /// Wraps still to open, the one being opened included.
     pub left: usize,
+    /// Requests for what else the same run does (see
+    /// [`Extra`](crate::dm::opening::Extra)).
+    pub extras: usize,
     /// Where the check is.
     pub stage: Stage,
 }
@@ -132,6 +135,7 @@ impl<J> KeyCheck<J> {
     pub fn status(&self) -> Status {
         Status {
             left: self.held.len() + usize::from(self.current.is_some()),
+            extras: 0,
             stage: self.stage,
         }
     }
@@ -162,7 +166,7 @@ fn shown(status: Status, wanted: bool) -> Option<Shown> {
     }
     let offer = format!(
         "Check my keys (may ask your extension up to {} times)",
-        status.left * REQUESTS_PER_WRAP
+        status.left * REQUESTS_PER_WRAP + status.extras
     );
     Some(match status.stage {
         Stage::Offered => Shown {
@@ -220,7 +224,11 @@ mod tests {
     }
 
     fn status(left: usize, stage: Stage) -> Status {
-        Status { left, stage }
+        Status {
+            left,
+            stage,
+            extras: 0,
+        }
     }
 
     #[test]

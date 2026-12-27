@@ -40,7 +40,7 @@ use super::unbound_tickets::{self, HeldTicket};
 use super::wrap_queue::{Slot, WrapQueue};
 use super::{is_zone_message, read_outcome, resolve_event, validate_grant, ZoneKey};
 use crate::dm::opening;
-use crate::relay::{EventCallback, Filter, RelayConnection};
+use crate::relay::{EventCallback, Filter, NotConfirmed, RelayConnection};
 use crate::stores::indexed_db::{ForumDb, MintPut, ZoneKeyPut};
 use crate::utils::host::{self, spawn_local};
 
@@ -2710,6 +2710,11 @@ pub async fn prepare_outgoing(
     super::apply_write_plan(&plan, &*signer, unsigned).await
 }
 
+/// Said when the relay does not know the author yet. It admits a member once it
+/// has seen a profile of theirs.
+pub const INACTIVE: &str =
+    "Your account isn't active yet. Save your profile once, then try again. If you have just joined, refreshing the page may be enough.";
+
 /// The two stores a kind-42 publish path needs, captured together while the
 /// caller is still inside a reactive owner (component setup). `Copy`, so it
 /// moves freely into the spawned publish task.
@@ -2749,18 +2754,44 @@ impl ZoneWriter {
     /// Publish `post` and wait until the relay has taken it. The error is what
     /// to tell the member: [`refused`](Self::refused), or the relay's reason.
     pub async fn publish(&self, relay: &RelayConnection, post: &NostrEvent) -> Result<(), String> {
-        let Err(why) = relay.publish_and_wait(post).await else {
-            return Ok(());
+        let answer = relay.publish_and_wait(post).await;
+        answer.map_err(|why| self.not_published(post, why.into()))
+    }
+
+    /// As [`publish`](Self::publish), for the post `build` makes for `key`:
+    /// one the relay has not answered is sent again as it is
+    /// ([`send_same`](crate::stores::unanswered::send_same)).
+    pub async fn publish_once(
+        &self,
+        relay: &RelayConnection,
+        key: &str,
+        build: impl std::future::Future<Output = Result<NostrEvent, String>>,
+    ) -> Result<NostrEvent, String> {
+        let (post, answer) = crate::stores::unanswered::send_same(relay, key, build).await?;
+        match answer {
+            Ok(()) => Ok(post),
+            Err(why) => Err(self.not_published(&post, why)),
+        }
+    }
+
+    /// What to tell the member of a `post` that is not known to be stored.
+    fn not_published(&self, post: &NostrEvent, why: NotConfirmed) -> String {
+        let (why, repeat) = match why {
+            NotConfirmed::NoAnswer => return crate::relay::NO_ANSWER.to_string(),
+            NotConfirmed::Refused(why) => (why, false),
+            NotConfirmed::RepeatRefused(why) => (why, true),
         };
-        Err(match self.refused(post, &why) {
+        let said = match self.refused(post, &why) {
             Some(words) => words,
-            None if why.contains("whitelist") => {
-                "Your account isn't active yet. Try refreshing the page.".to_string()
-            }
-            None if why.trim().is_empty() => "The relay refused it.".to_string(),
-            None if why == crate::relay::NO_ANSWER => why,
+            None if why.contains("whitelist") => INACTIVE.to_string(),
+            None if why == crate::relay::REFUSED => "The relay refused it.".to_string(),
             None => format!("The relay refused it: {why}"),
-        })
+        };
+        if repeat {
+            format!("{said} It was sent before without an answer: check whether it is there.")
+        } else {
+            said
+        }
     }
 
     /// [`prepare_outgoing`] for `channel_id`. Without a channel store the
@@ -2870,10 +2901,26 @@ mod refused_tests {
             send("c");
             answer("c", true, "");
             assert_eq!(heard.borrow_mut().remove(0), Ok(()));
+            send("e");
+            answer("e", false, " ");
+            let words = heard.borrow_mut().remove(0).unwrap_err();
+            assert_eq!(words, "The relay refused it.");
             send("d");
             clock::advance(crate::relay::ANSWER_WAIT_MS as u64);
             let words = heard.borrow_mut().remove(0).unwrap_err();
             assert_eq!(words, crate::relay::NO_ANSWER);
+        });
+    }
+
+    #[test]
+    fn another_account_misses_no_key_because_of_the_last_one_s_refusal() {
+        leptos::prelude::Owner::new().with(|| {
+            let store = ZoneKeyStore::for_tests();
+            store.switch_owner(Owner::parse(&"aa".repeat(32)));
+            store.note_outdated("z".into(), 2);
+            assert!(store.misses_a_key());
+            store.switch_owner(Owner::parse(&"bb".repeat(32)));
+            assert!(!store.misses_a_key());
         });
     }
 

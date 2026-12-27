@@ -5,7 +5,7 @@
 
 use leptos::prelude::*;
 
-use crate::dm::opening::{use_open_messages_line, AUTO_LABEL};
+use crate::dm::opening::{use_open_messages_line, AUTO_LABEL, AUTO_NOTE};
 
 /// The line for the message pages and the coach panel.
 #[component]
@@ -45,6 +45,7 @@ pub fn OpenMessages(
                         />
                         {AUTO_LABEL}
                     </label>
+                    <p class="text-xs text-gray-400">{AUTO_NOTE}</p>
                 </div>
             </div>
         </Show>
