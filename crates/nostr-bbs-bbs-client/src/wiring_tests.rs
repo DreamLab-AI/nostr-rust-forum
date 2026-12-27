@@ -281,15 +281,20 @@ fn the_question_before_a_key_is_removed_is_on_every_page() {
     assert!(code(include_str!("app.rs")).contains("<ReplaceDialog />"));
     let view = code(include_str!("components.rs"));
     let dialog = view.split_once("fn ReplaceDialog()").unwrap().1;
-    assert!(dialog.contains("if ev.key() == \"Escape\" { answer_question(false); }"));
+    assert!(dialog.contains("if ev.key() == \"Escape\" { answer(false); }"));
     // A click outside cancels, and one inside leaves the focus where Escape works.
     assert!(dialog.contains("<div tabindex=\"-1\" class=\"bbs-overlay\""));
-    assert!(dialog.contains("on:click=move |_| answer_question(false) on:keydown="));
+    assert!(dialog.contains("on:click=move |_| answer(false) on:keydown="));
     assert!(dialog.contains("class=\"bbs-modal\" on:click=|ev| ev.stop_propagation()"));
     let (cancel, go_on) = dialog.split_once("{CANCEL}").unwrap();
     assert!(cancel.contains("node_ref=first"), "it has the focus");
-    assert!(cancel.contains("on:click=move |_| answer_question(false)"));
-    assert!(go_on.contains("on:click=move |_| answer_question(true)"));
+    assert!(cancel.contains("on:click=move |_| answer(false)"));
+    assert!(go_on.contains("on:click=move |_| answer(true)"));
+    // The answer takes the dialog away, so it waits until the click is over.
+    assert!(!dialog.contains("answer_question"));
+    assert!(view.contains(
+        "set_timeout_once( move || nostr_bbs_client_core::auth::answer_question(go_on), 0, );"
+    ));
 }
 
 /// Of an account that is only stored on this device (locked) the BBS shows
