@@ -19,7 +19,7 @@
 //! A sanction or an owner that could not be looked up refuses, and the refusal
 //! says that it can be tried again.
 
-use nostr_bbs_core::admin_standing::suspension_refusal;
+use nostr_bbs_core::admin_standing::{suspension_refusal, LOOKUP_FAILED_REASON, OWNER_GONE};
 use nostr_bbs_core::event::NostrEvent;
 use nostr_bbs_core::BANNED_OR_MUTED_REFUSAL;
 
@@ -87,6 +87,8 @@ pub(crate) trait Standings {
     /// Whether the member is banned or muted.
     async fn standing(&self, key: &str) -> Block;
     async fn is_admin(&self, key: &str) -> bool;
+    /// Whether the key is a member's, or an admin's of the configuration.
+    async fn is_member(&self, key: &str) -> Result<bool, LookupFailed>;
     /// Unix seconds.
     fn now(&self) -> i64;
 }
@@ -151,6 +153,20 @@ async fn refusal<S: Standings>(
         Some(key) => relay.is_admin(key).await,
         None => false,
     };
+    // An admin's device key answers for its owner, who has to be there.
+    for (is_admin, keys, signer) in [
+        (author_admin, &author, Some(&event.pubkey)),
+        (connection_admin, &connection, signed_in.as_ref()),
+    ] {
+        let owner = keys.iter().find(|key| signer.is_some_and(|s| s != **key));
+        if let Some(owner) = owner.filter(|_| is_admin) {
+            match relay.is_member(owner).await {
+                Ok(true) => {}
+                Ok(false) => return Some(OWNER_GONE),
+                Err(LookupFailed) => return Some(LOOKUP_FAILED_REASON),
+            }
+        }
+    }
     let mut standings = Vec::new();
     for key in answerable((&author, author_admin), (&connection, connection_admin)) {
         standings.push(relay.standing(key).await);
@@ -186,6 +202,10 @@ impl Standings for NostrRelayDO {
 
     async fn is_admin(&self, key: &str) -> bool {
         self.admin_cache.is_admin(key, &self.env).await
+    }
+
+    async fn is_member(&self, key: &str) -> Result<bool, LookupFailed> {
+        trust::is_member(key, &self.env).await
     }
 
     fn now(&self) -> i64 {

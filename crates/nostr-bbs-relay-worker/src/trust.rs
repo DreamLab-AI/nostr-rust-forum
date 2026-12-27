@@ -616,6 +616,11 @@ pub(crate) async fn has_device_keys(env: &Env) -> Result<bool, LookupFailed> {
     admin_standing::has_device_keys(env, DB).await
 }
 
+/// Whether `pubkey` is a member, or an admin of the configuration.
+pub(crate) async fn is_member(pubkey: &str, env: &Env) -> Result<bool, LookupFailed> {
+    admin_standing::is_member(pubkey, env, DB).await
+}
+
 /// Why `pubkey` cannot be made an admin, if it cannot.
 pub(crate) async fn admin_grant_refusal(pubkey: &str, env: &Env) -> Option<&'static str> {
     admin_standing::admin_grant_refusal(pubkey, env, DB).await
@@ -704,13 +709,13 @@ async fn channel_zone_row(channel_id: &str, env: &Env) -> Result<Option<String>,
 
 /// Fetch a pubkey's cohort list and admin flag from the whitelist.
 ///
-/// Returns `(cohorts, is_admin)`. A missing row or DB error yields
-/// `(vec![], false)` — i.e. a non-member with no admin privilege.
-async fn whitelist_cohorts(pubkey: &str, env: &Env) -> (Vec<String>, bool) {
-    let db = match env.d1("DB") {
-        Ok(db) => db,
-        Err(_) => return (Vec::new(), false),
-    };
+/// Returns `(cohorts, is_admin)`. A missing row yields `(vec![], false)` — i.e. a
+/// non-member with no admin privilege.
+pub(crate) async fn read_cohorts(
+    pubkey: &str,
+    env: &Env,
+) -> Result<(Vec<String>, bool), LookupFailed> {
+    let db = env.d1("DB").map_err(|_| LookupFailed)?;
 
     #[derive(Deserialize)]
     struct Row {
@@ -719,16 +724,15 @@ async fn whitelist_cohorts(pubkey: &str, env: &Env) -> (Vec<String>, bool) {
     }
 
     let stmt = db.prepare("SELECT cohorts, is_admin FROM whitelist WHERE pubkey = ?1");
-    match stmt.bind(&[JsValue::from_str(pubkey)]) {
-        Ok(s) => match s.first::<Row>(None).await {
-            Ok(Some(row)) => {
-                let cohorts: Vec<String> = serde_json::from_str(&row.cohorts).unwrap_or_default();
-                (cohorts, row.is_admin.unwrap_or(0) == 1)
-            }
-            _ => (Vec::new(), false),
-        },
-        Err(_) => (Vec::new(), false),
-    }
+    let stmt = stmt.bind(&[JsValue::from_str(pubkey)]);
+    let row = stmt.map_err(|_| LookupFailed)?.first::<Row>(None).await;
+    Ok(match row.map_err(|_| LookupFailed)? {
+        Some(row) => {
+            let cohorts: Vec<String> = serde_json::from_str(&row.cohorts).unwrap_or_default();
+            (cohorts, row.is_admin.unwrap_or(0) == 1)
+        }
+        None => (Vec::new(), false),
+    })
 }
 
 /// Resolve a pubkey's cohort tags and admin flag from the whitelist.
@@ -737,7 +741,7 @@ async fn whitelist_cohorts(pubkey: &str, env: &Env) -> (Vec<String>, bool) {
 /// tier projector (Phase C) which needs the viewer's cohorts to decide
 /// full / free-busy / omit. A missing row or DB error yields `(vec![], false)`.
 pub async fn get_viewer_cohorts(pubkey: &str, env: &Env) -> (Vec<String>, bool) {
-    whitelist_cohorts(pubkey, env).await
+    read_cohorts(pubkey, env).await.unwrap_or_default()
 }
 
 // The READ counterpart (`has_zone_access`) was removed in ADR-2018: read
@@ -752,7 +756,7 @@ pub async fn get_viewer_cohorts(pubkey: &str, env: &Env) -> (Vec<String>, bool) 
 /// write-cohort set denies all non-admins. Unknown zones deny.
 pub async fn has_zone_write_access(pubkey: &str, zone: &str, env: &Env) -> bool {
     let zones = ZoneConfig::load(env);
-    let (cohorts, is_admin) = whitelist_cohorts(pubkey, env).await;
+    let (cohorts, is_admin) = get_viewer_cohorts(pubkey, env).await;
     if is_admin {
         return true;
     }

@@ -44,9 +44,9 @@ fn every_admin_write_asks() {
             assert_eq!(name, "topic_groups.rs");
         }
     }
-    // 14 routes, and one for the five of the zone rotation.
+    // 14 routes, one for the five of the zone rotation, and the three below.
     assert!(reads > 5);
-    assert_eq!(writes, 15);
+    assert_eq!(writes, 18);
 }
 
 /// Only the two routes that lift a state say whose they lift.
@@ -66,4 +66,32 @@ fn only_a_lift_can_be_the_exception() {
             .count(),
         2
     );
+}
+
+/// What is written about members is read by an admin in good standing only: their
+/// notes, the audit log and the reports.
+#[test]
+fn reads_about_members_ask_too() {
+    for (src, name) in [
+        (include_str!("user_admin.rs"), "handle_notes_get"),
+        (include_str!("audit.rs"), "handle_audit_log_list"),
+        (include_str!("moderation.rs"), "handle_list_reports"),
+    ] {
+        let body = src.split_once(&format!("async fn {name}(")).unwrap().1;
+        let body = &body[..body.find("\n}\n").unwrap()];
+        assert!(body.contains("auth::require_nip98_active_admin("), "{name}");
+    }
+}
+
+/// A device key is refused before anybody is made an admin.
+#[test]
+fn a_grant_asks_whether_it_is_a_device_key() {
+    let src = include_str!("whitelist.rs");
+    let body = src.split_once("async fn handle_set_admin(").unwrap().1;
+    let body = &body[..body.find("\n}\n").unwrap()];
+    let asked = body
+        .find("if let Some(reason) = crate::trust::admin_grant_refusal(")
+        .unwrap();
+    assert!(body[..asked].trim_end().ends_with("if new_admin_status {"));
+    assert!(asked < body.find("prepare(").unwrap());
 }

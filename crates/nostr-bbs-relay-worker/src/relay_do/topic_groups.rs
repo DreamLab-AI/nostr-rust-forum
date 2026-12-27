@@ -92,8 +92,10 @@ impl NostrRelayDO {
         if writes_closed::writes_closed_reason(closed.as_deref()).is_some() {
             return Err("restricted: relay is read only");
         }
-        if !auth::is_admin(author, &self.env).await {
-            return Err("restricted: administrator required");
+        match auth::is_admin(author, &self.env).await {
+            Ok(true) => {}
+            Ok(false) => return Err("restricted: administrator required"),
+            Err(_) => return Err(nostr_bbs_core::admin_standing::LOOKUP_FAILED_REASON),
         }
         // A title and a merge are read by all, as a post is.
         if let Some(refusal) = admin_refusal(author, None, &self.env).await {

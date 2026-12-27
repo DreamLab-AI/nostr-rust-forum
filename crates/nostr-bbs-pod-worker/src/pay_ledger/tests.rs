@@ -212,6 +212,7 @@ struct World {
     now: i64,
     expiry: i64,
     master: Option<[u8; 32]>,
+    admin_refused: Option<&'static str>,
 }
 
 impl World {
@@ -223,6 +224,7 @@ impl World {
             now: NOW,
             expiry: DEFAULT_JOB_EXPIRY_SECS,
             master: Some(MASTER),
+            admin_refused: None,
         }
     }
 
@@ -234,6 +236,7 @@ impl World {
         body: &str,
     ) -> PayReply {
         let ctx = PayContext {
+            admin_refused: self.admin_refused,
             config: &self.config,
             now: self.now,
             master_secret: self.master.as_ref(),
@@ -804,10 +807,24 @@ fn orphan_recovery_returns_each_expired_hold_once() {
 
     // .cleanup is admin-only.
     w.db.exec("CREATE TABLE members (pubkey TEXT PRIMARY KEY, is_admin INTEGER)");
+    // Without the table nobody can be looked up.
+    assert_eq!(status(&w.post(".cleanup", bob(), "")), 503);
     w.db.exec("CREATE TABLE whitelist (pubkey TEXT PRIMARY KEY, is_admin INTEGER)");
     assert_eq!(status(&w.post(".cleanup", alice(), "")), 403);
     w.db.exec(&format!("INSERT INTO members VALUES ('{BOB}', 0)"));
     w.db.exec(&format!("INSERT INTO whitelist VALUES ('{BOB}', 1)"));
+    for (reason, code) in [
+        (nostr_bbs_core::admin_standing::SUSPENDED, 403),
+        (nostr_bbs_core::admin_standing::LOOKUP_FAILED_REASON, 503),
+    ] {
+        w.admin_refused = Some(reason);
+        let r = w.post(".cleanup", bob(), "");
+        assert_eq!((status(&r), r.body["error"].as_str()), (code, Some(reason)));
+        // Anybody else is told only that it takes an admin.
+        assert_eq!(status(&w.post(".cleanup", alice(), "")), 403);
+        assert_eq!(w.balance(ALICE), 88);
+    }
+    w.admin_refused = None;
     let r = w.post(".cleanup", bob(), "");
     assert_eq!(status(&r), 200, "{r:?}");
     assert_eq!(r.body["recovered_jobs"], 1);

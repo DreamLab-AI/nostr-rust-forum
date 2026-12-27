@@ -19,6 +19,8 @@ struct Relay {
     suspended: Vec<&'static str>,
     silenced: Vec<&'static str>,
     devices: Vec<(&'static str, &'static str)>,
+    /// Who is no longer a member.
+    gone: Vec<&'static str>,
     failing: Vec<&'static str>,
 }
 
@@ -42,6 +44,11 @@ impl Admins for Relay {
         self.looked_up("owner")?;
         let device = self.devices.iter().find(|d| d.0 == key);
         Ok(device.map(|d| d.1.to_string()))
+    }
+
+    async fn is_member(&self, key: &str) -> Result<bool, LookupFailed> {
+        self.looked_up("member")?;
+        Ok(!self.gone.contains(&key))
     }
 
     async fn suspension(&self, key: &str) -> Result<(bool, bool), LookupFailed> {
@@ -205,4 +212,34 @@ fn a_device_key_is_not_made_an_admin() {
         (failed, refusal_status(failed)),
         (LOOKUP_FAILED_REASON, 503)
     );
+}
+
+/// Once its owner is no longer a member, an admin's device key changes nothing, also
+/// with no other admin, and does not count as an admin in good standing.
+#[test]
+fn a_device_key_without_its_owner_is_no_admin() {
+    let mut relay = Relay {
+        admins: vec!["device", "a"],
+        devices: vec![("device", "owner")],
+        ..Relay::default()
+    };
+    assert_eq!(asked(&relay, "device", None), None);
+    relay.suspended.push("a");
+    assert_eq!(asked(&relay, "a", Some("a")), Some(SUSPENDED));
+
+    relay.gone.push("owner");
+    for lifts in [None, Some("a"), Some("owner"), Some("device")] {
+        assert_eq!(
+            asked(&relay, "device", lifts),
+            Some(OWNER_GONE),
+            "{lifts:?}"
+        );
+    }
+    assert_eq!(asked(&relay, "a", Some("a")), None);
+    assert_eq!(refusal_status(OWNER_GONE), 403);
+
+    relay.failing.push("member");
+    let failed = Some(LOOKUP_FAILED_REASON);
+    assert_eq!(asked(&relay, "device", None), failed);
+    assert_eq!(asked(&relay, "a", Some("a")), failed);
 }

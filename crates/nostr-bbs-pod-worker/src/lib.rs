@@ -1249,8 +1249,10 @@ async fn fetch_inner(
                 .as_deref(),
             &admin,
         );
-        if !static_admin && !is_admin_user(&env, &admin).await {
-            return json_error(&env, "Admin required", 403);
+        match admin_change(&env, &admin, static_admin).await {
+            Ok(true) => {}
+            Ok(false) => return json_error(&env, "Admin required", 403),
+            Err(reason) => return admin_refused(&env, reason),
         }
         let parsed: serde_json::Value = match serde_json::from_slice(&body) {
             Ok(v) => v,
@@ -1597,9 +1599,14 @@ async fn fetch_inner(
 
         // Only the pod owner or an admin can provision
         let is_owner = req_pk == owner_pubkey;
-        let is_admin = is_admin_user(&env, &req_pk).await;
-        if !is_owner && !is_admin {
-            return json_error(&env, "Only the pod owner or admin can provision", 403);
+        if !is_owner {
+            match admin_change(&env, &req_pk, false).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    return json_error(&env, "Only the pod owner or admin can provision", 403)
+                }
+                Err(reason) => return admin_refused(&env, reason),
+            }
         }
 
         // Check if pod already exists
@@ -1671,8 +1678,15 @@ async fn fetch_inner(
             None => return json_error(&env, "Authentication required", 401),
         };
         let is_owner = req_pk == owner_pubkey;
-        if !is_owner && !is_admin_user(&env, &req_pk).await {
-            return json_error(&env, "Only the pod owner or an admin can deprovision", 403);
+        if !is_owner {
+            match admin_change(&env, &req_pk, false).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    let why = "Only the pod owner or an admin can deprovision";
+                    return json_error(&env, why, 403);
+                }
+                Err(reason) => return admin_refused(&env, reason),
+            }
         }
 
         // Keep the pod's identity record. A Legacy pod that never took a write
@@ -1791,7 +1805,17 @@ async fn fetch_inner(
         };
         let relay = env.d1("RELAY_DB").ok();
         match zone_gate::judge(&worker_vars(&env), relay.as_ref(), zp, &gate).await {
-            Ok(accepted) => attachment = accepted,
+            // The gate lets an admin delete another's file. It is a change like
+            // their others.
+            Ok(accepted) => {
+                let by = requester_pubkey.as_deref().filter(|by| *by != owner_pubkey);
+                if let Some(by) = by.filter(|_| method == Method::Delete) {
+                    if let Err(reason) = admin_change(&env, by, true).await {
+                        return admin_refused(&env, reason);
+                    }
+                }
+                attachment = accepted
+            }
             Err(no) => {
                 return json_error_with_reason(&env, &no.message, no.status, no.reason.as_deref())
             }
@@ -3356,33 +3380,37 @@ fn load_pay_config(env: &Env) -> payments::PayConfig {
 // Admin check helper
 // ---------------------------------------------------------------------------
 
-/// Check if a pubkey is an admin user via the shared D1 database.
+/// Whether `pubkey` may make a change that takes an admin. `Ok(false)`: they are no
+/// admin. `Err`: why an admin is refused, by the relay's own rule
+/// ([`nostr_bbs_core::admin_standing`]), or that it could not be looked up.
 ///
-/// Queries the relay's `whitelist.is_admin` authority through `RELAY_DB`.
-/// Legacy auth-side member grants and replay state cannot authorise a pod op.
-///
-/// Uses shared SQL constants and row types from [`nostr_bbs_core::admin_shared`]
-/// to prevent structural drift between workers (P2-01).
-async fn is_admin_user(env: &Env, pubkey: &str) -> bool {
-    use nostr_bbs_core::admin_shared::IsAdminRow;
-
-    // Canonical source first: the relay's DB (dreamlab-relay, bound as RELAY_DB)
-    // carries the whitelist `is_admin` bit set by the dynamic-admin / set-admin
-    // flow. A missing binding or failed authority read denies the operation.
-    if let Ok(relay_db) = env.d1("RELAY_DB") {
-        if let Ok(stmt) = relay_db
-            .prepare(nostr_bbs_core::WHITELIST_IS_ADMIN_SQL)
-            .bind(&[wasm_bindgen::JsValue::from_str(pubkey)])
-        {
-            if let Ok(Some(row)) = stmt.first::<IsAdminRow>(None).await {
-                if row.is_admin == 1 {
-                    return true;
-                }
-            }
-        }
+/// The authority is the relay's `whitelist.is_admin`, through `RELAY_DB`; auth-side
+/// member rows confer nothing here. `listed`: an admin of `ADMIN_PUBKEYS`, on a
+/// route that takes those.
+async fn admin_change(
+    env: &Env,
+    pubkey: &str,
+    listed: bool,
+) -> std::result::Result<bool, &'static str> {
+    use nostr_bbs_core::admin_standing::LOOKUP_FAILED_REASON;
+    use nostr_bbs_rate_limit::admin_standing::{admin_refusal, is_flagged_admin};
+    let flagged = async || is_flagged_admin(pubkey, env, "RELAY_DB").await;
+    if !listed && !flagged().await.or(Err(LOOKUP_FAILED_REASON))? {
+        return Ok(false);
     }
+    match admin_refusal(pubkey, None, env, "RELAY_DB").await {
+        None => Ok(true),
+        Some(reason) => Err(reason),
+    }
+}
 
-    false
+/// The response to an admin refused with `reason`.
+fn admin_refused(env: &Env, reason: &str) -> Result<Response> {
+    json_error(
+        env,
+        reason,
+        nostr_bbs_core::admin_standing::refusal_status(reason),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -3712,6 +3740,43 @@ mod tests {
         let (pk, rp) = parse_pod_route(&path).unwrap();
         assert_eq!(canonical_pod_key(pk), "abcdef0123456789".repeat(4));
         assert_eq!(rp, "/profile/card.jsonld");
+    }
+
+    /// Every route on which an admin changes something of another's asks for the
+    /// admin's standing, and an owner's own is not asked for.
+    #[test]
+    fn every_admin_change_asks_for_the_standing() {
+        let src = include_str!("lib.rs");
+        let src = &src[..src.find("mod tests {").unwrap()];
+        for (route, asks) in [
+            (
+                "if path == \"/.quota\" {",
+                "admin_change(&env, &admin, static_admin)",
+            ),
+            (
+                "if is_provision_path(&resource_path) {",
+                "admin_change(&env, &req_pk, false)",
+            ),
+            (
+                "if is_deprovision_path(&resource_path) {",
+                "admin_change(&env, &req_pk, false)",
+            ),
+            ("match zone_gate::judge(", "admin_change(&env, by, true)"),
+        ] {
+            let (_, route_body) = src.split_once(route).expect(route);
+            let asked = route_body.find("admin_change(").unwrap();
+            assert!(route_body[asked..].starts_with(asks), "{route}");
+            if asks.contains("req_pk") {
+                assert!(route_body[..asked]
+                    .trim_end()
+                    .ends_with("if !is_owner {\n            match"));
+            }
+        }
+        assert_eq!(src.matches("admin_change(&env").count(), 4);
+        // Nothing else decides who is an admin.
+        assert_eq!(src.matches("is_flagged_admin(").count(), 1);
+        let pay = include_str!("payments.rs");
+        assert!(pay.contains("admin_refusal(caller.pubkey, None, env, \"RELAY_DB\")"));
     }
 
     #[test]

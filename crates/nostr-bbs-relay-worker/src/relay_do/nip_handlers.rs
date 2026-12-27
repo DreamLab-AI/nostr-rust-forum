@@ -26,6 +26,7 @@ use crate::zone_config::ZoneConfig;
 use super::broadcast::{count_answer, event_treatment, EventTreatment};
 use super::calendar_projection;
 use super::filter::{self, NostrFilter};
+use super::membership::{judged_by_groups, Groups, Memberships};
 use super::nip42::{self, AuthMode};
 use super::panel_binding;
 use super::receipts::{self, ReceiptOutcome, ReceiptStore};
@@ -1742,26 +1743,30 @@ impl NostrRelayDO {
                     inbox_keys = writer.recipient_keys;
                 }
             }
-            let (author_cohorts, author_cohort_admin) =
-                self.cached_viewer_cohorts(&principal).await;
-            let writer = Person {
-                pubkey: Some(&event.pubkey),
-                inbox_keys: &inbox_keys,
-                cohorts: &author_cohorts,
-                is_admin: author_cohort_admin,
-            };
-            let can_read = |limit: &Limit| {
+            let sees = |(cohorts, cohort_admin): &Groups, limit: &Limit| {
+                let writer = Person {
+                    pubkey: Some(&event.pubkey),
+                    inbox_keys: &inbox_keys,
+                    cohorts,
+                    is_admin: *cohort_admin,
+                };
                 limit.shown_to(&writer, |zone| {
-                    author_cohort_admin
-                        || cfg.is_public_read(zone)
-                        || cfg.cohorts_can_read(zone, &author_cohorts)
+                    *cohort_admin || cfg.is_public_read(zone) || cfg.cohorts_can_read(zone, cohorts)
                 })
             };
             // Before anything else is said of what the event names.
-            if let Some(reason) = reference_unseen(&scope, is_admin, can_read) {
-                Self::send_ok(ws, &event.id, false, reason);
-                return;
-            }
+            let judge = async |groups: &Groups| {
+                let unseen = reference_unseen(&scope, is_admin, |limit| sees(groups, limit));
+                unseen.map_or(Ok(()), Err)
+            };
+            let groups = match judged_by_groups(self, &principal, judge).await {
+                Ok(((), groups)) => groups,
+                Err(reason) => {
+                    Self::send_ok(ws, &event.id, false, reason);
+                    return;
+                }
+            };
+            let can_read = |limit: &Limit| sees(&groups, limit);
             // ADR-2037: a comment (or any reference kind) on a message in a
             // pinned channel that names another zone in a `zk` tag was
             // encrypted for the zone the channel left; refuse it.
@@ -3829,9 +3834,8 @@ impl NostrRelayDO {
         if let Some(hit) = self.cohort_cache.get(pubkey, now) {
             return hit;
         }
-        let fresh = trust::get_viewer_cohorts(pubkey, &self.env).await;
-        self.cohort_cache.insert(pubkey, fresh.clone(), now);
-        fresh
+        let fresh = Memberships::read(self, pubkey).await;
+        fresh.unwrap_or_default()
     }
 
     /// `device_keys` lookup through the 60s per-DO memo. Both outcomes
@@ -5440,6 +5444,16 @@ impl NostrRelayDO {
         let link = link.filter(|link| !link.is_revoked());
         let owner = link.as_ref().map(|link| link.owner_pubkey.as_str());
         Ok(effective_principal(pubkey, owner, true))
+    }
+
+    /// The member who answers for `pubkey`: the owner of a device key, revoked
+    /// since or not and whether or not device keys are honoured, else itself.
+    pub(crate) async fn answering_member(
+        &self,
+        pubkey: &str,
+    ) -> std::result::Result<String, trust::LookupFailed> {
+        let link = self.cached_device_link(pubkey).await?;
+        Ok(link.map_or_else(|| pubkey.to_string(), |link| link.owner_pubkey))
     }
 
     /// [`effective_pubkey`](Self::effective_pubkey) for what is read. When the

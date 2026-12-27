@@ -1221,6 +1221,16 @@ async fn sanctioned_admins(base: &str, admin: &Identity, other: &Identity) {
             let refused = post("admin", route, body.clone()).await;
             assert_eq!(refused, (403, json!(why)), "{route} {body}");
         }
+        // Nor do they read what is written about members.
+        let notes = format!("/api/admin/notes/{two}");
+        for route in [notes.as_str(), "/api/admin/audit-log", "/api/reports"] {
+            let url = format!("{base}{route}");
+            let refused = http.get_signed(admin, &url).await.unwrap();
+            assert_eq!(refused.status, 403, "{route}");
+            assert_eq!(refused.body["error"], why, "{route}");
+            let read = http.get_signed(other, &url).await.unwrap();
+            assert_eq!(read.status, 200, "{route}: {}", read.body);
+        }
         // Both now: each lifts their own state, and not the other's.
         assert_eq!(post("other", path, state(two, true)).await.0, 200);
         assert_eq!(post("admin", path, state(two, false)).await.0, 403);
