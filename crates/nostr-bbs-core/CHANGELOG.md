@@ -6,6 +6,12 @@ All notable changes to `nostr-bbs-core` are recorded here. Format follows
 
 ## [Unreleased]
 
+- **A new card version carries over the tags of the one it replaces.** `KanbanCard` and `CardInput` have a new field `tags`
+  (breaking for a struct written out in full), and the new `KanbanCard::to_input` starts a version from the one before.
+  Tags a field speaks for are written once, from the field, and keep their extra values when they still say the same. All
+  others are carried over unchanged, in order. With `tags` empty the event is as before. `check_before_pending_move` and
+  `check_before_move` return such an input. `CardInput` is now `PartialEq`.
+
 ## [1.0.0-beta.27] — 2026-12-23
 
 Moves in lockstep with `nostr-bbs-config`, `nostr-bbs-mesh` and `nostr-bbs-rate-limit`.

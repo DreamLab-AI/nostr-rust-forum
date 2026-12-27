@@ -37,17 +37,9 @@ fn visible_cards(board: &KanbanBoard, versions: Vec<KanbanCard>) -> Vec<KanbanCa
 /// `card` moved to `target`.
 fn moved_card(card: &KanbanCard, target: String) -> CardInput {
     CardInput {
-        d_tag: Some(card.d_tag.clone()),
-        board: card.board.clone(),
-        title: card.title.clone(),
-        description: card.description.clone(),
         column: target,
-        rank: card.rank,
-        assignees: card.assignees.clone(),
-        due: card.due,
-        zone: card.zone.clone(),
         pending_move: None,
-        deleted: card.deleted,
+        ..card.to_input()
     }
 }
 
@@ -561,11 +553,13 @@ mod tests {
             vec!["a".into(), format!("30301:{}:board1", "22".repeat(32))],
             vec![STATUS_TAG.into(), "todo".into()],
             vec!["due".into(), "1766400000".into()],
+            vec!["l".into(), "urgent".into(), "extra".into()],
         ];
         let card = event(KIND_KANBAN_CARD, 1, Some("family"), tags);
         let card = KanbanCard::from_event(&card).unwrap();
 
         let moved = moved_card(&card, "done".into());
+        assert_eq!(moved.tags, card.tags);
         assert_eq!((moved.column.as_str(), moved.pending_move), ("done", None));
         assert_eq!(moved.due, Some(1766400000));
         assert_eq!(moved.zone.as_deref(), Some("family"));

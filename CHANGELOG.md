@@ -7,6 +7,9 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 
 ## [Unreleased]
 
+- **The activity block on a member's profile loads**, forum client. No relay or schema change.
+  - The request is signed with a key the page holds, and the counts then cover the zones the reader can read. A signing
+    extension is not asked for it: the counts then cover the public sections, and the block says so.
 - **The relay socket always belongs to the account on the page**, `nostr-bbs-client-core` (both clients) and the forum's
   `/connect` page. No relay or schema change.
   - Switching account signs the first account out, its stored zone keys settled as at any sign-out, and opens a fresh page
@@ -116,6 +119,14 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 - **The new-card and new-board forms open at the top of the board page** in the forum client, not below the columns.
 - **The workspace command box in the BBS starts empty after a window key (`T0` to `T5`)**, `nostr-bbs-client-core`, as it does
   after a confirmed window switch. The other keys leave the line as it is.
+- **A new version of a board card carries every tag that no field of the card speaks for**, unchanged and in order,
+  `nostr-bbs-core`, `nostr-bbs-client-core`, both clients. A tag that still says the same keeps its extra values, such as
+  the relay named beside an assignee. Tags the fields speak for are written once, from the fields.
+  - Breaking for Rust callers: `KanbanCard` and `CardInput` have a new field `tags`. Start a new version from
+    `KanbanCard::to_input`; for a new card leave `tags` empty.
+- **On the BBS agents page a card is made once for each request and follows its case from there**, `nostr-bbs-bbs-client`. A
+  rationale or delegate being typed stays when receipts, risk levels, decisions or other requests arrive. A newer version
+  of a request is a new card, because the words were about the one shown.
 
 ## [1.0.0-beta.27] — 2026-12-23
 

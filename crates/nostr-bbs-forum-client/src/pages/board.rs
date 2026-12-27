@@ -168,7 +168,7 @@ fn spawn_move(
         return;
     };
     if !needs_approval {
-        let mut input = input_from(&card);
+        let mut input = card.to_input();
         input.pending_move = None;
         input.column = target_col;
         input.rank = now_secs() as i64;
@@ -263,23 +263,6 @@ fn input_value_to_due(raw: &str) -> Option<u64> {
         None
     } else {
         Some((ms / 1000.0) as u64)
-    }
-}
-
-/// Rebuild a [`CardInput`] from an existing card version, preserving identity.
-fn input_from(card: &KanbanCard) -> CardInput {
-    CardInput {
-        d_tag: Some(card.d_tag.clone()),
-        board: card.board.clone(),
-        title: card.title.clone(),
-        description: card.description.clone(),
-        column: card.column.clone(),
-        rank: card.rank,
-        assignees: card.assignees.clone(),
-        due: card.due,
-        zone: card.zone.clone(),
-        pending_move: card.pending_move.clone(),
-        deleted: card.deleted,
     }
 }
 
@@ -1017,7 +1000,7 @@ fn CardView(
             let Some((target_col, _)) = card.pending_move.clone() else {
                 return;
             };
-            let mut input = input_from(&card);
+            let mut input = card.to_input();
             input.pending_move = None;
             if state == PendingState::Approved {
                 input.column = target_col;
@@ -1039,7 +1022,7 @@ fn CardView(
                 toasts.show("Already assigned", ToastVariant::Info);
                 return;
             }
-            let mut input = input_from(&card);
+            let mut input = card.to_input();
             input.assignees.push(me);
             publish_card(input, "Card claimed");
         }
@@ -1214,7 +1197,7 @@ fn CardView(
                                             title="Remove assignee"
                                             on:click=move |_| {
                                                 let card = card_sv.get_value();
-                                                let mut input = input_from(&card);
+                                                let mut input = card.to_input();
                                                 input.assignees.retain(|a| *a != pk_full);
                                                 publish_card_sv
                                                     .with_value(|p| p(input, "Assignee removed"));
@@ -1235,7 +1218,7 @@ fn CardView(
                                     toasts.show("Already assigned", ToastVariant::Info);
                                     return;
                                 }
-                                let mut input = input_from(&card);
+                                let mut input = card.to_input();
                                 input.assignees.push(pk);
                                 publish_card_sv.with_value(|p| p(input, "Assignee added"));
                             })
@@ -1430,7 +1413,7 @@ fn CardView(
                                         class="text-[11px] bg-red-600 hover:bg-red-500 text-white rounded px-2 py-1"
                                         on:click=move |_| {
                                             let card = card_sv.get_value();
-                                            let mut input = input_from(&card);
+                                            let mut input = card.to_input();
                                             input.deleted = true;
                                             input.pending_move = None;
                                             publish_card_sv
@@ -1490,7 +1473,7 @@ fn CardView(
                                             return;
                                         }
                                         let card = card_sv.get_value();
-                                        let mut input = input_from(&card);
+                                        let mut input = card.to_input();
                                         input.title = t;
                                         input.description = edit_desc.get_untracked();
                                         input.due =
@@ -1722,6 +1705,7 @@ fn CreateCardForm(board: KanbanBoard, on_close: Callback<()>) -> impl IntoView {
             zone: zone.clone(),
             pending_move: None,
             deleted: false,
+            tags: Vec::new(),
         };
         let relay = relay.clone();
         wasm_bindgen_futures::spawn_local(async move {

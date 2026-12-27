@@ -1476,6 +1476,7 @@ mod tests {
             pending_move: None,
             deleted: false,
             created_at: 1,
+            tags: Vec::new(),
         };
         use nostr_bbs_core::Signer;
         let request = block_on(nostr_bbs_core::create_card_approval_request_signer(
