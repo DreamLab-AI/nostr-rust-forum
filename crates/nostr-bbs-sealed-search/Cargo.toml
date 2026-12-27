@@ -16,8 +16,8 @@ seal = ["dep:age", "dep:bech32"]
 model = ["dep:getrandom3", "dep:candle-core", "dep:candle-nn", "dep:unicode-normalization", "dep:unicode-general-category"]
 
 [dependencies]
-candle-core = { version = "0.9", default-features = false, optional = true }
-candle-nn = { version = "0.9", default-features = false, optional = true }
+candle-core = { version = "0.11.1", default-features = false, optional = true }
+candle-nn = { version = "0.11.1", default-features = false, optional = true }
 age = { version = "0.11", default-features = false, optional = true }
 hkdf = { workspace = true }
 hmac = { workspace = true }

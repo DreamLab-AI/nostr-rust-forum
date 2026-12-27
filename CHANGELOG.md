@@ -7,6 +7,10 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 
 ## [Unreleased]
 
+- **The search model library no longer brings a `zip` with known flaws**, `nostr-bbs-sealed-search`. `candle-core` and
+  `candle-nn` move from 0.9.2 to 0.11.1, and `zip` from 7.4.0 to 9.10.1. No affected function was ever called. The eight
+  audit exceptions are gone. Existing search indexes and the published model file stay valid: the browser's query vectors
+  are the same bits, and the order of results did not change (`docs/runbooks/sealed-search-incremental.md`).
 - **A suspended or silenced admin changes nothing on the relay**, `nostr-bbs-relay-worker`. No schema change.
   - Every request of theirs that writes is refused, as their events are: who is a member or an admin, groups, suspending and
     silencing, notes, zone keys, topics, and what is shown.
