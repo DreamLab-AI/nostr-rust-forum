@@ -7,7 +7,8 @@ All notable changes to `nostr-bbs-core` are recorded here. Format follows
 ## [Unreleased]
 
 - New module `admin_standing`: whether an admin who is suspended or silenced may change something, for every worker that has
-  admin routes. `admin_refusal` gives the answer, over what the caller reads through the `Admins` trait.
+  admin routes. `admin_refusal` gives the answer, over what the caller reads through the `Admins` trait. `grant_refusal`
+  says whether a key can be made an admin: a device key cannot.
 
 ## [1.0.0-beta.28] — 2026-12-27
 

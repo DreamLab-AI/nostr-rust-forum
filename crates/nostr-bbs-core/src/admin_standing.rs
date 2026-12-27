@@ -88,11 +88,25 @@ pub fn refusal_status(reason: &str) -> u16 {
     }
 }
 
+/// The refusal to make a device key an admin. It acts for its owner, and an admin
+/// acts for themselves.
+pub const DEVICE_KEY_REFUSAL: &str = "blocked: a device key cannot be made an admin";
+
+/// Why a key cannot be made an admin, if it cannot, given whether it `is_device`:
+/// registered as a device key, revoked since or not.
+pub fn grant_refusal(is_device: Result<bool, LookupFailed>) -> Option<&'static str> {
+    match is_device {
+        Ok(false) => None,
+        Ok(true) => Some(DEVICE_KEY_REFUSAL),
+        Err(LookupFailed) => Some(LOOKUP_FAILED_REASON),
+    }
+}
+
 /// What the rule asks of the relay's members.
 pub trait Admins {
     /// Every admin's key, once or more.
     fn admins(&self) -> impl Future<Output = Result<Vec<String>, LookupFailed>>;
-    /// The owner of a device key, where device keys are honoured.
+    /// The member whose device key it is or, once revoked, was.
     fn owner(&self, key: &str) -> impl Future<Output = Result<Option<String>, LookupFailed>>;
     /// Whether the member is `(suspended, silenced)`.
     fn suspension(&self, key: &str) -> impl Future<Output = Result<(bool, bool), LookupFailed>>;

@@ -30,69 +30,94 @@ pub async fn check_suspension(
     Ok(row.map_or((false, false), |row| row.standing(now)))
 }
 
-const DEVICE_OWNER_SQL: &str =
-    "SELECT owner_pubkey FROM device_keys WHERE device_pubkey = ?1 AND revoked = 0 LIMIT 1";
+const DEVICE_LINK_SQL: &str =
+    "SELECT owner_pubkey, revoked FROM device_keys WHERE device_pubkey = ?1 LIMIT 1";
 /// One row when there is a table of device keys. The auth worker makes it when the
 /// first key is registered.
 const DEVICE_TABLE_SQL: &str =
-    "SELECT name AS owner_pubkey FROM sqlite_master WHERE type = 'table' AND name = 'device_keys'";
+    "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'device_keys'";
 
-#[derive(Deserialize)]
-struct OwnerRow {
-    owner_pubkey: String,
+/// Whose device key a key is. It acts for its owner until it is revoked, and
+/// answers for them, under a sanction, after that too: a member cannot free a key
+/// of a sanction by revoking it.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct DeviceLink {
+    /// The member who registered it.
+    pub owner_pubkey: String,
+    revoked: i32,
 }
 
-/// The owner of a registered device key that is not revoked. Where there is no
-/// table of device keys yet, no key is one. `relay_db`: the binding of the relay's
-/// database.
-pub async fn device_owner(
-    pubkey: &str,
-    env: &Env,
-    relay_db: &str,
-) -> Result<Option<String>, LookupFailed> {
-    let db = env.d1(relay_db).map_err(|_| LookupFailed)?;
-    let found = match db
-        .prepare(DEVICE_OWNER_SQL)
-        .bind(&[JsValue::from_str(pubkey)])
-    {
-        Ok(stmt) => stmt.first::<OwnerRow>(None).await,
-        Err(e) => Err(e),
-    };
-    match found {
-        Ok(row) => Ok(row.map(|row| row.owner_pubkey)),
-        Err(_) => {
-            let table = db.prepare(DEVICE_TABLE_SQL).first::<OwnerRow>(None).await;
-            no_owner_without_a_table(table.map(|row| row.is_some()).map_err(|_| LookupFailed))
-        }
+impl DeviceLink {
+    /// Whether the key no longer acts for its owner.
+    pub fn is_revoked(&self) -> bool {
+        self.revoked != 0
     }
 }
 
-/// What a failed lookup of an owner says, given whether there `is_table` at all.
-fn no_owner_without_a_table(
+/// Whose device key `pubkey` is or, once revoked, was. Where there is no table of
+/// device keys yet, no key is one. `relay_db`: the binding of the relay's
+/// database.
+pub async fn device_link(
+    pubkey: &str,
+    env: &Env,
+    relay_db: &str,
+) -> Result<Option<DeviceLink>, LookupFailed> {
+    let db = env.d1(relay_db).map_err(|_| LookupFailed)?;
+    let found = match db
+        .prepare(DEVICE_LINK_SQL)
+        .bind(&[JsValue::from_str(pubkey)])
+    {
+        Ok(stmt) => stmt.first::<DeviceLink>(None).await,
+        Err(e) => Err(e),
+    };
+    match found {
+        Ok(link) => Ok(link),
+        Err(_) => no_link_without_a_table(has_device_keys(env, relay_db).await),
+    }
+}
+
+/// Whether there is a table of device keys. `relay_db`: the binding of the relay's
+/// database.
+pub async fn has_device_keys(env: &Env, relay_db: &str) -> Result<bool, LookupFailed> {
+    let db = env.d1(relay_db).map_err(|_| LookupFailed)?;
+    let table = db.prepare(DEVICE_TABLE_SQL);
+    let table = table.first::<String>(Some("name")).await;
+    let table = table.map_err(|_| LookupFailed)?;
+    Ok(table.is_some())
+}
+
+/// What a failed lookup of a link says, given whether there `is_table` at all.
+fn no_link_without_a_table(
     is_table: Result<bool, LookupFailed>,
-) -> Result<Option<String>, LookupFailed> {
+) -> Result<Option<DeviceLink>, LookupFailed> {
     match is_table {
         Ok(false) => Ok(None),
         Ok(true) | Err(LookupFailed) => Err(LookupFailed),
     }
 }
 
-/// Whether this worker honours device keys (`DEVICE_KEYS_ENABLED`).
-fn device_keys_enabled(env: &Env) -> bool {
-    let raw = switches::worker_var(env.as_ref(), DEVICE_KEYS_ENABLED_VAR);
-    switches::DEVICE_KEYS_ENABLED.is_on(&|_| raw.clone())
-}
-
-/// [`device_owner`], where this worker honours device keys.
-pub async fn device_owner_if_enabled(
+/// [`device_link`], where this worker honours device keys (`DEVICE_KEYS_ENABLED`).
+pub async fn device_link_if_enabled(
     pubkey: &str,
     env: &Env,
     relay_db: &str,
-) -> Result<Option<String>, LookupFailed> {
-    if !device_keys_enabled(env) {
+) -> Result<Option<DeviceLink>, LookupFailed> {
+    let raw = switches::worker_var(env.as_ref(), DEVICE_KEYS_ENABLED_VAR);
+    if !switches::DEVICE_KEYS_ENABLED.is_on(&|_| raw.clone()) {
         return Ok(None);
     }
-    device_owner(pubkey, env, relay_db).await
+    device_link(pubkey, env, relay_db).await
+}
+
+/// Why `pubkey` cannot be made an admin, if it cannot: it is a device key, or was
+/// one. Whether device keys are honoured makes no difference. `relay_db`: the
+/// binding of the relay's database.
+pub async fn admin_grant_refusal(pubkey: &str, env: &Env, relay_db: &str) -> Option<&'static str> {
+    rule::grant_refusal(
+        device_link(pubkey, env, relay_db)
+            .await
+            .map(|l| l.is_some()),
+    )
 }
 
 struct Relay<'a> {
@@ -113,8 +138,10 @@ impl Admins for Relay<'_> {
         Ok(admins)
     }
 
+    /// Whether or not this worker honours device keys: the other one may.
     async fn owner(&self, key: &str) -> Result<Option<String>, LookupFailed> {
-        device_owner_if_enabled(key, self.env, self.db).await
+        let link = device_link(key, self.env, self.db).await?;
+        Ok(link.map(|link| link.owner_pubkey))
     }
 
     async fn suspension(&self, key: &str) -> Result<(bool, bool), LookupFailed> {
@@ -143,13 +170,11 @@ mod tests {
     /// A lookup that fails is no "no owner", but for a relay on which no device
     /// key was ever registered.
     #[test]
-    fn a_failed_owner_lookup_is_not_no_owner() {
-        assert_eq!(no_owner_without_a_table(Ok(false)), Ok(None));
-        assert_eq!(no_owner_without_a_table(Ok(true)), Err(LookupFailed));
-        assert_eq!(
-            no_owner_without_a_table(Err(LookupFailed)),
-            Err(LookupFailed)
-        );
+    fn a_failed_link_lookup_is_not_no_link() {
+        assert_eq!(no_link_without_a_table(Ok(false)), Ok(None));
+        assert_eq!(no_link_without_a_table(Ok(true)), Err(LookupFailed));
+        let failed = no_link_without_a_table(Err(LookupFailed));
+        assert_eq!(failed, Err(LookupFailed));
         let db = rusqlite::Connection::open_in_memory().unwrap();
         let tables = || {
             let mut found = db.prepare(DEVICE_TABLE_SQL).unwrap();
@@ -157,13 +182,37 @@ mod tests {
             found.count()
         };
         assert_eq!(tables(), 0);
-        assert!(db.prepare(DEVICE_OWNER_SQL).is_err());
+        assert!(db.prepare(DEVICE_LINK_SQL).is_err());
         db.execute_batch(
             "CREATE TABLE device_keys (device_pubkey TEXT, owner_pubkey TEXT, revoked INTEGER)",
         )
         .unwrap();
         assert_eq!(tables(), 1);
-        db.prepare(DEVICE_OWNER_SQL).unwrap();
+        db.prepare(DEVICE_LINK_SQL).unwrap();
+    }
+
+    /// A revoked key is still found as its owner's.
+    #[test]
+    fn a_link_outlives_its_revocation() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE device_keys (device_pubkey TEXT, owner_pubkey TEXT, revoked INTEGER); \
+             INSERT INTO device_keys VALUES ('d', 'a', 0), ('lost', 'a', 1)",
+        )
+        .unwrap();
+        let link = |key: &str| {
+            db.query_row(DEVICE_LINK_SQL, [key], |row| {
+                Ok(DeviceLink {
+                    owner_pubkey: row.get(0)?,
+                    revoked: row.get(1)?,
+                })
+            })
+        };
+        for (key, revoked) in [("d", false), ("lost", true)] {
+            let link = link(key).unwrap();
+            assert_eq!((&*link.owner_pubkey, link.is_revoked()), ("a", revoked));
+        }
+        assert!(link("a").is_err());
     }
 
     /// The admins counted are those flagged on the table the relay makes.

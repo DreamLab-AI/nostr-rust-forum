@@ -16,6 +16,11 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
   - The admin routes of `nostr-bbs-auth-worker` that write follow the same rule: admins, members, moderation, registrations,
     groups, welcome, web of trust, governance and epoch keys. On a route that is open to others too, such an admin has only
     the rights everyone has. Lifting a state is done on the relay.
+  - A key registered as a device key cannot be made an admin. One that is both answers for its owner, whether or not
+    `DEVICE_KEYS_ENABLED` is on, `ADMIN_PUBKEYS` included.
+  - A device key answers for its owner's suspension, silence, ban or mute after it is revoked too, and keeps a suspension or
+    silence when its owner is deleted. Revoking stays open to a sanctioned member, for a lost device. A device key cannot
+    register device keys.
   - The rule is in `nostr-bbs-core` (`admin_standing`), and what it reads in `nostr-bbs-rate-limit` (`admin_standing`).
   - When the relay cannot look up a suspension, a silence or the owner of a device key, it refuses with "try again", as it does
     for a ban. The admin routes then answer `503`.

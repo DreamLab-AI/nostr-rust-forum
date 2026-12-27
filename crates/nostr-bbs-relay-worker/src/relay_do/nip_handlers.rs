@@ -3834,19 +3834,19 @@ impl NostrRelayDO {
         fresh
     }
 
-    /// `device_keys` owner lookup through the 60s per-DO memo. Both outcomes
+    /// `device_keys` lookup through the 60s per-DO memo. Both outcomes
     /// are cached: a non-device pubkey is the common case and must not cost a
     /// read per frame. A failed lookup is never remembered.
-    pub(crate) async fn cached_device_owner(
+    pub(crate) async fn cached_device_link(
         &self,
         pubkey: &str,
-    ) -> std::result::Result<Option<String>, trust::LookupFailed> {
+    ) -> std::result::Result<Option<trust::DeviceLink>, trust::LookupFailed> {
         let now = auth::js_now_secs();
-        if let Some(hit) = self.device_owner_cache.get(pubkey, now) {
+        if let Some(hit) = self.device_link_cache.get(pubkey, now) {
             return Ok(hit);
         }
-        let fresh = trust::device_owner(pubkey, &self.env).await?;
-        self.device_owner_cache.insert(pubkey, fresh.clone(), now);
+        let fresh = trust::device_link(pubkey, &self.env).await?;
+        self.device_link_cache.insert(pubkey, fresh.clone(), now);
         Ok(fresh)
     }
 
@@ -5436,8 +5436,10 @@ impl NostrRelayDO {
         if !self.device_keys_enabled() {
             return Ok(pubkey.to_string());
         }
-        let owner = self.cached_device_owner(pubkey).await?;
-        Ok(effective_principal(pubkey, owner.as_deref(), true))
+        let link = self.cached_device_link(pubkey).await?;
+        let link = link.filter(|link| !link.is_revoked());
+        let owner = link.as_ref().map(|link| link.owner_pubkey.as_str());
+        Ok(effective_principal(pubkey, owner, true))
     }
 
     /// [`effective_pubkey`](Self::effective_pubkey) for what is read. When the

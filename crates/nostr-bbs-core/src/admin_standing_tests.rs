@@ -190,3 +190,19 @@ fn a_failed_lookup_refuses() {
     three.admins.push("c");
     assert_eq!(asked(&three, "a", Some("a")), Some(why));
 }
+
+/// A device key is not made an admin, nor is a key that may be one.
+#[test]
+fn a_device_key_is_not_made_an_admin() {
+    assert_eq!(grant_refusal(Ok(false)), None);
+    let refused = grant_refusal(Ok(true)).unwrap();
+    assert_eq!(
+        (refused, refusal_status(refused)),
+        (DEVICE_KEY_REFUSAL, 403)
+    );
+    let failed = grant_refusal(Err(LookupFailed)).unwrap();
+    assert_eq!(
+        (failed, refusal_status(failed)),
+        (LOOKUP_FAILED_REASON, 503)
+    );
+}

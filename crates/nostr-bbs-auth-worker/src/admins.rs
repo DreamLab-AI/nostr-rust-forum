@@ -18,6 +18,8 @@ use worker::{Env, Response, Result};
 
 use crate::admin::{canonical_url, now_secs, require_active_admin, require_admin};
 use crate::http::{error_json, json_response};
+use nostr_bbs_core::admin_standing::refusal_status;
+use nostr_bbs_rate_limit::admin_standing::admin_grant_refusal;
 
 // Admin list KV cache key — shared with the get_admin_pubkeys helper.
 pub(crate) const ADMIN_CACHE_KEY: &str = "admin_pubkeys_cache";
@@ -180,6 +182,10 @@ pub async fn handle_add(
         Ok(pk) => pk,
         Err(message) => return error_json(env, &message, 400),
     };
+
+    if let Some(reason) = admin_grant_refusal(&target, env, "RELAY_DB").await {
+        return error_json(env, reason, refusal_status(reason));
+    }
 
     let now = now_secs() as i64;
 

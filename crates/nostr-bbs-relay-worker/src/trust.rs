@@ -577,6 +577,7 @@ pub(crate) use nostr_bbs_core::admin_standing::LookupFailed;
 #[cfg(test)]
 pub(crate) use nostr_bbs_core::admin_standing::{SuspensionRow, SUSPENSION_SQL};
 use nostr_bbs_rate_limit::admin_standing;
+pub(crate) use nostr_bbs_rate_limit::admin_standing::DeviceLink;
 
 /// The binding of this worker's own database.
 const DB: &str = "DB";
@@ -594,17 +595,30 @@ pub(crate) async fn check_suspension(
     admin_standing::check_suspension(pubkey, env, DB).await
 }
 
-/// The owner of a registered device key that is not revoked (ADR-099).
-pub(crate) async fn device_owner(pubkey: &str, env: &Env) -> Result<Option<String>, LookupFailed> {
-    admin_standing::device_owner(pubkey, env, DB).await
-}
-
-/// [`device_owner`], where this deployment honours device keys.
-pub(crate) async fn device_owner_if_enabled(
+/// Whose device key `pubkey` is or, once revoked, was (ADR-099).
+pub(crate) async fn device_link(
     pubkey: &str,
     env: &Env,
-) -> Result<Option<String>, LookupFailed> {
-    admin_standing::device_owner_if_enabled(pubkey, env, DB).await
+) -> Result<Option<DeviceLink>, LookupFailed> {
+    admin_standing::device_link(pubkey, env, DB).await
+}
+
+/// [`device_link`], where this deployment honours device keys.
+pub(crate) async fn device_link_if_enabled(
+    pubkey: &str,
+    env: &Env,
+) -> Result<Option<DeviceLink>, LookupFailed> {
+    admin_standing::device_link_if_enabled(pubkey, env, DB).await
+}
+
+/// Whether any device key was ever registered.
+pub(crate) async fn has_device_keys(env: &Env) -> Result<bool, LookupFailed> {
+    admin_standing::has_device_keys(env, DB).await
+}
+
+/// Why `pubkey` cannot be made an admin, if it cannot.
+pub(crate) async fn admin_grant_refusal(pubkey: &str, env: &Env) -> Option<&'static str> {
+    admin_standing::admin_grant_refusal(pubkey, env, DB).await
 }
 
 /// Why a request of `admin`'s, who is known to be one, is refused, if it is.

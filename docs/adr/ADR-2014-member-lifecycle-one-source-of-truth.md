@@ -397,6 +397,12 @@ In source and tested; not deployed. No header field changes.
 - **The auth worker asks too.** Its admin routes that write use the same rule and the same reading of the relay's database
   (`require_active_admin` in its `admin.rs`). On a route that is open to others as well, such an admin has only the rights
   everyone has. No route there lifts a suspension or silence, so the exception is the relay's alone.
+- **A device key answers for its owner for good.** It is not made an admin: both workers refuse a key that is or was registered
+  as one. Where a key is both, listed in `ADMIN_PUBKEYS` or flagged earlier, it is held to its owner's suspension or silence,
+  whatever `DEVICE_KEYS_ENABLED` says. What could end that link does not: revoking the key leaves it answerable, as it does for a
+  ban or mute; deleting the owner moves the suspension or silence to their device keys' own rows; a registration never changes
+  owner; and a device key registers no device keys. Revoking stays open to a sanctioned member, so that a lost device stops
+  acting for them.
 - **A failed lookup refuses.** When a suspension, a silence or a device key's owner cannot be looked up, a write is refused with
   "try again", as for a ban. A relay on which no device key was ever registered has no table of them, and that is no failure.
   What is read under a failed owner lookup is what the device key itself may read.

@@ -2,7 +2,8 @@
 # Who the pod, search and auth workers let in, against LOCAL workers: that a pod
 # is torn down only by its owner or an admin, that every search route but the
 # status asks for an admin, whom the auth worker serves a kanban case, and that a
-# suspended or silenced admin writes nothing there. Also
+# suspended or silenced admin writes nothing there, nor through a device key, there
+# or on the relay. Also
 # for whom the pod lists a folder and what it says about a file it serves.
 #
 # Runs each with `wrangler dev --local` (workerd and miniflare; local D1, R2 and
@@ -87,8 +88,9 @@ start() {
 pod="$root/crates/nostr-bbs-pod-worker"
 search="$root/crates/nostr-bbs-search-worker"
 auth="$root/crates/nostr-bbs-auth-worker"
+relay="$root/crates/nostr-bbs-relay-worker"
 if [ "${SKIP_BUILD:-0}" != "1" ]; then
-  for worker in "$pod" "$search" "$auth"; do
+  for worker in "$pod" "$search" "$auth" "$relay"; do
     log "building $(basename "$worker")"
     (cd "$worker" && worker-build --release)
   done
@@ -259,4 +261,35 @@ standing "silenced = 0"
 wrangle d1 execute nostr-bbs-relay --command "ALTER TABLE whitelist RENAME COLUMN silenced TO was_silenced;"
 GATES_REFUSAL="error: the relay is busy and could not check membership; try again" \
   run_test a_sanctioned_admin_writes_nothing
+stop
+rm "$config"
+
+# The auth worker and the relay in turn, on one database: an admin, their device key
+# and another admin.
+store="$state/links"
+relay_db="$(sed -n '/^database_name = "nostr-bbs-relay"/,/^database_id/s/^database_id = "\(.*\)"/\1/p' "$relay/wrangler.toml")"
+[ ${#relay_db} -eq 36 ] || { log "no database id in the relay's wrangler.toml"; exit 1; }
+config="$auth/wrangler.unquoted.toml"
+sed "/^database_name = \"nostr-bbs-relay\"/,/^database_id/s/^database_id = .*/database_id = \"$relay_db\"/" \
+  wrangler.toml >"$config"
+grep -qx "database_id = \"$relay_db\"" "$config" || { log "no RELAY_DB in $config"; exit 1; }
+links() { wrangle d1 execute nostr-bbs-relay --config "$config" "$@"; }
+wrangle d1 execute nostr-bbs-auth --config "$config" --command "$replay"
+links --file "$relay/migrations/0008_whitelist.sql"
+links --command "INSERT INTO whitelist (pubkey, added_at, is_admin, cohorts) VALUES ('$admin_pk', 1, 1, '[]'), ('$reader_pk', 1, 1, '[]');"
+# step <name> <the worker's directory> [wrangler arguments]
+step() {
+  local name="$1"
+  cd "$2"
+  shift 2
+  start /health --var DEVICE_KEYS_ENABLED:true "$@"
+  GATES_STEP="$name" run_test a_device_key_frees_nobody_of_a_suspension
+  stop
+}
+step register "$auth" --config "$config"
+# A key that was made both before the workers refused it.
+links --command "INSERT INTO whitelist (pubkey, added_at, is_admin, cohorts) VALUES ('$owner_pk', 1, 1, '[]');"
+step suspend "$relay" --var JEV_TRIAGE:0
+step revoke "$auth" --config "$config"
+step lift "$relay" --var JEV_TRIAGE:0
 log "passed"
