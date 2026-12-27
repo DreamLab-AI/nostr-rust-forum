@@ -1805,11 +1805,19 @@ async fn fetch_inner(
         };
         let relay = env.d1("RELAY_DB").ok();
         match zone_gate::judge(&worker_vars(&env), relay.as_ref(), zp, &gate).await {
-            // The gate lets an admin delete another's file. It is a change like
-            // their others.
+            // The gate lets an admin delete another's file, and whoever keeps a
+            // zone's search files write them. Both are changes like an admin's
+            // others.
             Ok(accepted) => {
-                let by = requester_pubkey.as_deref().filter(|by| *by != owner_pubkey);
-                if let Some(by) = by.filter(|_| method == Method::Delete) {
+                let search = matches!(zp, zone_media::ZoneMediaPath::Search { .. });
+                let asked = match method {
+                    Method::Put => search,
+                    Method::Delete => {
+                        search || requester_pubkey.as_deref() != Some(owner_pubkey.as_str())
+                    }
+                    _ => false,
+                };
+                if let Some(by) = requester_pubkey.as_deref().filter(|_| asked) {
                     if let Err(reason) = admin_change(&env, by, true).await {
                         return admin_refused(&env, reason);
                     }

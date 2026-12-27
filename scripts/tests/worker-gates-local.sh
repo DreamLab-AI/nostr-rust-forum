@@ -200,6 +200,16 @@ GATES_REFUSAL="error: the relay is busy and could not check membership; try agai
   run_test a_sanctioned_admin_changes_no_pod
 wrangle d1 execute nostr-bbs-relay --command "ALTER TABLE whitelist RENAME COLUMN was_silenced TO silenced;"
 GATES_REFUSAL="" run_test a_sanctioned_admin_changes_no_pod
+# The same for an admin of the configuration.
+stop
+start /health --var "EXPECTED_ORIGIN:$FORUM_ORIGIN" --var "MEDIA_TICKET_KEY:$(openssl rand -hex 32)" \
+  --var "$zones" --var "ADMIN_PUBKEYS:$admin_pk"
+standing "suspended_until = 99999999999"
+GATES_LISTED=1 GATES_REFUSAL="blocked: account suspended" run_test a_sanctioned_admin_changes_no_pod
+standing "suspended_until = 1"
+stop
+start /health --var "EXPECTED_ORIGIN:$FORUM_ORIGIN" --var "MEDIA_TICKET_KEY:$(openssl rand -hex 32)" \
+  --var "$zones"
 run_test a_pod_is_torn_down_by_its_owner_or_an_admin
 run_test a_folder_is_listed_for_its_owner_and_whom_it_names
 run_test a_pod_file_cannot_run_a_script_whatever_its_type
@@ -264,6 +274,9 @@ start /health --config "$config"
 log "running the auth test"
 run_test a_kanban_case_is_served_to_admins_and_whoever_asked
 run_test the_auth_worker_reads_a_switch_without_quotes
+wrangle d1 execute nostr-bbs-relay --command "ALTER TABLE whitelist RENAME COLUMN is_admin TO was_admin;"
+run_test a_case_and_none_look_alike_while_nobody_knows_who_is_an_admin
+wrangle d1 execute nostr-bbs-relay --command "ALTER TABLE whitelist RENAME COLUMN was_admin TO is_admin;"
 GATES_REFUSAL="" run_test a_sanctioned_admin_writes_nothing
 standing "suspended_until = 99999999999"
 GATES_REFUSAL="blocked: account suspended" run_test a_sanctioned_admin_writes_nothing

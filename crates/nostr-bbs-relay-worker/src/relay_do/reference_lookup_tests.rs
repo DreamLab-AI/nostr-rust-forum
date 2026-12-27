@@ -811,6 +811,23 @@ fn who_names_much_waits_behind_who_names_little() {
     assert_eq!(left_out[1], left_out[2]);
 }
 
+/// A name counts for as long as it is in the statement, where a character may
+/// take six.
+#[test]
+fn a_name_costs_what_it_takes_in_the_statement() {
+    let name = "\u{1}\"".repeat(100);
+    for key in [
+        Key::Id(name.clone()),
+        Key::Envelopes(name.clone()),
+        Key::Address(30301, name.clone(), name.clone()),
+        Key::List(10_050, name.clone()),
+    ] {
+        let written = key.json().len();
+        assert!(written > 800, "{key:?}");
+        assert!(key.cost() >= written, "{key:?}: {}", key.cost());
+    }
+}
+
 /// The turn of an event is what its author has asked for up to it.
 #[test]
 fn an_authors_events_share_one_turn() {
@@ -862,6 +879,7 @@ fn what_was_said_of_a_deleted_private_message_stays_private() {
         viewer_cohorts: vec![],
         viewer_is_admin: admin,
         recipient_keys: vec![],
+        reads_reports: Default::default(),
     };
     for kind in [4, 13, 14, 1059] {
         let db = Sqlite::new();
