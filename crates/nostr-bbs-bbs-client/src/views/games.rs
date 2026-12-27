@@ -982,6 +982,7 @@ fn LivePokerTable(table: poker::AssetTable) -> impl IntoView {
                     view! {
                         <EmptyCard
                             title=match awaited {
+                                AwaitedOffer::NotAsked => "HOUSE SEAT NOT ASKED",
                                 AwaitedOffer::Reaching => "CONNECTING TO HOUSE SEAT...",
                                 AwaitedOffer::Unopened => "MESSAGE WAITING",
                                 AwaitedOffer::Asking | AwaitedOffer::Silent => "HOUSE SEAT QUIET",

@@ -2175,12 +2175,12 @@ fn ChainTable(table: AssetTable) -> impl IntoView {
                                             Some(o) => format!("{} deals. Tables: {}.", o.name, o.tables.iter().map(|t| t.label.clone()).collect::<Vec<_>>().join(", ")),
                                             None => live.awaited_offer().line().to_string(),
                                         }}
-                                        {move || (live.offer.with(Option::is_none) && live.awaited_offer().can_ask()).then(|| view! {
+                                        {move || live.awaited_offer().button().filter(|_| live.offer.with(Option::is_none)).map(|ask| view! {
                                             <button
                                                 type="button"
                                                 class="block mt-2 text-amber-400 hover:text-amber-300 underline"
                                                 on:click=move |_| live.ask_house()
-                                            >"Ask the house again"</button>
+                                            >{ask}</button>
                                         })}
                                     </div>
                                 }.into_any(),

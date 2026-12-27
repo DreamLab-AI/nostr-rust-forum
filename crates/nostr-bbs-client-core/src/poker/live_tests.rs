@@ -98,15 +98,22 @@ impl Table {
 }
 
 #[test]
-fn an_extension_is_asked_for_one_hello_however_long_the_house_is_silent() {
+fn an_extension_is_asked_for_nothing_until_the_member_asks_the_house() {
     Owner::new().with(|| {
         let t = table(false);
+        clock::advance(120_000);
+        assert_eq!(t.asked.get(), [0, 0, 0], "opening the table asks nothing");
+        assert_eq!(t.awaited(), AwaitedOffer::NotAsked);
+        assert_eq!(t.awaited().button(), Some("Ask the house"));
+        t.store.ask_house();
+        clock::settle();
         assert_eq!(t.asked.get(), [0, 1, 1]);
         assert_eq!(t.awaited(), AwaitedOffer::Reaching);
+        assert_eq!(t.awaited().button(), None);
         clock::advance(120_000);
         assert_eq!(t.asked.get(), [0, 1, 1], "the member asks again");
         assert_eq!(t.awaited(), AwaitedOffer::Silent);
-        assert!(t.awaited().can_ask());
+        assert_eq!(t.awaited().button(), Some("Ask the house again"));
         t.store.ask_house();
         clock::advance(120_000);
         assert_eq!(t.asked.get(), [0, 2, 2]);
@@ -120,7 +127,7 @@ fn a_key_held_by_the_page_asks_the_house_until_it_answers() {
         clock::advance(3 * HELLO_RETRY_MS as u64);
         assert_eq!(t.asked.get(), [0, 4, 4]);
         assert_eq!(t.awaited(), AwaitedOffer::Asking);
-        assert!(!t.awaited().can_ask());
+        assert_eq!(t.awaited().button(), None);
         t.offer("c1", 0);
         clock::advance(60_000);
         assert_eq!((t.asked.get(), t.commit()), ([2, 4, 4], Some("c1".into())));
@@ -131,6 +138,7 @@ fn a_key_held_by_the_page_asks_the_house_until_it_answers() {
 fn the_house_s_answer_waits_to_be_opened_and_the_table_says_so() {
     Owner::new().with(|| {
         let t = table(false);
+        t.store.ask_house();
         t.offer("c1", 0);
         clock::advance(120_000);
         assert_eq!(t.asked.get(), [0, 1, 1], "nothing opened, no hello");
@@ -145,6 +153,7 @@ fn the_house_s_answer_waits_to_be_opened_and_the_table_says_so() {
 fn a_message_stored_before_the_table_opened_is_not_taken_for_the_answer() {
     Owner::new().with(|| {
         let t = table(false);
+        t.store.ask_house();
         t.store.caught_up.set_value(false);
         t.offer("c1", 0);
         clock::advance(120_000);
@@ -288,7 +297,7 @@ fn an_extension_signs_a_goodbye_only_when_someone_waits_for_the_member() {
         let t = table(false);
         t.store.stop();
         clock::settle();
-        assert_eq!(t.asked.get(), [0, 1, 1]);
+        assert_eq!(t.asked.get(), [0, 0, 0]);
         let t = table(false);
         t.store.waiting.set(Some(Waiting {
             commit: "c".into(),
@@ -297,7 +306,7 @@ fn an_extension_signs_a_goodbye_only_when_someone_waits_for_the_member() {
         }));
         t.store.stop();
         clock::settle();
-        assert_eq!(t.asked.get(), [0, 2, 2]);
+        assert_eq!(t.asked.get(), [0, 1, 1]);
         let t = table(true);
         t.store.stop();
         clock::settle();
