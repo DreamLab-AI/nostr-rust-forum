@@ -6,6 +6,13 @@ All notable changes to `nostr-bbs-core` are recorded here. Format follows
 
 ## [Unreleased]
 
+## [1.0.0-beta.28] — 2026-12-27
+
+Moves in lockstep with `nostr-bbs-config`, `nostr-bbs-mesh` and `nostr-bbs-rate-limit`.
+
+- New `BANNED_OR_MUTED_REFUSAL` and `is_banned_or_muted_refusal`: the relay's final refusal of what a banned or muted member
+  sends, and whether an answer is that one.
+
 ## [1.0.0-beta.27] — 2026-12-23
 
 Moves in lockstep with `nostr-bbs-config`, `nostr-bbs-mesh` and `nostr-bbs-rate-limit`.

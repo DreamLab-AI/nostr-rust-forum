@@ -7,6 +7,18 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 
 ## [Unreleased]
 
+## [1.0.0-beta.28] — 2026-12-27
+
+`nostr-bbs-core`, `-config`, `-mesh` and `-rate-limit` are published at this version. `-core` gains two public items,
+`BANNED_OR_MUTED_REFUSAL` and `is_banned_or_muted_refusal`, and none of the four changes or removes any. The four move
+together, to keep one version.
+
+**Before deploying**
+
+- Check that the relay's three lookup indexes exist (section 4 of
+  `docs/runbooks/applying-pending-relay-schema-changes.md`).
+- Set `AUTH_MODE = "nip42"` on the relay, as the templates do. The rule on sanctions assumes it (ADR-2055).
+
 - **A sanction holds for a member's keys and connection, and a banned or muted member publishes only their own lists and
   settings**, `nostr-bbs-relay-worker`, `nostr-bbs-core`, clients. No schema change.
   - A suspension, silence, ban or mute holds for the event's author, the owner of a device key, and whoever is signed in on the
