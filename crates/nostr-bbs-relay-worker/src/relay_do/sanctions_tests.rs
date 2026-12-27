@@ -1,6 +1,7 @@
 //! What a sanctioned member may publish, from the rows the relay keeps, on
 //! SQLite with its own schema and statements.
 
+use super::super::governance_harness::block_on;
 use super::super::mod_cache::{resolve_block, ActionRow, MOD_STATE_SQL};
 use super::super::nip_handlers::MIRROR_MODERATION_SQL;
 use super::*;
@@ -195,8 +196,7 @@ fn a_failed_lookup_can_be_tried_again() {
     assert_eq!(sanction_refusal(3, &[Block::Unknown], NOW), None);
 }
 
-/// The handler asks before it stores or acts on anything, for every kind; and a
-/// suspension or silence is asked about before the kind or an admin is.
+/// The handler asks before it stores or acts on anything, for every kind.
 #[test]
 fn the_handler_asks_for_every_event() {
     let squeezed = |src: &str| -> String { src.split_whitespace().collect() };
@@ -208,13 +208,247 @@ fn the_handler_asks_for_every_event() {
         )
         .unwrap();
     assert!(asked < src.find("self.save_event(").unwrap());
+}
 
-    let src = squeezed(include_str!("sanctions.rs"));
-    let at = |line: &str| src.find(&squeezed(line)).expect(line);
-    let suspended =
-        at("if let Some(refusal) = suspension_refusal(&standings) { return Some(refusal); }");
-    assert!(at("answerable((author, false), (&connection, false))") < suspended);
-    assert!(
-        suspended < at("if allowed_while_sanctioned(event.kind) { return None; } let author_admin")
-    );
+/// A relay with these device keys, sanctions and admins, and `signed_in` on its
+/// one connection.
+#[derive(Default)]
+struct Relay {
+    signed_in: Option<&'static str>,
+    /// (device, owner, whether the relay remembers it yet)
+    devices: Vec<(&'static str, &'static str, bool)>,
+    suspended: Vec<&'static str>,
+    silenced: Vec<&'static str>,
+    banned: Vec<&'static str>,
+    admins: Vec<&'static str>,
+    /// Owners looked up now, not from memory.
+    looked_up: std::cell::Cell<usize>,
+}
+
+impl Standings for Relay {
+    fn signed_in(&self, _: u64) -> Option<String> {
+        self.signed_in.map(str::to_string)
+    }
+
+    async fn owner(&self, key: &str) -> Option<String> {
+        let known = |(device, _, known): &&(&str, _, bool)| *device == key && *known;
+        self.devices.iter().find(known).map(|d| d.1.to_string())
+    }
+
+    async fn owner_now(&self, key: &str) -> Option<String> {
+        self.looked_up.set(self.looked_up.get() + 1);
+        let device = self.devices.iter().find(|d| d.0 == key);
+        device.map(|d| d.1.to_string())
+    }
+
+    async fn suspension(&self, key: &str) -> (bool, bool) {
+        (self.suspended.contains(&key), self.silenced.contains(&key))
+    }
+
+    async fn standing(&self, key: &str) -> Block {
+        if self.banned.contains(&key) {
+            Block::Banned
+        } else {
+            Block::None
+        }
+    }
+
+    async fn is_admin(&self, key: &str) -> bool {
+        self.admins.contains(&key)
+    }
+
+    fn now(&self) -> i64 {
+        NOW
+    }
+}
+
+/// The answer to an event of `kind` signed by `author`.
+fn answer(relay: &Relay, kind: u64, author: &str) -> Option<&'static str> {
+    let event = NostrEvent {
+        id: String::new(),
+        pubkey: author.into(),
+        created_at: 0,
+        kind,
+        tags: vec![],
+        content: String::new(),
+        sig: String::new(),
+    };
+    // As the handler does: the owner of a gift wrap's author is not looked up.
+    let owner = block_on(relay.owner(author)).filter(|_| needs_owner_lookup(kind));
+    let owner = owner.as_deref().unwrap_or(author);
+    let subjects = super::super::nip_handlers::sanction_subjects(author, owner);
+    block_on(refusal(relay, 1, &event, &subjects))
+}
+
+/// The three sanctions on `who`, with the refusal each gives.
+fn sanctions(who: &'static str) -> [(Relay, &'static str); 3] {
+    let relay = Relay::default;
+    [
+        (
+            Relay {
+                suspended: vec![who],
+                ..relay()
+            },
+            SUSPENDED,
+        ),
+        (
+            Relay {
+                silenced: vec![who],
+                ..relay()
+            },
+            SILENCED,
+        ),
+        (
+            Relay {
+                banned: vec![who],
+                ..relay()
+            },
+            BANNED_OR_MUTED_REFUSAL,
+        ),
+    ]
+}
+
+/// Whoever is signed in answers for all their connection sends, whoever signed
+/// it: a one-time key, another member or an admin.
+#[test]
+fn a_sanctioned_members_connection_sends_nothing_for_anyone() {
+    for (mut relay, why) in sanctions("member") {
+        relay.admins = vec!["admin"];
+        for (kind, author) in [(1059, "one-time"), (1, "another"), (1, "admin")] {
+            relay.signed_in = Some("member");
+            assert_eq!(answer(&relay, kind, author), Some(why), "{author}");
+            relay.signed_in = Some("another");
+            assert_eq!(answer(&relay, kind, author), None, "{author}");
+            relay.signed_in = None;
+            assert_eq!(answer(&relay, kind, author), None, "{author}");
+        }
+        // Their own events, over any connection.
+        for by in [Some("member"), Some("another"), Some("admin"), None] {
+            relay.signed_in = by;
+            assert_eq!(answer(&relay, 1, "member"), Some(why), "{by:?}");
+        }
+    }
+}
+
+/// The owner's sanction holds for a device key that signs or is signed in, also
+/// before the relay remembers whose it is, and for one that signs a gift wrap.
+#[test]
+fn a_device_key_answers_for_its_owner() {
+    for (mut relay, why) in sanctions("owner") {
+        for remembered in [true, false] {
+            relay.devices = vec![("device", "owner", remembered)];
+            relay.signed_in = Some("device");
+            for (kind, author) in [(1059, "one-time"), (1059, "device"), (1, "another")] {
+                assert_eq!(answer(&relay, kind, author), Some(why), "{author}");
+            }
+            relay.signed_in = Some("another");
+            assert_eq!(answer(&relay, 1059, "device"), Some(why));
+            assert_eq!(answer(&relay, 1059, "one-time"), None);
+        }
+        relay.devices = vec![("device", "owner", true)];
+        assert_eq!(answer(&relay, 1, "device"), Some(why));
+    }
+    // A sanction on the device key alone leaves its owner's own key free.
+    for (mut relay, why) in sanctions("device") {
+        relay.devices = vec![("device", "owner", true)];
+        relay.signed_in = Some("owner");
+        assert_eq!(answer(&relay, 1, "owner"), None);
+        assert_eq!(answer(&relay, 1, "device"), Some(why));
+    }
+}
+
+/// A member's own post costs no lookup of an owner beyond the remembered one.
+#[test]
+fn an_ordinary_post_looks_no_owner_up() {
+    let relay = Relay {
+        signed_in: Some("member"),
+        ..Relay::default()
+    };
+    assert_eq!(answer(&relay, 42, "member"), None);
+    assert_eq!(relay.looked_up.get(), 0);
+    assert_eq!(answer(&relay, 1059, "one-time"), None);
+    assert_eq!(relay.looked_up.get(), 2);
+}
+
+/// A banned admin still publishes; a suspended or silenced one does not, and
+/// nobody who is banned publishes by an admin's exemption.
+#[test]
+fn only_a_ban_exempts_admins() {
+    for (mut relay, why) in sanctions("admin") {
+        relay.admins = vec!["admin"];
+        relay.signed_in = Some("admin");
+        let expected = (why != BANNED_OR_MUTED_REFUSAL).then_some(why);
+        assert_eq!(answer(&relay, 1, "admin"), expected);
+        assert_eq!(answer(&relay, 3, "admin"), expected);
+    }
+    // A suspended member publishes no list either, a banned one does.
+    for (mut relay, why) in sanctions("member") {
+        relay.signed_in = Some("member");
+        let expected = (why != BANNED_OR_MUTED_REFUSAL).then_some(why);
+        assert_eq!(answer(&relay, 10002, "member"), expected);
+    }
+}
+
+/// Requests that are no event and change what others see are refused to a
+/// suspended or silenced admin. The others are listed with the reason they are
+/// not: a new admin route has to be put in one of the two lists. The routes of
+/// `zone_rotation_api` are not held either: they record a zone's keys, and to
+/// put that off would leave a removed member reading.
+#[test]
+fn an_admins_other_requests_are_held_to_the_same() {
+    let groups = include_str!("topic_groups.rs");
+    let groups = &groups[groups.find("async fn change_groups(").unwrap()..];
+    let asked = groups.find("suspension_refusal(&standings)").unwrap();
+    assert!(asked < groups.find("self.groups_for(channel)").unwrap());
+
+    let active = "auth::require_nip98_active_admin(";
+    let any = "auth::require_nip98_admin(";
+    let sources = [
+        include_str!("../admin_events.rs"),
+        include_str!("../moderation.rs"),
+        include_str!("../user_admin.rs"),
+        include_str!("../whitelist.rs"),
+        include_str!("../lib.rs"),
+    ];
+    let held = [
+        "handle_delete_events",
+        "handle_resolve_report",
+        "handle_delete_user",
+        "handle_alias_set",
+        "handle_alias_delete",
+        "handle_reset_db",
+        "handle_channel_zone_upsert",
+    ];
+    let not_held = [
+        // How a state is lifted, an admin's own too.
+        "handle_suspend",
+        "handle_silence",
+        // Who belongs and what they may open; nothing is shown or taken down.
+        "handle_whitelist_add",
+        "handle_set_admin",
+        "handle_whitelist_update_cohorts",
+        // Seen by admins only.
+        "handle_notes_set",
+        // Rebuilt from the members' own stored profiles.
+        "handle_profiles_backfill",
+    ];
+    for (names, check) in [(&held[..], active), (&not_held[..], any)] {
+        for name in names {
+            let body = sources
+                .iter()
+                .find_map(|src| src.split_once(&format!("async fn {name}(")))
+                .unwrap_or_else(|| panic!("{name}"))
+                .1;
+            let body = &body[..body.find("\n}\n").unwrap()];
+            assert!(body.contains(check), "{name}");
+        }
+    }
+    let posts = |src: &&str| {
+        let calls = src.split("auth::require_nip98_").skip(1);
+        calls
+            .filter(|call| call[..call.len().min(200)].contains("\"POST\""))
+            .count()
+    };
+    let all: usize = sources.iter().map(posts).sum();
+    assert_eq!(all, held.len() + not_held.len());
 }

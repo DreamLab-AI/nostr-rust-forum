@@ -297,7 +297,7 @@ pub async fn handle_delete_user(mut req: Request, env: &Env) -> Result<Response>
     let auth_header = req.headers().get("Authorization").ok().flatten();
     let body_bytes = req.bytes().await?;
 
-    let admin_pubkey = match auth::require_nip98_admin(
+    let admin_pubkey = match auth::require_nip98_active_admin(
         auth_header.as_deref(),
         &request_url,
         "POST",
@@ -784,7 +784,7 @@ pub async fn handle_alias_set(mut req: Request, env: &Env) -> Result<Response> {
     let auth_header = req.headers().get("Authorization").ok().flatten();
     let body_bytes = req.bytes().await?;
 
-    let admin_pubkey = match auth::require_nip98_admin(
+    let admin_pubkey = match auth::require_nip98_active_admin(
         auth_header.as_deref(),
         &request_url,
         "POST",
@@ -1039,7 +1039,7 @@ pub async fn handle_alias_delete(mut req: Request, env: &Env) -> Result<Response
     let request_url = request_url(&req)?;
     let auth_header = req.headers().get("Authorization").ok().flatten();
     let body_bytes = req.bytes().await?;
-    let admin_pubkey = match auth::require_nip98_admin(
+    let admin_pubkey = match auth::require_nip98_active_admin(
         auth_header.as_deref(),
         &request_url,
         "POST",

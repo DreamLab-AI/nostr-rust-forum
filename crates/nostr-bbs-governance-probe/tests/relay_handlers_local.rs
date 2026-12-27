@@ -263,6 +263,49 @@ async fn events(url: &str, admin: &Identity, member: &Identity) {
         accepted(&m.publish(&wrap("after"), member).await.unwrap());
     }
 
+    // Nor does a suspended or silenced admin change what others see by a request
+    // that is no event. They can lift their own state.
+    let channel = "c5".repeat(32);
+    for (path, on, off, why) in [
+        (
+            "suspend",
+            json!({ "pubkey": admin.pubkey(), "duration": "1d" }),
+            json!({ "pubkey": admin.pubkey(), "duration": "clear" }),
+            "blocked: account suspended",
+        ),
+        (
+            "silence",
+            json!({ "pubkey": admin.pubkey(), "silenced": true }),
+            json!({ "pubkey": admin.pubkey(), "silenced": false }),
+            "blocked: account silenced (read-only)",
+        ),
+    ] {
+        for held in [false, true, false] {
+            if held {
+                set(path, on.clone()).await;
+            }
+            let undo = json!({
+                "channel": channel, "op": "undo", "primary": "d5".repeat(32), "revision": 0,
+            });
+            a.send(json!(["TOPIC-GROUPS", "g", undo])).await.unwrap();
+            let answer = until(&mut a, |m| m[0] == "CLOSED" && m[1] == "g").await;
+            let said = answer.unwrap()[2].as_str().unwrap().to_string();
+            assert_eq!(said == why, held, "{path}: {said}");
+
+            let gone = json!({ "ids": ["e5".repeat(32)], "n": format!("{path} {held}") });
+            let url = format!("{base}/api/admin/events/delete");
+            let answer = http.post_signed(admin, &url, &gone).await.unwrap();
+            assert_eq!(answer.status == 403, held, "{path}: {}", answer.body);
+            assert_eq!(answer.body["error"] == why, held, "{}", answer.body);
+            if held {
+                set(path, off.clone()).await;
+            } else {
+                // The next round signs its requests in another second.
+                tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+            }
+        }
+    }
+
     // A consequential case needs the decider's reasons, a rule only the first
     // gate has. The member is also the registered agent that asks.
     let case = format!("handlers-{now}");
