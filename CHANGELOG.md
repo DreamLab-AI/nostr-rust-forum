@@ -7,39 +7,42 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 
 ## [Unreleased]
 
-- **Fewer requests to a signing extension that nobody pressed for**, `nostr-bbs-client-core`, the forum client and the BBS
+- **A signing extension is asked for little that nobody pressed for**, `nostr-bbs-client-core`, the forum client and the BBS
   client. No relay or schema change.
   - Read marks and followed topics are read from the relay and written back at the end of a run the member starts ("Check
     my keys", or the button that opens messages), whose number of requests includes them. With "Open new messages
     automatically on this device" on, they sync by themselves as before. With neither, they stay on the device.
   - A failed read of the case list or of receipts, on the governance page and the BBS agents page, is made once and has a
-    "Try again" button. Before, it was repeated with no limit, each time with a signature. An extension is asked for one
-    case's receipts at a time.
-  - An administrator's member list is no longer read on each load and every five minutes with an extension, unless that
-    choice is on. Otherwise one read is part of the run the member starts, counted on the button, and the bell gives its
-    notices then. With neither there is no notice; the admin page shows new members and says how to turn notices on.
+    "Try again" button. An extension is asked for one case's receipts at a time.
+  - With an extension, an administrator's member list is read by itself only when that choice is on. Otherwise one read is
+    part of the run the member starts, counted on the button, and the bell gives its notices then. With neither there is no
+    notice; the admin page shows new members and says how to turn notices on.
   - An extension signs a member's first profile only in a run they start, after the relay has said that there is none. It is
-    no longer asked on a page load.
-- **Leaving a page while the relay takes its time no longer loses a forum reply or offers a BBS post twice**,
-  `nostr-bbs-client-core` (`relay::{not_done, unless_kept}`), the forum client and the BBS client. No relay or schema change.
+    not asked on a page load.
+  - With an extension, the poker table asks the house for its tables when the member presses "Ask the house" (in the BBS,
+    "Ping house"). Opening the table asks the extension for nothing.
+- **A form can be left while the relay takes its time**, `nostr-bbs-client-core` (`relay::{not_done, unless_kept}`,
+  `stores::unanswered::send_same`), the forum client and the BBS client. No relay or schema change.
   - A forum reply that is refused, or not answered, after the member has left the topic is kept as that topic's draft, and
-    the message says so. The reply box now keeps a draft on the device while it is written, as the section chat does.
-  - A refused reply comes back above what was written since, also when the new text contains it. Before, a short one was
-    dropped.
-  - In the BBS, a member who comes back before the relay has answered no longer finds the published text in the box.
-  - An edit, an event or a forum topic that fails after its form has closed is not kept; the message now says so.
-  - When the relay does not answer, the message no longer begins with a claim that nothing was sent. The boards do this
-    since beta.27.
-  - The BBS says that a post was deleted only once the relay has accepted the deletion, and shows a refusal. Before, it
-    said so at once.
-  - Leaving the message page within eight seconds of opening it no longer stops the client.
+    the message says so. The reply box keeps a draft on the device while it is written, as the section chat does.
+  - A refused reply comes back above what was written since, also when the new text contains it.
+  - The reload onto a new build of the forum waits while a reply is on its way, so that one that is refused is kept.
+  - In the BBS, "Send" is off for a text that is on its way, also after the member has left and come back, and a box that
+    still holds a post is cleared when the relay accepts it. When the relay does not answer, "Send" sends the same event
+    again, of which the relay stores one. This holds until the page is reloaded.
+  - An edit, an event or a forum topic that fails after its form has closed is not kept; the message says so.
+  - When the relay does not answer, the message says that there was no answer, and to check before sending again.
+  - The BBS says that a post was deleted only once the relay has accepted the deletion, and shows a refusal.
+  - The message page can be left while it loads.
 - **A member's profile and lists are read before they are replaced**, `nostr-bbs-client-core` (`replaceable`), the forum
   client and the BBS client. No relay or schema change.
   - The relay keeps one profile (kind 0), one relay list (10002) and one DM relay list (10050) per member. When it signs a
-    member in, the forum now publishes the first two only if the relay says that there is none, and leaves an existing one as
+    member in, the forum publishes the first two only if the relay says that there is none, and leaves an existing one as
     it is. A read that fails counts as "not known", and nothing is written. An extension is not asked for a relay list.
-  - The nickname page and the DM relay list change what is there and keep the rest. Settings no longer saves over a profile it
+  - The nickname page and the DM relay list change what is there and keep the rest. Settings does not save over a profile it
     cannot read, or on an answer from before the relay signed the member in.
+  - The nickname page, Settings and the BBS profile page keep every tag of the profile they replace, known to them or not,
+    and date the new one later than it. Settings and the BBS say that a profile is updated once the relay has accepted it.
   - The private copies (read marks, followed topics, inbox key, grant ledger) take "none" only from a signed-in answer.
 - **Every kanban board has a Backlog column**, `nostr-bbs-client-core`, both clients. The clients show one, first, on a board
   that declares none, so boards that exist need no change; a Backlog the owner declared stays where it is. Boards made in
