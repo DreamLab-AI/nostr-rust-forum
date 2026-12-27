@@ -93,34 +93,6 @@ fn is_nip29_admin_kind(kind: u64) -> bool {
     (9000..=9020).contains(&kind) || (39000..=39002).contains(&kind)
 }
 
-/// WI-2: content-bearing kinds a banned or muted author must NOT publish.
-///
-/// The moderation ingress gate (`ModCache::is_blocked`) previously fired only
-/// for kinds 1 and 42, so a banned user could still publish reactions (7),
-/// deletions (5), reports (1984), long-form articles (30023), channel
-/// create/metadata (40/41) and NIP-52 calendar events + RSVPs (31922/31923/
-/// 31925). This enumerates every user-authored content kind the ban must cover.
-/// Admins bypass at the call site. Gift wraps (1059) are intentionally excluded:
-/// each is signed by a throwaway ephemeral key, so an author-keyed ban cannot
-/// apply — those are bounded by the recipient-whitelist gate instead.
-///
-/// Pure predicate so the gate scope is unit-testable without an `Env`.
-pub fn is_ban_gated_kind(kind: u64) -> bool {
-    matches!(
-        kind,
-        1 | 5 | 7 | 9 | 40 | 41 | 42 | 30023 | KIND_COMMUNITY_DEFINITION
-    ) || kind == KIND_REPORT_NIP56
-        || kind == nostr_bbs_core::KIND_CALENDAR_DATE_EVENT
-        || kind == nostr_bbs_core::KIND_CALENDAR_EVENT
-        || kind == KIND_CALENDAR_RSVP
-        || nostr_bbs_core::is_kanban_kind(kind)
-        || kind == nostr_bbs_core::KIND_AGENT_INTENT
-}
-
-/// NIP-72 community definition (kind 34550): content-bearing, so a banned author
-/// must not publish one (ADR-2029 room dialect).
-const KIND_COMMUNITY_DEFINITION: u64 = 34550;
-
 /// Content kinds that bump the author's `posts_created` trust counter: kind-1
 /// text, kind-9 chat, kind-7 reaction, kind-40 channel create, kind-42 channel
 /// message and kind-1984 report. Pure so the scope is unit-testable.
@@ -1211,7 +1183,7 @@ impl NostrRelayDO {
         // not run for events that fail verification or the write gate, nor for
         // gift wraps (a fresh one-time key each, never a device). A registered
         // device key acts for its owner for ALLOWLIST, TRUST LEVEL and ZONE WRITE
-        // only; SANCTIONS (suspension, silence, ban) apply to the key AND the
+        // only; SANCTIONS (suspension, silence, ban, mute) apply to the key AND the
         // owner; ADMIN status stays the raw signing key's own, so a device key
         // never inherits admin powers. Gate-off / non-device ⇒ `principal ==
         // event.pubkey`. The RSVP cohort check, the posts_created counter, the
@@ -1288,42 +1260,14 @@ impl NostrRelayDO {
             return;
         }
 
-        // Suspension and silence check: the device key OR its owner being
-        // sanctioned blocks the event.
-        for subject in &sanction_subjects {
-            let (suspended, silenced) = trust::check_suspension(subject, &self.env).await;
-            if suspended {
-                Self::send_ok(ws, &event.id, false, "blocked: account suspended");
-                return;
-            }
-            if silenced {
-                Self::send_ok(
-                    ws,
-                    &event.id,
-                    false,
-                    "blocked: account silenced (read-only)",
-                );
-                return;
-            }
-        }
-
-        // WI-2: moderation ingress check against moderation_actions (60s DO
-        // cache). Applies to EVERY user-authored content kind a banned/muted
-        // author must not publish (see `is_ban_gated_kind`) — not just kind-1
-        // and kind-42, which let bans leak through reactions, deletions,
-        // reports, articles and calendar events. Admins bypass so they can e.g.
-        // publish warnings even while under moderation for other reasons.
-        //
-        // P2-03: use admin_cache to avoid redundant D1 queries on every event.
-        if is_ban_gated_kind(event.kind)
-            && !self.admin_cache.is_admin(&event.pubkey, &self.env).await
+        // WI-2: a suspension, silence, ban or mute of the author, or of whoever is
+        // signed in here.
+        if let Some(reason) = self
+            .sanction_refusal(session_id, &event, &sanction_subjects)
+            .await
         {
-            for subject in &sanction_subjects {
-                if self.mod_cache.is_blocked(subject, &self.env).await {
-                    Self::send_ok(ws, &event.id, false, "blocked: author is banned or muted");
-                    return;
-                }
-            }
+            Self::send_ok(ws, &event.id, false, reason);
+            return;
         }
 
         // Trust-level gating for specific event kinds
@@ -2319,7 +2263,7 @@ pub(crate) fn unnamed_event_refusal(event: &NostrEvent) -> Option<&'static str> 
 /// Record a moderation event. Binds: id, action, target, admin, reason,
 /// expiry, event id and the event's signed `created_at` (not the time of
 /// receipt: the newest action wins, in the order the admin signed them).
-const MIRROR_MODERATION_SQL: &str = "INSERT INTO moderation_actions \
+pub(crate) const MIRROR_MODERATION_SQL: &str = "INSERT INTO moderation_actions \
      (id, action, target_pubkey, performed_by, reason, expires_at, event_id, created_at) \
      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) \
      ON CONFLICT (id) DO NOTHING";
@@ -7296,14 +7240,6 @@ mod write_gate_tests {
     }
 
     #[test]
-    fn kind_9_and_34550_are_ban_gated() {
-        assert!(is_ban_gated_kind(9));
-        assert!(is_ban_gated_kind(34550));
-        // NIP-29 admin kinds are gated separately, not by the ban predicate.
-        assert!(!is_ban_gated_kind(9000));
-    }
-
-    #[test]
     fn kind_9_counts_as_a_post() {
         for k in [1, 7, 9, 40, 42, KIND_REPORT_NIP56] {
             assert!(counts_as_post(k), "kind {k} must count");
@@ -7313,12 +7249,7 @@ mod write_gate_tests {
     }
 
     #[test]
-    fn kanban_kinds_are_ban_and_write_gated() {
-        // Kanban boards/cards and agent intents are content-bearing: a banned
-        // author must not publish them.
-        assert!(is_ban_gated_kind(nostr_bbs_core::KIND_KANBAN_BOARD));
-        assert!(is_ban_gated_kind(nostr_bbs_core::KIND_KANBAN_CARD));
-        assert!(is_ban_gated_kind(nostr_bbs_core::KIND_AGENT_INTENT));
+    fn kanban_kinds_are_write_gated() {
         // The write path reuses the calendar zone predicate: zone-tagged needs
         // write access, untagged is unscoped.
         assert!(!calendar_write_permitted(Some("family"), false));

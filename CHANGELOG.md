@@ -28,6 +28,32 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
     asked once more at that moment. If that does not sign in either, the page says so and only its button asks again.
   - An extension that writes its key, ids or signatures in capitals can be used. An answer that is not a valid signature has
     its own message (`relay::sign_in::SignIn::{SignerInvalid, SignerLate}`).
+
+## [1.0.0-beta.28] — 2026-12-27
+
+`nostr-bbs-core`, `-config`, `-mesh` and `-rate-limit` are published at this version. `-core` gains two public items,
+`BANNED_OR_MUTED_REFUSAL` and `is_banned_or_muted_refusal`, and none of the four changes or removes any. The four move
+together, to keep one version.
+
+**Before deploying**
+
+- Check that the relay's three lookup indexes exist (section 4 of
+  `docs/runbooks/applying-pending-relay-schema-changes.md`).
+- Set `AUTH_MODE = "nip42"` on the relay, as the templates do. The rule on sanctions assumes it (ADR-2055).
+
+- **A sanction holds for a member's keys and connection, and a banned or muted member publishes only their own lists and
+  settings**, `nostr-bbs-relay-worker`, `nostr-bbs-core`, clients. No schema change.
+  - A suspension, silence, ban or mute holds for the event's author, the owner of a device key, and whoever is signed in on the
+    connection, whoever signed the event. A sanctioned member can still read and sign in.
+  - Suspended or silenced: every event is refused, an admin's too.
+  - A device key answers for its owner from the moment it is registered.
+  - Banned or muted: they can still save their contacts (kind 3), relay lists (10002), message relays (10050) and application
+    data (30078), and use remote signing (24133). Every other kind is refused, profiles (0) and private messages (1059)
+    included, and so is any kind the relay does not know. Admins are exempt.
+  - A ban and a mute allow the same. A ban ends when it is lifted; a mute also ends at its end time, if it has one.
+  - The refusal of a banned or muted member is final: "blocked: a banned or muted member cannot publish this". When the relay
+    could not look a ban up, the refusal says "try again" instead.
+  - The clients do not send a profile refused for a ban or mute again, and say only that a change was not saved.
 - **New cards and events get random names**, `nostr-bbs-bbs-client`. The BBS client makes them with the shared builders, as the
   forum client does. Cards and events stored earlier keep their names and work as before. A new event also carries the tag
   `t` = `calendar-event`, as the forum client's events do.

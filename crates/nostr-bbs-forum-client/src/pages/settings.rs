@@ -2005,7 +2005,7 @@ fn publish_profile_metadata(
                 auth.set_profile(&saved.pubkey, Some(name), (!pic.is_empty()).then_some(pic));
                 toasts.show(success_msg, ToastVariant::Success);
             }
-            Err(why) => toasts.show(why, ToastVariant::Error),
+            Err((said, variant)) => toasts.show(said, variant),
         }
         let _ = saving.try_set(false);
     });

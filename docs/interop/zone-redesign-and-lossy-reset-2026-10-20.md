@@ -121,7 +121,8 @@ revision that makes concurrent rotations safe, which was the reason ADR-2026 sto
    update, never the author whitelist and never environment config; a cohort rule that serves
    wraps addressed to a current epoch key to sessions in the zone's cohort, so no member has to
    authenticate as the epoch key; and the explicit statement that kind 1059 is outside the ban
-   gate, so rotation becomes the only moderation tool for that stream. Core gains a parse path
+   gate, so rotation becomes the only moderation tool for that stream (superseded on 2026-12-27: a
+   sanction holds for kind 1059 by who signs it and who is signed in, ADR-2055). Core gains a parse path
    that keeps a rumor's signature, because `invitation_proof` needs the ticket's own signature;
    that is a recorded departure from NIP-59's unsigned-rumor rule. Off by default.
 7. **Iris sender-key groups are not adopted for the board.** Unsigned rumor transport removes
@@ -191,7 +192,8 @@ revision that makes concurrent rotations safe, which was the reason ADR-2026 sto
    backup record means a lost browser is a mnemonic away from recovery; a second admin can be
    promoted to owner only by the re-key procedure, which is the price of revocability.
 5. **Anagram-visible mode weakens moderation.** The relay sees neither author nor channel, and
-   kind 1059 is outside the ban gate, so rotation is the only lever. Mitigation: off by default,
+   kind 1059 is outside the ban gate, so rotation is the only lever. (Superseded on 2026-12-27: a
+   sanctioned member's connection sends no gift wrap, ADR-2055.) Mitigation: off by default,
    per-zone, with that sentence in the admin UI.
 6. **Draft stability.** NIP-171 is a draft with one implementation. Pin the version of the text
    the derivation was tested against and keep the vector in the test suite.

@@ -132,9 +132,10 @@ pub use kanban::{
 
 pub use moderation_events::{
     build_ban, build_moderation_action, build_mute, build_report, build_unban, build_unmute,
-    build_warning, d_tag_of, mute_expires_at, validate_moderation_event, ModerationEventError,
-    ADMIN_ONLY_MOD_KINDS, KIND_BAN, KIND_MODERATION_ACTION, KIND_MUTE, KIND_REPORT,
-    KIND_REPORT_NIP56, KIND_UNBAN, KIND_UNMUTE, KIND_WARNING, MOD_KINDS,
+    build_warning, d_tag_of, is_banned_or_muted_refusal, mute_expires_at,
+    validate_moderation_event, ModerationEventError, ADMIN_ONLY_MOD_KINDS, BANNED_OR_MUTED_REFUSAL,
+    KIND_BAN, KIND_MODERATION_ACTION, KIND_MUTE, KIND_REPORT, KIND_REPORT_NIP56, KIND_UNBAN,
+    KIND_UNMUTE, KIND_WARNING, MOD_KINDS,
 };
 
 #[cfg(feature = "did")]

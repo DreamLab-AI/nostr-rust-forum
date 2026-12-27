@@ -1,9 +1,9 @@
 ---
 title: Identity, Keys & Trust — nostr-rust-forum
 doc_id: NRF-IDENTITY
-version: 0.1.4
+version: 0.1.5
 status: draft-for-ratification
-verified_commit: 3d6d557 (ADR-2036 shared AuthStore superseding BbsSigner); 3c48e26 (trust-level deletion rights, zone keys at rest, and the admin-flag divergence only; pending-keys section keeps 0065dd9; older sections keep their earlier stamps)
+verified_commit: 3d6d557 (ADR-2036 shared AuthStore superseding BbsSigner); 3c48e26 (trust-level deletion rights, zone keys at rest, and the admin-flag divergence only; pending-keys section keeps 0065dd9; older sections keep their earlier stamps); 9ce9daa9 (sanctions on gift wraps only, ADR-2055)
 sources:
   - crates/nostr-bbs-core/src/keys.rs
   - crates/nostr-bbs-auth-worker/src/devices.rs
@@ -114,6 +114,11 @@ first, in the gift-wrap branch only (`crates/nostr-bbs-relay-worker/src/ingress.
 `crates/nostr-bbs-config/src/ingress.rs`). A missing or malformed binding fails closed to the
 whitelist rule above, and declaring a recipient grants it no cohort, admin right or zone key.
 
+A sanction holds for gift wraps too (ADR-2055). The relay judges the key that signed the wrap, its owner when it is a device
+key, and whoever is signed in on the connection, with their owner
+(`crates/nostr-bbs-relay-worker/src/relay_do/sanctions.rs`, `refusal`). A one-time author has no sanction, so for an
+ordinary gift wrap the connection decides.
+
 On the **read** side (ADR-2025), every reader verifies the kind-1059's own id and signature
 before either NIP-44 layer is opened, then verifies the seal and binds `rumor.pubkey ==
 seal.pubkey` (`crates/nostr-bbs-core/src/gift_wrap.rs`, `unwrap_gift_kind` and
@@ -201,7 +206,8 @@ notification previews are scoped the same way. The decision is recorded in ADR-2
    decryption and no unwrap error ever carries decrypted bytes (ADR-2025).
    An `[[ingress]]` recipient widens only this branch; it is never consulted for
    the author of a non-gift-wrap event, and the `agent` cohort is never how it is
-   named (ADR-2022).
+   named (ADR-2022). A suspension, silence, ban or mute of the author, a device key's owner
+   or whoever is signed in on the connection refuses the wrap (ADR-2055).
 5. **TL3 is never auto-demoted**; demotion stays time-driven on the cron trigger,
    never inline on the hot admission path.
 6. **A derived subkey is root-recoverable** — this disclaimer must survive any

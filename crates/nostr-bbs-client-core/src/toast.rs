@@ -23,6 +23,17 @@ pub enum ToastVariant {
     Info,
 }
 
+/// What a member reads when what they changed was not saved: `failed` with
+/// `why`, as [`not_done`](crate::relay::not_done) says it. A banned or muted
+/// member reads only that it was not saved.
+pub fn not_saved(failed: &str, why: &str) -> (String, ToastVariant) {
+    if nostr_bbs_core::is_banned_or_muted_refusal(why) {
+        ("Your change was not saved.".into(), ToastVariant::Info)
+    } else {
+        (crate::relay::not_done(failed, why), ToastVariant::Error)
+    }
+}
+
 /// A single toast notification item.
 #[derive(Clone, Debug)]
 pub struct Toast {
@@ -106,4 +117,19 @@ pub fn use_toasts() -> ToastStore {
 /// Retrieve the global toast store if it has been provided.
 pub fn try_use_toasts() -> Option<ToastStore> {
     use_context::<ToastStore>()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_banned_member_reads_only_that_nothing_was_saved() {
+        let (text, variant) = not_saved("Failed", nostr_bbs_core::BANNED_OR_MUTED_REFUSAL);
+        assert_eq!(text, "Your change was not saved.");
+        assert_eq!(variant, ToastVariant::Info);
+        let (text, variant) = not_saved("Failed", "blocked: pubkey not whitelisted");
+        assert_eq!(text, "Failed: blocked: pubkey not whitelisted");
+        assert_eq!(variant, ToastVariant::Error);
+    }
 }

@@ -277,7 +277,7 @@ pub fn ProfileView(pubkey: String) -> impl IntoView {
                     }
                     toasts.show("Profile updated (kind-0)", ToastVariant::Success);
                 }
-                Err(why) => toasts.show(why, ToastVariant::Error),
+                Err((said, variant)) => toasts.show(said, variant),
             }
             let _ = saving.try_set(false);
         });

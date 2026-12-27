@@ -140,7 +140,8 @@ fn first_profile(nickname: &str, claimed: Option<&str>) -> String {
 /// author, so the first publish is dropped and the display name is lost (the
 /// user then only sees their pubkey). Re-publishing the SAME signed event once
 /// the claim lands succeeds (a rejected event was never stored, so its id is
-/// free). Backs off a few times, then gives up quietly.
+/// free). Backs off a few times, then gives up quietly; at once when the relay
+/// says it is final.
 fn publish_kind0_retrying(
     relay: RelayConnection,
     signed: nostr_bbs_core::NostrEvent,
@@ -150,7 +151,7 @@ fn publish_kind0_retrying(
     let signed_for_retry = signed.clone();
     let on_ok: crate::relay::PublishCallback =
         std::rc::Rc::new(move |accepted: bool, message: String| {
-            if accepted {
+            if !profile_worth_resending(accepted, &message) {
                 return;
             }
             if attempts_left == 0 {
@@ -168,6 +169,12 @@ fn publish_kind0_retrying(
             );
         });
     let _ = relay.publish_with_ack(&signed, Some(on_ok));
+}
+
+/// Whether the relay's answer to a new member's first profile may be another
+/// one later. A ban or a mute is final.
+fn profile_worth_resending(accepted: bool, message: &str) -> bool {
+    !accepted && !nostr_bbs_core::is_banned_or_muted_refusal(message)
 }
 
 // -- SVG icon helpers ---------------------------------------------------------
@@ -1793,6 +1800,22 @@ mod tests {
 
     fn classes(s: &str) -> Vec<&str> {
         s.split_whitespace().collect()
+    }
+
+    #[test]
+    fn a_first_profile_is_sent_again_until_the_answer_is_final() {
+        assert!(!profile_worth_resending(true, ""));
+        let banned = nostr_bbs_core::BANNED_OR_MUTED_REFUSAL;
+        assert!(!profile_worth_resending(false, banned));
+        // A new member is let in a moment after they connect.
+        for why in [
+            "restricted: pubkey not in allowlist",
+            "blocked: pubkey not whitelisted",
+            "auth-required: NIP-42 AUTH required to publish",
+            "error: the relay is busy and could not check membership; try again",
+        ] {
+            assert!(profile_worth_resending(false, why), "{why}");
+        }
     }
 
     #[test]
