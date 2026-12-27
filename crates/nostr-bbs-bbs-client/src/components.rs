@@ -386,6 +386,7 @@ pub fn OpenMessages(
                     />
                     {nostr_bbs_client_core::dm::opening::AUTO_LABEL}
                 </label>
+                <p class="tui-muted">{nostr_bbs_client_core::dm::opening::AUTO_NOTE}</p>
             </div>
         </Show>
     }

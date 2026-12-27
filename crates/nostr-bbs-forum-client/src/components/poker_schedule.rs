@@ -20,7 +20,7 @@ use crate::components::modal::Modal;
 use crate::components::toast::{use_toasts, ToastVariant};
 use crate::dm::use_dm_store;
 use crate::poker::{AssetTable, Stake};
-use crate::relay::RelayConnection;
+use crate::relay::{not_done, unless_kept, RelayConnection};
 
 /// The modal.
 #[component]
@@ -180,10 +180,11 @@ pub fn ScheduleGameModal(
                 let msg = if why.contains("whitelist") || why.contains("admin") {
                     "The relay only takes calendar events from admins and moderators.".to_string()
                 } else {
-                    format!("Event not published: {why}")
+                    not_done("Event not published", &why)
                 };
                 // Said where the member is by then.
-                toasts.show(msg.clone(), ToastVariant::Error);
+                let gone = submitting.is_disposed();
+                toasts.show(unless_kept(msg.clone(), gone), ToastVariant::Error);
                 let _ = error_msg.try_set(Some(msg));
                 let _ = submitting.try_set(false);
                 return;

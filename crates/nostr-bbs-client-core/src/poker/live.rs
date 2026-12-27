@@ -51,12 +51,15 @@ const QUEUE_POLLS: u32 = 120;
 /// How long the table waits for the house's offer before saying hello again.
 /// A hello can land while the house is between connections; asking again is
 /// harmless (the house answers each with the same offer). With a signing
-/// extension the member asks again: each hello is two requests to it.
+/// extension only the member asks, the first time too: each hello is two
+/// requests to it.
 const HELLO_RETRY_MS: i32 = 8_000;
 
 /// What the table waits for while it has no offer from the house.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AwaitedOffer {
+    /// Nothing: the member has yet to ask the house.
+    NotAsked,
     /// The first hello has just gone out.
     Reaching,
     /// Unanswered; the page asks again by itself.
@@ -71,6 +74,7 @@ impl AwaitedOffer {
     /// What to tell the member.
     pub fn line(self) -> &'static str {
         match self {
+            Self::NotAsked => "Ask the house to see its tables, or to go on with a hand in play. Your signing extension is asked twice each time.",
             Self::Reaching => "Reaching the house…",
             Self::Asking => "The house is not answering yet. Still asking…",
             Self::Silent => "The house has not answered yet. You can ask it again. Your signing extension is asked twice each time.",
@@ -78,9 +82,13 @@ impl AwaitedOffer {
         }
     }
 
-    /// Whether to offer a button that asks the house again.
-    pub fn can_ask(self) -> bool {
-        self == Self::Silent
+    /// What the button that asks the house says, when it is offered.
+    pub fn button(self) -> Option<&'static str> {
+        match self {
+            Self::NotAsked => Some("Ask the house"),
+            Self::Silent => Some("Ask the house again"),
+            Self::Reaching | Self::Asking | Self::Unopened => None,
+        }
     }
 }
 
@@ -315,6 +323,8 @@ pub struct LiveStore {
     pub busy: RwSignal<bool>,
     /// A hello has gone unanswered.
     house_quiet: RwSignal<bool>,
+    /// Whether a hello has gone out since the table was opened.
+    house_asked: RwSignal<bool>,
     /// Messages that came after the stored ones and wait to be opened.
     unopened: RwSignal<HashSet<String>>,
     /// The stored messages have all been read.
@@ -644,6 +654,7 @@ impl LiveStore {
             notice: RwSignal::new(None),
             busy: RwSignal::new(false),
             house_quiet: RwSignal::new(false),
+            house_asked: RwSignal::new(false),
             unopened: RwSignal::new(HashSet::new()),
             caught_up: StoredValue::new(false),
             newest: StoredValue::new(HashMap::new()),
@@ -730,7 +741,8 @@ impl LiveStore {
         (host::now_ms() / 1000.0) as u64
     }
 
-    /// Open the inbox and say hello.
+    /// Open the inbox, and say hello with a key the page holds. An extension
+    /// is asked for nothing until the member asks the house.
     pub fn start(&self) {
         if self.sub.get_value().is_some() {
             return;
@@ -763,14 +775,18 @@ impl LiveStore {
             .relay
             .with_value(|r| r.subscribe_with_receipt(vec![filter], on_event, on_stored));
         self.sub.set_value(Some(id));
-        self.hello();
-        self.await_offer();
+        if !self.signer_asks() {
+            self.hello();
+            self.await_offer();
+        }
     }
 
     /// What the table waits for, while there is no offer. Reactive.
     pub fn awaited_offer(&self) -> AwaitedOffer {
         if self.unopened.with(|u| !u.is_empty()) {
             AwaitedOffer::Unopened
+        } else if !self.house_asked.get() {
+            AwaitedOffer::NotAsked
         } else if !self.house_quiet.get() {
             AwaitedOffer::Reaching
         } else if self.signer_asks() {
@@ -787,7 +803,7 @@ impl LiveStore {
             .unwrap_or(false)
     }
 
-    /// Say hello because the member asks the house again.
+    /// Say hello because the member asks the house.
     pub fn ask_house(&self) {
         self.hello();
         // with a key held by the page the first wait is still running
@@ -866,6 +882,7 @@ impl LiveStore {
 
     /// Ask for an offer (also resumes a hand in play after a reload).
     fn hello(&self) {
+        self.house_asked.set(true);
         self.busy.set(true);
         self.send(ToCitizen::Hello { v: VERSION });
     }

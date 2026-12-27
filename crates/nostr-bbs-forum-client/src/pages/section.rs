@@ -51,7 +51,7 @@ use crate::components::topic_list::{
     UPDATED_HIDDEN_CLASS,
 };
 use crate::components::zone_hero::ZoneHero;
-use crate::relay::{ConnectionState, RelayConnection};
+use crate::relay::{not_done, unless_kept, ConnectionState, RelayConnection};
 use crate::stores::channels::{use_channel_store, ChannelMeta};
 use crate::stores::zone_access::use_zone_access;
 use crate::stores::zones::{load_zones, section_to_zone, Zone, ZoneVisibility};
@@ -1070,7 +1070,7 @@ pub fn SectionPage() -> impl IntoView {
                                         toasts.show("Topic created".to_string(), ToastVariant::Success);
                                     }
                                     Err(e) => {
-                                        toasts.show(format!("Topic not created: {e}"), ToastVariant::Error);
+                                        toasts.show(unless_kept(not_done("Topic not created", &e), !here), ToastVariant::Error);
                                         if here {
                                             let _ = create_error.try_set(Some(e));
                                             let _ = topic_restore.try_set(Some(body_for_restore));

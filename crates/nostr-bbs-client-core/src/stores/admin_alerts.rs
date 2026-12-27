@@ -7,8 +7,9 @@
 //! visible if an admin happened to open the panel.
 //!
 //! This producer polls the whitelist (NIP-98-signed GET, admin-gated
-//! server-side so it is a no-op for non-admins even if invoked) whenever the
-//! signed-in user is an admin, classifies members that hold **no zone-gating
+//! server-side so it is a no-op for non-admins even if invoked) while the
+//! signed-in user is an admin (with a signing extension, only as the member
+//! chose: see `Watch`), classifies members that hold **no zone-gating
 //! cohort**, and raises a [`NotificationKind::JoinRequest`] bell notification
 //! for each member not seen before, linking to the admin panel. The seen-set
 //! persists in `localStorage` so alerts fire once per member per browser, and
@@ -20,18 +21,27 @@
 //! component tree) and threaded through the poll chain — `use_*` context
 //! lookups are NOT valid inside detached timers or spawned futures.
 
+use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
+use std::future::Future;
+use std::pin::Pin;
+use std::rc::Rc;
 
 use leptos::prelude::*;
-use leptos::task::spawn_local;
+use nostr_bbs_core::signer::Signer;
 
-use crate::auth::{use_auth, AuthStore};
+use crate::auth::nip98::Nip98ClientError;
+use crate::auth::use_auth;
+use crate::dm::opening::{
+    in_time, may_ask_unpressed, offer_extra, use_auto, withdraw_extra, Extra,
+};
 use crate::stores::notifications::{use_notification_store, NotificationKind, NotificationStoreV2};
-use crate::stores::zone_access::{use_zone_access, ZoneAccess};
+use crate::stores::zone_access::use_zone_access;
 use crate::stores::zones::{load_zones, ZoneVisibility};
 use crate::types::KeyRef;
-use crate::utils::Abbrev;
-use crate::whitelist::{fetch_whitelist_rows, WhitelistUser};
+use crate::utils::{host::now_ms, Abbrev};
+use crate::whitelist::{fetch_newest_members, fetch_whitelist_rows, WhitelistUser};
+use crate::zone_crypto::sign_out;
 
 /// `localStorage` key holding the JSON array of already-alerted pubkeys.
 const SEEN_KEY: &str = "nostrbbs_admin_seen_joiners";
@@ -118,14 +128,99 @@ fn save_seen(seen: &HashSet<String>) {
     }
 }
 
-/// One poll: fetch, classify, notify unseen joiners, persist the seen-set.
-async fn poll_once(auth: AuthStore, store: NotificationStoreV2) {
-    let Some(signer) = auth.get_signer() else {
-        return;
-    };
-    let Ok(rows) = fetch_whitelist_rows(&*signer).await else {
-        // Transient network/auth failure — the next scheduled poll retries.
-        return;
+/// Said on the admin page while [`notices_wait`].
+pub const NOTICES_WAIT: &str = "New members are shown here when you open this page, and those who wait for a zone key under Encryption. To get a notice in the bell when somebody joins, turn on \"Open new messages automatically on this device\" on the Messages page. While it is off, the button there that opens your messages also checks for new members.";
+
+/// Whether the notices wait for a press: with a signing extension, while the
+/// switch is off.
+pub fn notices_wait(extension: bool, auto: bool) -> bool {
+    extension && !auto
+}
+
+type Reading = Pin<Box<dyn Future<Output = Result<(), Nip98ClientError>>>>;
+
+/// When an administrator's member list is read. Each read is signed. A key
+/// the page holds signs it on arrival and every [`POLL_MS`], and so does an
+/// extension with the switch on. With the switch off it is one request of the
+/// run the member starts ([`Extra::NewMembers`]).
+struct Watch {
+    /// The signer of the administrator on the page.
+    admin: Box<dyn Fn() -> Option<Rc<dyn Signer>>>,
+    /// Reads the list and raises the notices.
+    read: Box<dyn Fn(Rc<dyn Signer>) -> Reading>,
+    /// Whose list was last asked for unpressed, and when.
+    asked: RefCell<Option<(String, f64)>>,
+    /// The extension refused or did not answer: only a press asks again.
+    refused: Cell<bool>,
+}
+
+impl Watch {
+    /// The page has loaded, the switch was turned, or [`POLL_MS`] have gone.
+    async fn look(self: Rc<Self>) {
+        let Some(signer) = (self.admin)() else {
+            withdraw_extra(Extra::NewMembers);
+            return;
+        };
+        let me = signer.public_key().to_string();
+        let extension = signer.raw_key_bytes().is_none();
+        if extension && (self.refused.get() || !may_ask_unpressed(&me, true)) {
+            self.offer(&me);
+            return;
+        }
+        withdraw_extra(Extra::NewMembers);
+        let now = now_ms();
+        // Half, as the timer does not start with the first look.
+        let recent = |(who, at): &(String, f64)| *who == me && now - at < f64::from(POLL_MS / 2);
+        if sign_out::has_begun() || self.asked.borrow().as_ref().is_some_and(recent) {
+            return;
+        }
+        *self.asked.borrow_mut() = Some((me.clone(), now));
+        let reading = (self.read)(signer);
+        if !extension {
+            let _ = reading.await;
+        } else if !matches!(
+            in_time(reading).await,
+            Some(Ok(()) | Err(Nip98ClientError::HttpStatus(_) | Nip98ClientError::Fetch(_)))
+        ) {
+            self.refused.set(true);
+            self.offer(&me);
+        }
+    }
+
+    /// Offer one look to the run the member starts next.
+    fn offer(self: &Rc<Self>, me: &str) {
+        let watch = self.clone();
+        let act = move || -> Pin<Box<dyn Future<Output = bool>>> {
+            let watch = watch.clone();
+            Box::pin(async move {
+                let Some(signer) = (watch.admin)() else {
+                    return true;
+                };
+                let done = matches!(in_time((watch.read)(signer)).await, Some(Ok(())));
+                if done {
+                    watch.refused.set(false);
+                    withdraw_extra(Extra::NewMembers);
+                }
+                done
+            })
+        };
+        offer_extra(Extra::NewMembers, me, 1, Rc::new(act));
+    }
+}
+
+/// One poll: fetch, classify, notify unseen joiners, persist the seen-set. An
+/// extension signs for the newest members only, one request however many
+/// there are.
+async fn poll_once(
+    signer: Rc<dyn Signer>,
+    store: NotificationStoreV2,
+) -> Result<(), Nip98ClientError> {
+    let rows = if signer.raw_key_bytes().is_some() {
+        fetch_whitelist_rows(&*signer)
+            .await
+            .map_err(Nip98ClientError::Fetch)?
+    } else {
+        fetch_newest_members(&*signer).await?
     };
 
     let gate = zone_gate_cohorts();
@@ -137,7 +232,7 @@ async fn poll_once(auth: AuthStore, store: NotificationStoreV2) {
         .filter(|u| !seen.contains(&u.pubkey))
         .collect();
     if unseen.is_empty() {
-        return;
+        return Ok(());
     }
 
     if unseen.len() > BURST_CAP {
@@ -168,42 +263,47 @@ async fn poll_once(auth: AuthStore, store: NotificationStoreV2) {
         seen.insert(user.pubkey.clone());
     }
     save_seen(&seen);
+    Ok(())
 }
 
-/// Self-rescheduling poll chain. Each hop re-checks admin status so the chain
-/// goes quiet after logout / demotion without needing cancellation handles.
-/// All three handles are `Copy` context stores captured at mount.
-fn schedule_poll(auth: AuthStore, zone_access: ZoneAccess, store: NotificationStoreV2) {
+/// Look again every [`POLL_MS`]. Each look checks afresh who is on the page,
+/// so nothing has to be cancelled at a log-out or demotion.
+fn schedule_look(watch: Rc<Watch>) {
     crate::utils::set_timeout_once(
         move || {
-            if zone_access.is_admin.get_untracked() {
-                spawn_local(async move {
-                    poll_once(auth, store).await;
-                    schedule_poll(auth, zone_access, store);
-                });
-            } else {
-                schedule_poll(auth, zone_access, store);
-            }
+            crate::utils::host::spawn_local(watch.clone().look());
+            schedule_look(watch);
         },
         POLL_MS,
     );
 }
 
 /// Mount the producer (call once from the app root, after the auth,
-/// zone-access and notification providers). Fires an immediate poll when the
-/// session turns out to be an admin's, then polls on `POLL_MS`.
+/// zone-access and notification providers). See `Watch` for when it asks.
 pub fn start_admin_alerts() {
     let auth = use_auth();
     let zone_access = use_zone_access();
     let store = use_notification_store();
-    let started = StoredValue::new(false);
+    let watch = Rc::new(Watch {
+        admin: Box::new(move || {
+            let admin = zone_access.is_admin.get_untracked();
+            admin.then(|| auth.get_signer()).flatten()
+        }),
+        read: Box::new(move |signer| Box::pin(poll_once(signer, store))),
+        asked: RefCell::default(),
+        refused: Cell::default(),
+    });
+    schedule_look(watch.clone());
+    let auto = use_auto();
+    let me = auth.pubkey();
     Effect::new(move |_| {
-        if zone_access.is_admin.get() && !started.get_value() {
-            started.set_value(true);
-            spawn_local(async move {
-                poll_once(auth, store).await;
-                schedule_poll(auth, zone_access, store);
-            });
+        me.track();
+        if auto.get() {
+            // Turned on: the member asks for it to go by itself again.
+            watch.refused.set(false);
+        }
+        if zone_access.is_admin.get() {
+            crate::utils::host::spawn_local(watch.clone().look());
         }
     });
 }
@@ -211,6 +311,13 @@ pub fn start_admin_alerts() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::counting_signer::Counting;
+    use crate::dm::opening::{check_keys, key_check_status, set_auto_for_tests};
+    use crate::utils::host::{
+        self,
+        virtual_time::{advance, settle},
+    };
+    use nostr_bbs_core::{keys::generate_keypair, signer::PrfSigner, UnsignedEvent};
 
     fn user(pubkey: &str, cohorts: &[&str], is_admin: bool) -> WhitelistUser {
         WhitelistUser {
@@ -232,6 +339,136 @@ mod tests {
             .iter()
             .map(|s| s.to_string())
             .collect()
+    }
+
+    /// A watch over one administrator, and what their signer was asked to
+    /// sign. A read signs once; `answer` is what comes of it.
+    fn watch(
+        held: bool,
+        answer: fn() -> Result<(), Nip98ClientError>,
+    ) -> (Rc<Watch>, String, Rc<Cell<[usize; 3]>>) {
+        withdraw_extra(Extra::NewMembers);
+        let me = Counting {
+            key: PrfSigner::new(generate_keypair().unwrap()),
+            held,
+            asked: Rc::default(),
+        };
+        let (name, asked) = (me.public_key().to_string(), me.asked.clone());
+        let me: Rc<dyn Signer> = Rc::new(me);
+        let watch = Watch {
+            admin: Box::new(move || Some(me.clone())),
+            read: Box::new(move |signer| {
+                Box::pin(async move {
+                    let event = UnsignedEvent {
+                        pubkey: signer.public_key().to_string(),
+                        created_at: 1,
+                        kind: 27235,
+                        tags: vec![],
+                        content: String::new(),
+                    };
+                    signer.sign_event(event).await.unwrap();
+                    answer()
+                })
+            }),
+            asked: RefCell::default(),
+            refused: Cell::default(),
+        };
+        (Rc::new(watch), name, asked)
+    }
+
+    fn look(watch: &Rc<Watch>) {
+        host::spawn_local(watch.clone().look());
+        settle();
+    }
+
+    /// Requests announced for a press of the button.
+    fn announced() -> usize {
+        key_check_status().extras
+    }
+
+    #[test]
+    fn a_key_the_page_holds_reads_the_list_by_itself() {
+        let (watch, _, asked) = watch(true, || Ok(()));
+        look(&watch);
+        look(&watch);
+        assert_eq!((asked.get()[2], announced()), (1, 0), "once per arrival");
+        advance(POLL_MS as u64);
+        look(&watch);
+        assert_eq!(asked.get()[2], 2);
+    }
+
+    #[test]
+    fn with_the_switch_on_an_extension_reads_it_by_itself() {
+        let (watch, me, asked) = watch(false, || Ok(()));
+        set_auto_for_tests(&me, true);
+        look(&watch);
+        look(&watch);
+        assert_eq!((asked.get()[2], announced()), (1, 0));
+        advance(POLL_MS as u64);
+        look(&watch);
+        assert_eq!(asked.get()[2], 2);
+        set_auto_for_tests(&me, false);
+        advance(POLL_MS as u64);
+        look(&watch);
+        assert_eq!((asked.get()[2], announced()), (2, 1), "turned off again");
+    }
+
+    #[test]
+    fn with_the_switch_off_the_list_is_read_in_the_run_the_member_starts() {
+        let (watch, _, asked) = watch(false, || Ok(()));
+        look(&watch);
+        advance(POLL_MS as u64);
+        look(&watch);
+        assert_eq!((asked.get()[2], announced()), (0, 1), "nothing unasked");
+        check_keys();
+        settle();
+        assert_eq!(
+            (asked.get()[2], announced()),
+            (1, 0),
+            "as many as announced"
+        );
+        check_keys();
+        settle();
+        assert_eq!(asked.get()[2], 1, "nothing is pending");
+        advance(POLL_MS as u64);
+        look(&watch);
+        assert_eq!((asked.get()[2], announced()), (1, 1), "offered, not read");
+    }
+
+    #[test]
+    fn after_a_refusal_only_a_press_asks_again() {
+        let (watch, me, asked) = watch(false, || Err(Nip98ClientError::Signer("no".into())));
+        set_auto_for_tests(&me, true);
+        for _ in 0..3 {
+            look(&watch);
+            advance(POLL_MS as u64);
+        }
+        assert_eq!((asked.get()[2], announced()), (1, 1));
+        check_keys();
+        settle();
+        assert_eq!((asked.get()[2], announced()), (2, 1), "still offered");
+        set_auto_for_tests(&me, false);
+    }
+
+    #[test]
+    fn a_relay_that_fails_is_asked_again_at_the_next_look() {
+        let (watch, me, asked) = watch(false, || Err(Nip98ClientError::HttpStatus(503)));
+        set_auto_for_tests(&me, true);
+        look(&watch);
+        look(&watch);
+        assert_eq!((asked.get()[2], announced()), (1, 0), "not at once");
+        advance(POLL_MS as u64);
+        look(&watch);
+        assert_eq!(asked.get()[2], 2);
+        set_auto_for_tests(&me, false);
+    }
+
+    #[test]
+    fn the_admin_page_says_when_notices_wait() {
+        assert!(notices_wait(true, false));
+        assert!(!notices_wait(true, true));
+        assert!(!notices_wait(false, false), "a key the page holds");
+        assert!(NOTICES_WAIT.contains(crate::dm::opening::AUTO_LABEL));
     }
 
     #[test]

@@ -2,12 +2,11 @@
 //! Each feature owns its schema and conflict policy. The only public tag is
 //! its stable application address.
 
-use crate::relay::{Filter, OneShot, RelayConnection};
+use crate::relay::{OneShot, RelayConnection};
+use crate::replaceable::read_current;
 pub use crate::zone_crypto::inbox_key::KIND_APP_DATA;
-use nostr_bbs_core::{
-    governance::extract_d_tag, signer::Signer, verify_event_strict, NostrEvent, UnsignedEvent,
-};
-use std::{cell::RefCell, future::Future, rc::Rc};
+use nostr_bbs_core::{signer::Signer, NostrEvent, UnsignedEvent};
+use std::{future::Future, rc::Rc};
 
 /// The relay's content cap (`relay_do/nip_handlers.rs`, `MAX_CONTENT_SIZE`).
 pub const RELAY_CONTENT_CAP: usize = 64 * 1024;
@@ -129,26 +128,6 @@ fn app_event(owner: &str, tag: &str, content: String, created_at: u64) -> Unsign
     }
 }
 
-pub(super) fn latest_for<'a>(
-    events: &'a [NostrEvent],
-    owner: &str,
-    tag: &str,
-) -> Option<&'a NostrEvent> {
-    events
-        .iter()
-        .filter(|e| {
-            e.kind == KIND_APP_DATA
-                && e.pubkey.eq_ignore_ascii_case(owner)
-                && extract_d_tag(&e.tags) == Some(tag)
-                && verify_event_strict(e).is_ok()
-        })
-        .max_by(|a, b| {
-            a.created_at
-                .cmp(&b.created_at)
-                .then_with(|| b.id.cmp(&a.id))
-        })
-}
-
 /// Sign a private, self-encrypted application document with no public references.
 pub(super) async fn seal_app(
     signer: &dyn Signer,
@@ -174,36 +153,15 @@ pub(super) async fn seal_app(
         .map_err(|_| LocalOnlyReason::SignerRefused)
 }
 
-/// Verify the newest signed copy at the given application address.
+/// The newest signed copy at the given application address.
 pub(super) async fn fetch_app(
     relay: &RelayConnection,
     owner: &str,
     tag: &str,
 ) -> Result<Option<NostrEvent>, LocalOnlyReason> {
-    let slot: Rc<OneShot<Result<(), ()>>> = OneShot::new();
-    let events: Rc<RefCell<Vec<NostrEvent>>> = Rc::default();
-    let sink = events.clone();
-    let answered = slot.clone();
-    let refused = slot.clone();
-    let sub = relay.subscribe_with_receipt_or_closed(
-        vec![Filter {
-            authors: Some(vec![owner.to_string()]),
-            kinds: Some(vec![KIND_APP_DATA]),
-            d_tags: Some(vec![tag.to_string()]),
-            limit: Some(10),
-            ..Default::default()
-        }],
-        Rc::new(move |ev| sink.borrow_mut().push(ev)),
-        Rc::new(move |_authed| answered.fill(Ok(()))),
-        Rc::new(move |_reason| refused.fill(Err(()))),
-    );
-    let late = slot.clone();
-    let _timer = gloo::timers::callback::Timeout::new(RELAY_WAIT_MS, move || late.fill(Err(())));
-    let outcome = slot.wait().await;
-    relay.unsubscribe(&sub);
-    outcome.map_err(|()| LocalOnlyReason::RelayError)?;
-    let events = events.borrow();
-    Ok(latest_for(&events, owner, tag).cloned())
+    read_current(relay, owner, KIND_APP_DATA, Some(tag))
+        .await
+        .map_err(|_| LocalOnlyReason::RelayError)
 }
 
 /// Publish `ev` and wait for the relay's `OK`.

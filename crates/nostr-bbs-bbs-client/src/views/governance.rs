@@ -15,7 +15,7 @@ use leptos::prelude::*;
 use nostr_bbs_client_core::auth::use_auth;
 use nostr_bbs_client_core::relay::RelayConnection;
 use nostr_bbs_client_core::stores::case_projection::{
-    effective_tier_in, is_calibration_sample_in, use_case_projection_store,
+    effective_tier_in, is_calibration_sample_in, use_case_projection_store, CASES_NOT_READ,
 };
 use nostr_bbs_client_core::stores::kanban_cases::{
     decision_tags, is_kanban_case, may_sign, KanbanCases, KANBAN_CASE_TITLE,
@@ -165,6 +165,19 @@ pub fn AgentsView() -> impl IntoView {
                 >"Registered Panels"</button>
             </div>
 
+            <Show when=move || projections.state.read().failed || receipts.state.read().failed>
+                <div class="tui-card tui-row" role="status">
+                    <span>{CASES_NOT_READ}</span>
+                    <button
+                        type="button"
+                        class="bbs-btn bbs-btn-sm"
+                        on:click=move |_| {
+                            projections.retry();
+                            receipts.retry();
+                        }
+                    >"[ Try again ]"</button>
+                </div>
+            </Show>
             {updates_notice(kanban)}
 
             {move || {

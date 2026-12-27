@@ -24,7 +24,7 @@ use std::rc::Rc;
 use leptos::prelude::*;
 use nostr_bbs_client_core::auth::use_auth;
 use nostr_bbs_client_core::relay::sign_in::SignIn;
-use nostr_bbs_client_core::relay::RelayConnection;
+use nostr_bbs_client_core::relay::{not_done, unless_kept, RelayConnection};
 use nostr_bbs_client_core::stores::channels::OwnReply;
 use nostr_bbs_client_core::stores::channels::{
     roots_key, topic_key, use_channel_store, ChannelStore,
@@ -35,6 +35,7 @@ use nostr_bbs_client_core::stores::profile_cache::try_use_profile_cache;
 use nostr_bbs_client_core::stores::reactions::use_reaction_store;
 use nostr_bbs_client_core::stores::thread_subs::use_thread_subs;
 use nostr_bbs_client_core::stores::topic_read::{read_mark_for, use_topic_read};
+use nostr_bbs_client_core::stores::unanswered::{asked, Waiting, WaitingFor};
 #[cfg(target_arch = "wasm32")]
 use nostr_bbs_client_core::stores::zones::media_target_for_section;
 use nostr_bbs_client_core::stores::zones::{load_zones, resolve_zone_param};
@@ -83,9 +84,46 @@ fn draft_text(text: &str) -> String {
     name_sealed_links(text)
 }
 
-#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+/// `text` as a box opened on its draft holds it, to tell whether two boxes
+/// hold the same post.
+fn same_post(text: &str) -> String {
+    draft_text(text).trim().to_string()
+}
+
+/// The posts on their way to the relay, by member, section and text. It
+/// outlives the box a post was sent from: a box opened on the same draft
+/// meanwhile holds the text too, and must not send it a second time.
+#[derive(Clone, Copy, Default)]
+pub struct PostsWaiting(Waiting);
+
+impl PostsWaiting {
+    fn key(member: &str, scope: &str, text: &str) -> String {
+        asked(&[member, scope, &same_post(text)])
+    }
+
+    /// Whether the text of this box is on its way. Tracked.
+    fn on(self, member: &str, scope: &str, text: &str) -> bool {
+        self.0.on(&Self::key(member, scope, text))
+    }
+
+    /// `None` when it is on its way already.
+    fn start(self, member: &str, scope: &str, text: &str) -> Option<WaitingFor> {
+        self.0.start(&Self::key(member, scope, text))
+    }
+}
+
+thread_local! {
+    /// The draft key and text of the last post the relay has accepted.
+    static ACCEPTED: ArcRwSignal<Option<(String, String)>> = ArcRwSignal::new(None);
+}
+
 fn draft_key(pubkey: &str, scope: &str) -> String {
     format!("draft:v2:{pubkey}:{scope}")
+}
+
+/// Tell the boxes open on this draft that `sent` has been published.
+fn note_accepted(pubkey: &str, scope: &str, sent: String) {
+    ACCEPTED.with(|a| a.set(Some((draft_key(pubkey, scope), sent))));
 }
 
 fn load_draft(pubkey: Option<&str>, scope: &str) -> String {
@@ -1988,7 +2026,10 @@ fn PostCard(
                                 let _ = editing.try_set(false);
                                 toasts.show("Edit published", ToastVariant::Success);
                             }
-                            Err(why) => toasts.show(why, ToastVariant::Error),
+                            Err(why) => {
+                                let gone = editing.is_disposed();
+                                toasts.show(unless_kept(why, gone), ToastVariant::Error)
+                            }
                         }
                     }
                     Err(e) => toasts.show(format!("Sign failed: {e}"), ToastVariant::Error),
@@ -1998,10 +2039,14 @@ fn PostCard(
         }
     };
 
+    let deleting = RwSignal::new(false);
     let delete_post = {
         let ev_id = ev_id.clone();
         let relay = relay.clone();
         move |_| {
+            if deleting.get_untracked() {
+                return;
+            }
             let Some(signer) = auth.get_signer() else {
                 return;
             };
@@ -2017,14 +2062,18 @@ fn PostCard(
                 ],
                 content: "deleted by author".into(),
             };
+            deleting.set(true);
             wasm_bindgen_futures::spawn_local(async move {
                 match signer.sign_event(unsigned).await {
-                    Ok(signed) => {
-                        relay.publish(&signed);
-                        toasts.show("Deletion published (NIP-09)", ToastVariant::Success);
-                    }
+                    Ok(signed) => match relay.publish_and_wait(&signed).await {
+                        Ok(()) => toasts.show("Deletion published (NIP-09)", ToastVariant::Success),
+                        Err(why) => {
+                            toasts.show(not_done("Delete failed", &why), ToastVariant::Error)
+                        }
+                    },
                     Err(e) => toasts.show(format!("Delete failed: {e}"), ToastVariant::Error),
                 }
+                let _ = deleting.try_set(false);
             });
         }
     };
@@ -2231,6 +2280,7 @@ fn PostCard(
                     <button
                         type="button"
                         class="bbs-btn bbs-btn-ghost bbs-btn-sm"
+                        prop:disabled=move || deleting.try_get().unwrap_or(false)
                         on:click=delete_post.clone()
                     >"Delete"</button>
                 })}
@@ -2338,6 +2388,17 @@ fn PostComposer(
     let initial_draft = load_draft(auth.pubkey().get_untracked().as_deref(), &channel_id);
     let text = RwSignal::new(initial_draft);
     let sending = RwSignal::new(false);
+    let posts = expect_context::<PostsWaiting>();
+    let cid_waiting = StoredValue::new(channel_id.clone());
+    // This box's post, or the same one sent from here before the member left.
+    let on_its_way = move || {
+        let me = auth.pubkey().try_get().flatten().unwrap_or_default();
+        sending.try_get().unwrap_or(true)
+            || cid_waiting
+                .try_with_value(|cid| text.try_with(|t| posts.on(&me, cid, t)))
+                .flatten()
+                .unwrap_or(true)
+    };
     let uploading = RwSignal::new(false);
     let file_ref = NodeRef::<leptos::html::Input>::new();
 
@@ -2349,6 +2410,22 @@ fn PostComposer(
         };
         let pk = auth.pubkey().get();
         save_draft(pk.as_deref(), &cid_draft, &val);
+    });
+
+    // A post sent from this board before the member left and came back.
+    let cid_accepted = channel_id.clone();
+    let accepted_before = ACCEPTED.with(Clone::clone);
+    Effect::new(move |seen: Option<()>| {
+        let now = accepted_before.get();
+        let (Some(()), Some((key, sent))) = (seen, now) else {
+            return; // the first run sees what came before this box
+        };
+        let me = auth.pubkey().get_untracked().unwrap_or_default();
+        if key == draft_key(&me, &cid_accepted)
+            && text.try_with_untracked(|t| same_post(t) == sent) == Some(true)
+        {
+            let _ = text.try_set(String::new());
+        }
     });
 
     let submit = {
@@ -2378,13 +2455,23 @@ fn PostComposer(
                     topic_reply_tags(&cid, &root.id, &root.pubkey, quote)
                 }
             };
+            let me = signer.public_key().to_string();
+            let Some(on_its_way) = posts.start(&me, &cid, &body) else {
+                return;
+            };
+            let topic_id = topic.and_then(|t| t.get_untracked()).map(|r| r.id);
             let cid = cid.clone();
             let relay = relay.clone();
             sending.set(true);
 
             wasm_bindgen_futures::spawn_local(async move {
-                let sent = body.clone();
-                let me = signer.public_key().to_string();
+                let sent = same_post(&body);
+                let key = asked(&[
+                    me.as_str(),
+                    &cid,
+                    topic_id.as_deref().unwrap_or_default(),
+                    &sent,
+                ]);
                 // Resolve @handles against ProfileCache
                 if let Some(pc) = profiles {
                     let handles: Vec<String> = body
@@ -2432,40 +2519,36 @@ fn PostComposer(
                     tags,
                     content: body,
                 };
-                let unsigned = match writer.prepare(&cid, Some(signer.clone()), unsigned).await {
-                    Ok(u) => u,
-                    Err(e) => {
-                        let _ = sending.try_set(false);
-                        toasts.show(e, ToastVariant::Error);
-                        return;
-                    }
+                let build = async {
+                    let post = writer.prepare(&cid, Some(signer.clone()), unsigned).await?;
+                    let signed = signer.sign_event(post).await;
+                    signed.map_err(|e| format!("Sign failed: {e}"))
                 };
-                match signer.sign_event(unsigned).await {
+                // The text stays in the box until the relay has it. After
+                // silence the same event goes out again, never a second one.
+                match writer.publish_once(&relay, &key, build).await {
                     Ok(signed) => {
-                        // The text stays in the box until the relay has it.
-                        match writer.publish(&relay, &signed).await {
-                            Ok(()) => {
-                                if let Some(accepted) = accepted {
-                                    let _ = accepted.try_set(Some(signed));
-                                }
-                                // The view may have gone since: `try_`.
-                                if text.try_with_untracked(|t| t.trim() == sent) == Some(true) {
-                                    let _ = text.try_set(String::new());
-                                }
-                                let _ = reply_to.try_set(None);
-                                // Its callback goes with it, and would panic;
-                                // what stays is the draft, now sent.
-                                if !sending.is_disposed() {
-                                    on_sent.run(());
-                                } else if load_draft(Some(&me), &cid).trim() == sent {
-                                    save_draft(Some(&me), &cid, "");
-                                }
-                            }
-                            Err(why) => toasts.show(why, ToastVariant::Error),
+                        if let Some(accepted) = accepted {
+                            let _ = accepted.try_set(Some(signed));
                         }
+                        // The view may have gone since: `try_`.
+                        if text.try_with_untracked(|t| same_post(t) == sent) == Some(true) {
+                            let _ = text.try_set(String::new());
+                        }
+                        let _ = reply_to.try_set(None);
+                        // Its callback goes with it, and would panic;
+                        // what stays is the draft, now sent.
+                        if !sending.is_disposed() {
+                            on_sent.run(());
+                        } else if same_post(&load_draft(Some(&me), &cid)) == sent {
+                            save_draft(Some(&me), &cid, "");
+                        }
+                        // The member may be back, with the text in a new box.
+                        note_accepted(&me, &cid, sent);
                     }
-                    Err(e) => toasts.show(format!("Sign failed: {e}"), ToastVariant::Error),
+                    Err(why) => toasts.show(why, ToastVariant::Error),
                 }
+                drop(on_its_way);
                 let _ = sending.try_set(false);
             });
         }
@@ -2617,12 +2700,12 @@ fn PostComposer(
                             type="button"
                             class="bbs-btn bbs-btn-primary"
                             disabled=move || {
-                                sending.try_get().unwrap_or(true)
+                                on_its_way()
                                     || text.try_with(|t| t.trim().is_empty()).unwrap_or(true)
                             }
                             on:click=move |_| sc()
                         >
-                            {move || if sending.try_get().unwrap_or(false) { "Sending…" } else { "Send ▶" }}
+                            {move || if on_its_way() { "Sending…" } else { "Send ▶" }}
                         </button>
                     </div>
                 </div>
@@ -2633,7 +2716,7 @@ fn PostComposer(
 
 #[cfg(test)]
 mod tests {
-    use super::{board_card, board_card_memo, BoardWait};
+    use super::{board_card, board_card_memo, BoardWait, PostsWaiting};
     use leptos::prelude::*;
     use nostr_bbs_client_core::relay::sign_in::SignIn;
     use nostr_bbs_client_core::utils::host::virtual_time as clock;
@@ -2657,6 +2740,25 @@ mod tests {
         });
         clock::settle();
         (owner, card, attempt, sign_in)
+    }
+
+    #[test]
+    fn a_text_on_its_way_is_held_in_every_box_of_that_draft() {
+        Owner::new().with(|| {
+            let posts = PostsWaiting::default();
+            let first = posts.start("me", "board", "Hello\n").expect("not sent yet");
+            assert!(posts.on("me", "board", " Hello"), "a box opened again");
+            assert!(posts.start("me", "board", "Hello").is_none());
+            for (member, board, text) in [
+                ("me", "board", "Hello, all"),
+                ("me", "other", "Hello"),
+                ("you", "board", "Hello"),
+            ] {
+                assert!(!posts.on(member, board, text), "{member} {board} {text}");
+            }
+            drop(first);
+            assert!(!posts.on("me", "board", "Hello"), "settled");
+        });
     }
 
     #[test]

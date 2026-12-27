@@ -192,6 +192,21 @@ pub async fn fetch_whitelist_rows(signer: &dyn Signer) -> Result<Vec<WhitelistUs
     .await
 }
 
+/// The members added last, up to [`WHITELIST_PAGE_SIZE`], in one signed
+/// request that is never repeated: a signing extension is asked once.
+pub async fn fetch_newest_members(
+    signer: &dyn Signer,
+) -> Result<Vec<WhitelistUser>, Nip98ClientError> {
+    let url = format!(
+        "{}/api/whitelist/list?limit={WHITELIST_PAGE_SIZE}&offset=0",
+        crate::utils::relay_url::relay_api_base()
+    );
+    let body = fetch_with_nip98_get_signer(&url, signer).await?;
+    let mut pager = WhitelistPager::new();
+    pager.absorb(&body).map_err(Nip98ClientError::ServerError)?;
+    Ok(pager.into_users())
+}
+
 async fn read_pages<F: std::future::Future<Output = Result<String, Nip98ClientError>>>(
     mut fetch: impl FnMut(String) -> F,
     base: &str,

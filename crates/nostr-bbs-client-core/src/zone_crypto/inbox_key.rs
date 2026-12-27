@@ -35,6 +35,7 @@ use nostr_bbs_core::{verify_event_strict, NostrEvent, UnsignedEvent};
 use serde::{Deserialize, Serialize};
 
 use super::grant_ledger::GrantKv;
+use crate::replaceable::read_current;
 
 /// `window.__ENV__` key of the inbox-key switch.
 pub const RECIPIENT_KEYS_ENV: &str = "RECIPIENT_KEYS_ENABLED";
@@ -730,29 +731,10 @@ impl InboxPort for LivePort {
         if !(self.live)() {
             return Err(SIGNED_OUT.into());
         }
-        let slot: Rc<Slot<Result<(), String>>> = Slot::new();
-        let events: Rc<RefCell<Vec<NostrEvent>>> = Rc::default();
-        let sink = events.clone();
-        let done = slot.clone();
-        let sub = self.relay.subscribe(
-            vec![crate::relay::Filter {
-                authors: Some(vec![self.identity.public_key().to_string()]),
-                kinds: Some(vec![KIND_APP_DATA]),
-                d_tags: Some(vec![BACKUP_D_TAG.to_string()]),
-                ..Default::default()
-            }],
-            Rc::new(move |ev| sink.borrow_mut().push(ev)),
-            Some(Rc::new(move || done.fill(Ok(())))),
-        );
-        let late = slot.clone();
-        let _timer = gloo::timers::callback::Timeout::new(RELAY_WAIT_MS, move || {
-            late.fill(Err("timed out waiting for the relay".into()))
-        });
-        let outcome = slot.wait().await;
-        self.relay.unsubscribe(&sub);
-        outcome?;
-        let out = events.borrow().clone();
-        Ok(out)
+        let me = self.identity.public_key();
+        let current = read_current(&self.relay, me, KIND_APP_DATA, Some(BACKUP_D_TAG)).await;
+        let current = current.map_err(|e| e.to_string())?;
+        Ok(current.into_iter().collect())
     }
 
     async fn publish_backup(&self, event: &NostrEvent) -> Result<(), String> {
