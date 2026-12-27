@@ -598,3 +598,17 @@ fn a_form_that_waits_for_the_relay_can_be_left_and_sends_once() {
     assert!(report.contains("if reason.is_empty() || submitting.get_untracked()"));
     assert!(category.contains("if creating.get_untracked() { return; }"));
 }
+
+/// A task has no context: what it needs is read before it starts, and the page
+/// it writes to may have gone.
+#[test]
+fn the_activity_of_a_member_is_asked_for_with_what_the_page_read() {
+    let view = code(include_str!("components/profile_activity.rs"));
+    let fetch = between(&view, "async fn fetch_stats(", "fn ProfileActivity(");
+    assert!(!fetch.contains("use_auth"));
+    let setup = view.split_once("fn ProfileActivity(").unwrap().1;
+    let (before, task) = setup.split_once("spawn_local(").unwrap();
+    assert!(before.contains("let signer = unpressed(auth.get_signer());"));
+    let task = task.split_once("let shown =").unwrap().0;
+    assert!(task.contains("fetch_stats(&pk, signer).await") && !task.contains(".set("));
+}
