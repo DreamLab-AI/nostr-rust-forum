@@ -31,7 +31,8 @@
 // `coerce_required_mode_for_acl` below) funnels through one module and cannot
 // drift from upstream.
 use solid_pod_rs::wac::{
-    classify_policy_read, InvalidPolicyReason, PolicyOutcome, PolicyRead, PolicyStep,
+    classify_policy_read, parse_jsonld_acl_at, InvalidPolicyReason, PolicyOutcome, PolicyRead,
+    PolicyStep,
 };
 pub use solid_pod_rs::wac::{
     effective_acl_target, method_to_mode, wac_allow_header, AccessMode, AclDocument,
@@ -220,6 +221,75 @@ pub fn preserves_owner_control(
         protected_path,
         AccessMode::Control,
     )
+}
+
+/// Whether the owner of a pod may put a rule over `stored` or delete it, without
+/// `acl:Control`: the way back for a rule nobody can read, which grants nothing to
+/// anybody.
+///
+/// - `requester` is the key that signed the request. The pod is named for its
+///   owner's key, so nothing stored has a say in who that is.
+/// - `stored` is what is at `acl_path`, and that is the own rule of `protected`: an
+///   unreadable rule further up is put right where it is.
+/// - A rule that can be read is never passed over, whatever it says of the owner
+///   ([`cannot_be_read`]), and storage that did not answer is no such rule.
+pub fn owner_may_repair(
+    owner: &str,
+    requester: Option<&str>,
+    acl_path: &str,
+    protected: &str,
+    stored: &[u8],
+) -> bool {
+    requester == Some(owner)
+        && acl_probe_sequence(protected).first() == Some(&(acl_path.to_string(), false))
+        && cannot_be_read(&format!("pods/{owner}{acl_path}"), stored)
+}
+
+/// The rule at a pod's root.
+pub const ROOT_ACL: &str = "/.acl";
+
+/// Where the older key-value store keeps a pod's rule: in force only where no rule is
+/// stored in the bucket ([`find_effective_acl`]).
+pub fn old_rule_key(owner: &str) -> String {
+    format!("acl:{owner}")
+}
+
+/// Whether the owner of a pod may put a rule at its root, without `acl:Control`,
+/// where none is stored in the bucket: nobody has access to such a pod.
+///
+/// `old` is the older store's entry. One that can be read governs, whatever it says
+/// of the owner; one that cannot be read is as good as none. `has_pod`: something is
+/// stored for the key. A key without a pod is provisioned.
+pub fn owner_may_start_over(
+    owner: &str,
+    requester: Option<&str>,
+    old: Option<&str>,
+    has_pod: bool,
+) -> bool {
+    let unread = |rule: &str| cannot_be_read(&old_rule_key(owner), rule.as_bytes());
+    requester == Some(owner) && has_pod && old.is_none_or(unread)
+}
+
+/// Whether [`find_effective_acl`] gets nothing out of the rule `stored` at `key`,
+/// because it is broken or refused: no document, or, for JSON that its own parser
+/// refused, a document without a rule from the second attempt, as Turtle.
+///
+/// A Turtle rule from before [`parse_acl_with_cap`] can be read. So can a document
+/// that says nothing, such as `{}`: it lets nobody in, and that is what it says.
+fn cannot_be_read(key: &str, stored: &[u8]) -> bool {
+    let read = PolicyRead::Present {
+        body: stored,
+        content_type: "",
+    };
+    match classify_kit_policy(key, read, false) {
+        PolicyStep::Settled(PolicyOutcome::Invalid { .. }) => true,
+        PolicyStep::Settled(PolicyOutcome::Found(doc)) => {
+            let json = matches!(stored.trim_ascii_start().first(), Some(b'{' | b'['));
+            json && doc.graph.is_none_or(|rules| rules.is_empty())
+                && parse_jsonld_acl_at(stored, key).is_err()
+        }
+        _ => false,
+    }
 }
 
 /// Same as [`parse_acl_with_cap`] but operates on a `&str`.
@@ -415,7 +485,7 @@ pub async fn find_effective_acl(
     // (2) KV miss-fallback ONLY: a legacy pod-level ACL. Reached solely when
     // the R2 walk resolved nothing, so it can never shadow a more-specific R2
     // sidecar (and therefore can never mask a delegation grant).
-    let kv_key = format!("acl:{owner_pubkey}");
+    let kv_key = old_rule_key(owner_pubkey);
     match kv.get(&kv_key).text().await {
         Ok(Some(text)) => settled_document(classify_kit_policy(
             &kv_key,
@@ -1815,5 +1885,106 @@ mod tests {
             coerce_required_mode_for_acl("/profile/card.jsonld", "GET"),
             AccessMode::Read
         );
+    }
+
+    /// The pod's owner puts right a rule nobody can read, at a folder, a file and the
+    /// root, and nobody else does.
+    #[test]
+    fn the_owner_repairs_a_rule_that_cannot_be_read() {
+        let owner = "a".repeat(64);
+        let did = format!("did:nostr:{owner}");
+        let other = "b".repeat(64);
+        let deep = format!("{}1{}", "[".repeat(200), "]".repeat(200));
+        let reserved = serde_json::json!({
+            "@context": { "acl": "http://www.w3.org/ns/auth/acl#" },
+            "@graph": [{
+                "@id": "#x", "@type": "acl:Authorization",
+                "acl:agent": { "@id": did },
+                "acl:accessTo": { "@id": "https://ACL-BASE.INVALID/box/" },
+                "acl:mode": { "@id": "acl:Control" }
+            }]
+        })
+        .to_string();
+        let large = " ".repeat(MAX_ACL_DOC_BYTES + 1);
+        let grant = |agent: &str| {
+            let doc = build_delegation_acl(agent, agent, "/box/", &[AccessMode::Read]);
+            serde_json::to_string(&doc).unwrap()
+        };
+        let cut = &grant(&did)[..200];
+        assert!(cut.contains("acl:Authorization"));
+        let unreadable = ["{nope", "", &deep, &reserved, &large, cut];
+        // Readable: the owner's own, one that leaves the owner out, one of nobody.
+        let turtle = |modes: &str| {
+            format!(
+                "@prefix acl: <http://www.w3.org/ns/auth/acl#> .\n\
+                 <#x> a acl:Authorization ; acl:agent <did:nostr:{other}> ; {modes}\n\
+                 acl:accessTo </box/> ."
+            )
+        };
+        let readable = [
+            grant(&did),
+            grant(&format!("did:nostr:{other}")),
+            r#"{"@graph":[]}"#.to_string(),
+            "{}".to_string(),
+            r#"{"a":1}"#.to_string(),
+            turtle("acl:mode acl:Control ;"),
+            turtle(""),
+            "@prefix acl: <http://www.w3.org/ns/auth/acl#> .".to_string(),
+        ];
+        for (path, protected) in [
+            ("/box/.acl", "/box/"),
+            ("/.acl", "/"),
+            ("/box/a.txt.acl", "/box/a.txt"),
+        ] {
+            assert_eq!(effective_acl_target(path, AccessMode::Read).0, protected);
+            let may = |who: Option<&str>, stored: &str| {
+                owner_may_repair(&owner, who, path, protected, stored.as_bytes())
+            };
+            for stored in unreadable {
+                let start = &stored[..stored.len().min(20)];
+                assert!(may(Some(&owner), stored), "{path} {start}");
+                for who in [None, Some(other.as_str()), Some(""), Some(did.as_str())] {
+                    assert!(!may(who, stored), "{path} {who:?} {start}");
+                }
+            }
+            for stored in &readable {
+                assert!(!may(Some(&owner), stored), "{path} {stored}");
+            }
+        }
+        // Not the own rule of what the request is about.
+        assert!(!owner_may_repair(
+            &owner,
+            Some(&owner),
+            "/box/.acl",
+            "/box/sub/",
+            b"{nope"
+        ));
+    }
+
+    /// A pod without a rule at its root is its owner's to give one, unless the older
+    /// store has one that can be read.
+    #[test]
+    fn the_owner_starts_over_where_there_is_no_rule() {
+        let owner = "a".repeat(64);
+        let other = "b".repeat(64);
+        let may = |who: Option<&str>, old: Option<&str>, has_pod: bool| {
+            owner_may_start_over(&owner, who, old, has_pod)
+        };
+        let grant = |key: &str| {
+            let agent = format!("did:nostr:{key}");
+            let doc = build_delegation_acl(&agent, &agent, "/", &[AccessMode::Read]);
+            serde_json::to_string(&doc).unwrap()
+        };
+        let (own, others) = (grant(&owner), grant(&other));
+        for old in [None, Some("{nope"), Some(""), Some(&own[..200])] {
+            assert!(may(Some(&owner), old, true), "{old:?}");
+            assert!(!may(Some(&owner), old, false), "{old:?}");
+            for who in [None, Some(other.as_str())] {
+                assert!(!may(who, old, true), "{who:?} {old:?}");
+            }
+        }
+        for old in [own.as_str(), others.as_str(), "{}"] {
+            assert!(!may(Some(&owner), Some(old), true), "{old}");
+        }
     }
 }
