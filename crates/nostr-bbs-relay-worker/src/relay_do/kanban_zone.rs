@@ -53,6 +53,8 @@ pub(crate) enum StoredBoard {
     Absent,
     /// The stored board's zone tag (`None`: a board of no zone).
     Zone(Option<String>),
+    /// What stands for the board is for its author and admins only.
+    Hidden,
 }
 
 impl StoredBoard {
@@ -113,6 +115,7 @@ pub(crate) fn write_zone(
                 return Err(BOARD_ZONE_REFUSAL);
             }
         }
+        StoredBoard::Hidden => return Err(CARD_ZONE_REFUSAL),
         StoredBoard::Zone(_) | StoredBoard::Absent => {}
     }
     Ok(own.map(str::to_string))
@@ -138,6 +141,7 @@ pub(crate) fn readers(event: &NostrEvent, board: &StoredBoard) -> Readers {
         match board {
             StoredBoard::Zone(zone) if zone.as_deref() != own => return Readers::AuthorOnly,
             StoredBoard::Unknown if own.is_none() => return Readers::AuthorOnly,
+            StoredBoard::Hidden => return Readers::AuthorOnly,
             _ => {}
         }
     }
@@ -233,7 +237,8 @@ pub(crate) fn request_to_ask<'a>(
 
 /// What stands for the board of a decision that names none: whatever its stored
 /// request is read by. `boards` are those the request names. A request that is
-/// not of the decision's own case says nothing, as if none were stored.
+/// not of the decision's own case says nothing, as if none were stored; one for
+/// its author only, or read by several zones, hides the decision.
 pub(crate) fn board_of_request(
     decision: &NostrEvent,
     request: &NostrEvent,
@@ -243,10 +248,13 @@ pub(crate) fn board_of_request(
     if !is_kanban_approval_request(request) || super::filter::d_tag_value(request) != case {
         return StoredBoard::Absent;
     }
+    if boards.contains(&StoredBoard::Unknown) {
+        return StoredBoard::Unknown;
+    }
     match quote_readers(request, boards) {
         Readers::Everyone => StoredBoard::Zone(None),
         Readers::Zones(mut zones) if zones.len() == 1 => StoredBoard::Zone(zones.pop()),
-        Readers::Zones(_) | Readers::AuthorOnly => StoredBoard::Unknown,
+        Readers::Zones(_) | Readers::AuthorOnly => StoredBoard::Hidden,
     }
 }
 
@@ -266,7 +274,7 @@ fn is_calendar_event(kind: u64) -> bool {
 /// which shows some viewers the time only.
 pub(crate) fn quote_readers(event: &NostrEvent, boards: &[StoredBoard]) -> Readers {
     let own = read_zone_tag(event);
-    if boards.contains(&StoredBoard::Unknown) {
+    if boards.contains(&StoredBoard::Unknown) || boards.contains(&StoredBoard::Hidden) {
         return Readers::AuthorOnly;
     }
     let found = |b: &&StoredBoard| matches!(b, StoredBoard::Zone(_));
@@ -294,6 +302,7 @@ pub(crate) fn quote_refusal(event: &NostrEvent, boards: &[StoredBoard]) -> Optio
     boards.iter().find_map(|board| match board {
         StoredBoard::Unknown => Some(BOARD_LOOKUP_REFUSAL),
         StoredBoard::Zone(zone) if zone.as_deref() != own => Some(QUOTE_ZONE_REFUSAL),
+        StoredBoard::Hidden => Some(QUOTE_ZONE_REFUSAL),
         StoredBoard::Zone(_) | StoredBoard::Absent => None,
     })
 }
@@ -406,6 +415,12 @@ impl<S: KanbanStore> Boards<'_, S> {
         if named.len() > MAX_QUOTED {
             return Some(Readers::AuthorOnly);
         }
+        // Everything a reaction, comment or report names is looked up as its
+        // target (`reference_lookup`). Only its own tag is left to ask here.
+        if super::nip_handlers::is_reference_kind(event.kind) {
+            let own = read_zone_tag(event).map(str::to_string);
+            return Some(own.map_or(Readers::Everyone, |zone| Readers::Zones(vec![zone])));
+        }
         Some(quote_readers(
             event,
             &self.boards_quoted(event, &named).await,
@@ -452,7 +467,7 @@ impl<S: KanbanStore> Boards<'_, S> {
             Ok(Some(request)) => {
                 let named = quoted(&request).unwrap_or_default();
                 if named.len() > MAX_QUOTED {
-                    return StoredBoard::Unknown;
+                    return StoredBoard::Hidden;
                 }
                 board_of_request(decision, &request, &self.remembered_all(&named).await)
             }
@@ -516,6 +531,21 @@ impl<S: KanbanStore> Boards<'_, S> {
     async fn stored(&self, pubkey: &str, d: &str) -> StoredBoard {
         StoredBoard::from_lookup(&self.store.board(pubkey, d).await)
     }
+}
+
+/// [`NostrRelayDO::kanban_audience`] from another store, whose boards `memory`
+/// keeps.
+pub(crate) async fn audience_from<S: KanbanStore>(
+    store: &S,
+    memory: &TtlCache<StoredBoard>,
+    event: &NostrEvent,
+) -> Result<Option<Readers>, ()> {
+    let boards = Boards {
+        store,
+        memory,
+        now: 0,
+    };
+    boards.audience(event).await
 }
 
 impl NostrRelayDO {
@@ -1334,13 +1364,31 @@ mod tests {
             format!("30302:{MEMBER}:card1"),
             format!("30301:{OWNER}:board1"),
         ] {
-            let comment = event(1111, MEMBER, None, vec![t(&["A", &coord])]);
+            let note = event(1, MEMBER, None, vec![t(&["A", &coord])]);
             let stored = [board(Some("family")), card(Some("family"))];
             for v in outsiders() {
-                assert!(!sent(&stored, &comment, &v), "{coord}");
+                assert!(!sent(&stored, &note, &v), "{coord}");
             }
-            assert!(sent(&stored, &comment, &viewer(Some(OTHER), &["family"])));
+            assert!(sent(&stored, &note, &viewer(Some(OTHER), &["family"])));
         }
+    }
+
+    /// A reaction, comment or report is judged by what it names as its target
+    /// (`reference_lookup`), so only its own tag is read here, and no board.
+    #[test]
+    fn a_comment_is_read_here_by_its_own_tag_only() {
+        let store = Stored::new(&[board(Some("family")), card(Some("family"))]);
+        for kind in [7, 1111, 1984] {
+            for (own, readers) in [
+                (None, Readers::Everyone),
+                (Some("family"), Readers::Zones(vec!["family".into()])),
+            ] {
+                let named = vec![t(&["a", &format!("30302:{MEMBER}:card1")])];
+                let said = event(kind, OTHER, own, named);
+                assert_eq!(ready(store.at(0).quote_readers(&said)), Some(readers));
+            }
+        }
+        assert_eq!(store.asked.get(), 0);
     }
 
     /// A stored request, and a decision on it that names nothing but its `d` and
@@ -1496,7 +1544,12 @@ mod tests {
             vec![StoredBoard::Unknown],
             vec![StoredBoard::Zone(Some("family".into()))],
         ] {
-            assert_eq!(of(&boards), StoredBoard::Unknown, "{boards:?}");
+            // A failed lookup stays one: it can be tried again.
+            let expected = match boards[0] {
+                StoredBoard::Unknown => StoredBoard::Unknown,
+                _ => StoredBoard::Hidden,
+            };
+            assert_eq!(of(&boards), expected, "{boards:?}");
         }
         bare.tags.push(t(&["zone", "family"]));
         let stored = [board(Some("family")), request.clone()];

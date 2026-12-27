@@ -1132,7 +1132,6 @@ fn every_form_of_reference_is_judged_by_where_it_leads() {
     let [admin, member, writer, reader] = ["ADMIN", "MEMBER", "WRITER", "READER"]
         .map(|who| Identity::from_env(&format!("RELAY_{who}_SK")).unwrap());
     let original = sealed_original();
-    let denied = "zone access denied";
     let unknown = "referenced event unknown";
     let readable = "encrypted zone requires zone-key ciphertext";
     let me = writer.pubkey();
@@ -1180,6 +1179,19 @@ fn every_form_of_reference_is_judged_by_where_it_leads() {
         hidden.push(("answer", answer.id, Some(address(31925, "forms")), false));
         hidden.push(("intent", intent.id, Some(address(38000, "forms")), true));
 
+        // What the relay says of something it does not have. An outsider reads
+        // the same, to the letter, of what is hidden from them.
+        let mut gone = std::collections::BTreeMap::new();
+        for kind in [7, 1111, 1984] {
+            for target in ["0f".repeat(32), address(31923, "gone")] {
+                let said = naming(&member, kind, "a", &target);
+                let answer = m.publish(&said, &member).await.unwrap();
+                refused(&answer, unknown);
+                let before = gone.insert(kind, format!("{answer:?}"));
+                assert!(before.is_none_or(|b| b == gone[&kind]));
+            }
+        }
+
         for (what, id, coord, reader_sees) in &hidden {
             for target in std::iter::once(id).chain(coord) {
                 for tag in ["e", "E", "q", "a", "A"] {
@@ -1191,7 +1203,8 @@ fn every_form_of_reference_is_judged_by_where_it_leads() {
                     };
                     for &kind in kinds {
                         let said = naming(&member, kind, tag, target);
-                        refused(&m.publish(&said, &member).await.unwrap(), denied);
+                        let answer = m.publish(&said, &member).await.unwrap();
+                        assert_eq!(format!("{answer:?}"), gone[&kind], "{what} by {tag}");
                         for who in [&admin, &writer] {
                             let session = if who.pubkey() == me { &mut w } else { &mut a };
                             let said = naming(who, kind, tag, target);
@@ -1221,7 +1234,8 @@ fn every_form_of_reference_is_judged_by_where_it_leads() {
                     refused(&session.publish(&said, who).await.unwrap(), readable);
                 }
                 let said = naming(&member, 1111, tag, target);
-                refused(&m.publish(&said, &member).await.unwrap(), denied);
+                let answer = m.publish(&said, &member).await.unwrap();
+                assert_eq!(format!("{answer:?}"), gone[&1111], "encrypted, by {tag}");
             }
         }
 
@@ -1242,6 +1256,55 @@ fn every_form_of_reference_is_judged_by_where_it_leads() {
                 accepted(&m.publish(&said, &member).await.unwrap());
                 let seen = r.query(json!({"ids": [said.id]})).await.unwrap().len();
                 assert_eq!(seen, 1, "open, by {tag}");
+            }
+        }
+    });
+}
+
+/// Only its sender and recipients write or read about a private message, and
+/// whoever may read a moderation event about that. A recipient's report reaches
+/// the admins.
+#[test]
+#[ignore = "needs a local relay: scripts/tests/relay-handlers-local-relay.sh"]
+fn what_someone_cannot_read_they_cannot_write_about() {
+    let url = local_relay();
+    let [admin, sender, recipient, outsider] = ["ADMIN", "WRITER", "MEMBER", "READER"]
+        .map(|who| Identity::from_env(&format!("RELAY_{who}_SK")).unwrap());
+    let people = [&admin, &sender, &recipient, &outsider];
+    on_one_thread(async {
+        let mut sessions = Vec::new();
+        for who in people {
+            sessions.push(RelaySession::connect(&url, who).await.unwrap());
+        }
+        let to: &[&str] = &["p", recipient.pubkey()];
+        let mut targets = Vec::new();
+        for kind in [4, 1059] {
+            let message = signed(&sender, kind, now_secs(), &[to], "secret");
+            accepted(&sessions[1].publish(&message, &sender).await.unwrap());
+            targets.push((message.id, [false, true, true, false]));
+        }
+        let t: &[&[&str]] = &[&["d", "about"], to, &["reason", "test"]];
+        let warning = signed(&admin, 30912, now_secs(), t, "test");
+        accepted(&sessions[0].publish(&warning, &admin).await.unwrap());
+        targets.push((warning.id, [true; 4]));
+
+        for (id, reads) in &targets {
+            for kind in [7, 1111, 1984] {
+                for (writer, who) in people.into_iter().enumerate() {
+                    let said = about(who, kind, &[id]);
+                    let answer = sessions[writer].publish(&said, who).await.unwrap();
+                    if !reads[writer] {
+                        refused(&answer, "referenced event unknown");
+                        continue;
+                    }
+                    accepted(&answer);
+                    for (reader, session) in sessions.iter_mut().enumerate() {
+                        let asked = json!({"ids": [said.id]});
+                        let seen = session.query(asked).await.unwrap().len();
+                        let sees = reads[reader] || (kind == 1984 && reader == 0);
+                        assert_eq!(seen, usize::from(sees), "kind {kind}, reader {reader}");
+                    }
+                }
             }
         }
     });

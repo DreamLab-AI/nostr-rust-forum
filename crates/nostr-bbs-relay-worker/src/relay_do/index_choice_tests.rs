@@ -23,7 +23,10 @@ use super::nip_handlers::{
     SealedCopy, ViewerContext, DELETE_LOOKUP_REFUSAL, DELETE_SEALED_REFUSAL, MAX_REFERENCE_TARGETS,
     SEALED_TARGET_SQL,
 };
-use super::reference_lookup::{target_shape, RefZone, SEALED_TARGETS_SQL};
+use super::reference_lookup::{
+    target_shape, Limit, SEALED_TARGETS_SQL, TARGETS_BY_ADDRESS_SQL, TARGETS_BY_AUTHOR_SQL,
+    TARGET_BY_ADDRESS_SQL, TARGET_BY_AUTHOR_SQL,
+};
 use super::storage::{cut_rows, nip40_expired, MAX_ROWS_PER_FRAME};
 use super::topic_page::{RESOLVE_LIMIT, RESOLVE_ROOT_SQL};
 use crate::schema_replay_tests::deployed;
@@ -734,12 +737,23 @@ fn indexes_named(sql: &str) -> BTreeSet<&str> {
 /// - several originals: nothing is remembered, and each is looked up alone;
 /// - a member's deletion: `member_deletion_gate` refuses;
 /// - a moderator's deletion: refused before anything is stored (below);
-/// - a topic's root: `Refusal::Unavailable`.
+/// - a topic's root: `Refusal::Unavailable`;
+/// - what is named by address: as one original.
 #[test]
 fn a_lookup_fails_when_an_index_it_names_is_missing() {
-    let all: BTreeSet<&str> = pinned()
+    let lookups: Vec<(&str, &str)> = pinned()
+        .into_iter()
+        .map(|(name, sql, _, _)| (name, sql))
+        .chain([
+            ("an address", TARGET_BY_ADDRESS_SQL),
+            ("an author's list", TARGET_BY_AUTHOR_SQL),
+            ("a page of addresses", TARGETS_BY_ADDRESS_SQL),
+            ("a page of authors' lists", TARGETS_BY_AUTHOR_SQL),
+        ])
+        .collect();
+    let all: BTreeSet<&str> = lookups
         .iter()
-        .flat_map(|(_, sql, _, _)| indexes_named(sql))
+        .flat_map(|(_, sql)| indexes_named(sql))
         .collect();
     assert_eq!(all, crate::NAMED_INDEXES.map(|(name, _)| name).into());
 
@@ -752,7 +766,7 @@ fn a_lookup_fails_when_an_index_it_names_is_missing() {
             line.contains(&format!("missing index {dropped}:")) && line.ends_with(repair),
             "{line}"
         );
-        for (name, sql, _, _) in pinned() {
+        for (name, sql) in &lookups {
             let failure = c.prepare(sql).err().map(|e| e.to_string());
             assert_eq!(
                 failure.is_some_and(|e| e.contains(&format!("no such index: {dropped}"))),
@@ -761,11 +775,13 @@ fn a_lookup_fails_when_an_index_it_names_is_missing() {
             );
         }
         // The moderator reads a refusal, not a deletion that only looks done.
-        let found = c.prepare(SEALED_ENVELOPES_FOR_SQL).map(|_| Vec::new());
-        assert_eq!(
-            sealed_copies_or_refusal(found.map_err(|e| e.to_string())),
-            Err(DELETE_LOOKUP_REFUSAL)
-        );
+        if indexes_named(SEALED_ENVELOPES_FOR_SQL).contains(dropped) {
+            let found = c.prepare(SEALED_ENVELOPES_FOR_SQL).map(|_| Vec::new());
+            assert_eq!(
+                sealed_copies_or_refusal(found.map_err(|e| e.to_string())),
+                Err(DELETE_LOOKUP_REFUSAL)
+            );
+        }
         c.execute_batch(repair).unwrap();
         assert_eq!(missing(&c), None);
     }
@@ -775,16 +791,21 @@ fn a_lookup_fails_when_an_index_it_names_is_missing() {
 /// migration has, and the runbook's check is the relay's own.
 #[test]
 fn the_repair_given_to_operators_is_the_migrations_own() {
-    let migration = include_str!("../../migrations/0004_event_tags.sql");
-    let created: Vec<&str> = migration
-        .lines()
-        .filter(|l| l.starts_with("CREATE INDEX"))
+    let of = |migration: &'static str| {
+        let lines = migration.lines();
+        lines.filter(|l| l.starts_with("CREATE INDEX"))
+    };
+    let created: Vec<&str> = of(include_str!("../../migrations/0004_event_tags.sql"))
+        .chain(
+            of(include_str!("../../migrations/0009_events.sql"))
+                .filter(|l| l.contains(" idx_events_replaceable ")),
+        )
         .collect();
     assert_eq!(created, crate::NAMED_INDEXES.map(|(_, sql)| sql));
 
     let runbook =
         include_str!("../../../../docs/runbooks/applying-pending-relay-schema-changes.md");
-    for text in [crate::NAMED_INDEXES_SQL, created[0], created[1]] {
+    for text in [&[crate::NAMED_INDEXES_SQL][..], &created].concat() {
         assert_eq!(runbook.matches(text).count(), 1, "{text}");
     }
 }
@@ -1082,7 +1103,7 @@ fn who_may_read(envelopes: &[Row]) -> Vec<(&'static str, bool)> {
         match target_shape(&events) {
             Err(()) => RefScope::Unknown,
             Ok(shape) => {
-                let bound: Vec<RefZone> = shape
+                let bound: Vec<Limit> = shape
                     .channels
                     .iter()
                     .filter_map(|c| match c.as_str() {
@@ -1094,7 +1115,7 @@ fn who_may_read(envelopes: &[Row]) -> Vec<(&'static str, bool)> {
                 if bound.is_empty() {
                     RefScope::Unscoped
                 } else {
-                    RefScope::Zones(bound)
+                    RefScope::Within(bound)
                 }
             }
         }

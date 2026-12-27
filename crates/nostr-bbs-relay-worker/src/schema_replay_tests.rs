@@ -605,6 +605,7 @@ fn the_index_repair_leaves_tag_times_and_triggers_alone_and_0004_does_not() {
 
     let repaired = in_use();
     for (_, sql) in crate::NAMED_INDEXES {
+        // The third is there: the schema pass keeps it.
         repaired.execute_batch(sql).unwrap();
     }
     post(&repaired, "new");

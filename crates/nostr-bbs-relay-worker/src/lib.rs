@@ -415,12 +415,13 @@ pub(crate) const SCHEMA_STAMP_WRITE_SQL: &str =
     "INSERT INTO settings (key, value, type, category) VALUES (?1, ?2, 'string', 'system') \
      ON CONFLICT(key) DO UPDATE SET value = excluded.value";
 
-/// The indexes the encrypted-post lookups name (`INDEXED BY`), each with the
-/// statement that puts it back. The schema pass does not create them: migration
-/// 0004 does, with `event_tags`, and its statements are copied here. The file
-/// itself is not a repair: on a relay in use it resets every tag's time and
-/// brings back an old trigger (`schema_replay_tests`).
-pub(crate) const NAMED_INDEXES: [(&str, &str); 2] = [
+/// The indexes that lookups name (`INDEXED BY`), each with the statement that
+/// puts it back, copied from its migration. The first two are for encrypted
+/// posts. The schema pass does not create them: migration 0004 does, with
+/// `event_tags`. The file itself is not a repair: on a relay in use it resets
+/// every tag's time and brings back an old trigger (`schema_replay_tests`). The
+/// third, for what is named by address, is of migration 0009.
+pub(crate) const NAMED_INDEXES: [(&str, &str); 3] = [
     (
         "idx_event_tags_lookup",
         "CREATE INDEX IF NOT EXISTS idx_event_tags_lookup ON event_tags(name, value, event_id);",
@@ -429,12 +430,17 @@ pub(crate) const NAMED_INDEXES: [(&str, &str); 2] = [
         "idx_event_tags_event",
         "CREATE INDEX IF NOT EXISTS idx_event_tags_event  ON event_tags(event_id);",
     ),
+    (
+        "idx_events_replaceable",
+        "CREATE INDEX IF NOT EXISTS idx_events_replaceable ON events(kind, pubkey, d_tag);",
+    ),
 ];
 
 /// Which of [`NAMED_INDEXES`] exist. The operator's check before a deploy too:
 /// the schema runbook gives this text.
 pub(crate) const NAMED_INDEXES_SQL: &str = "SELECT name FROM sqlite_master WHERE type = 'index' \
-     AND name IN ('idx_event_tags_lookup', 'idx_event_tags_event') ORDER BY name;";
+     AND name IN ('idx_event_tags_lookup', 'idx_event_tags_event', 'idx_events_replaceable') \
+     ORDER BY name;";
 
 /// The operator's log line when some of [`NAMED_INDEXES`] are not among
 /// `found`; `None` when all are there.

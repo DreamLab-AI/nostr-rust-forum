@@ -157,7 +157,7 @@ fi
 gate_log_names_nothing
 
 # An encrypted post in the encrypted zone, then the indexes its lookups name are
-# gone. Writer and member may report (TL1), so that a report reaches its lookup;
+# gone. Writer, reader and member may report (TL1), so that a report reaches its lookup;
 # the member was removed above and is let in again.
 RELAY_SEALED_ORIGINAL="$(openssl rand -hex 32)"
 export RELAY_SEALED_ORIGINAL
@@ -172,7 +172,7 @@ open_tags="[[\"e\",\"$(printf 'b%.0s' $(seq 1 64))\",\"\",\"root\"]]"
 open_posts="$(for i in $(seq 1 9); do stored_post "$(printf "${i}d%.0s" $(seq 1 32))" "$open_tags"; done)"
 d1 nostr-bbs-relay "$(stored_post "$envelope" "$sealed_tags") $open_posts \
   INSERT INTO channel_zones (channel_id, zone) VALUES ('$(printf 'c%.0s' $(seq 1 64))', 'sealed'); \
-  UPDATE whitelist SET trust_level = 1 WHERE pubkey = '$writer_pk'; \
+  UPDATE whitelist SET trust_level = 1 WHERE pubkey IN ('$writer_pk', '$reader_pk'); \
   INSERT OR REPLACE INTO whitelist (pubkey, added_at, is_admin, cohorts, trust_level) VALUES ('$member_pk', $now, 0, '[\"b\"]', 1); \
   DROP INDEX idx_event_tags_lookup; DROP INDEX idx_event_tags_event;"
 # copies <count>: whether so many copies of that post are stored.
@@ -199,6 +199,7 @@ run_test every_post_named_counts_whoever_writes
 d1 nostr-bbs-relay "SELECT 'refused' || '=' || COUNT(*) AS found FROM events WHERE kind IN (7, 1111, 1984) AND instr(tags, '$RELAY_SEALED_ORIGINAL') > 0;"
 grep -qF 'refused=0' "$state/d1.log" || { log "a refused event is stored"; exit 1; }
 run_test every_form_of_reference_is_judged_by_where_it_leads
+run_test what_someone_cannot_read_they_cannot_write_about
 # A second copy, stored at the moment the deletion is.
 d1 nostr-bbs-relay "CREATE TRIGGER late_copy AFTER INSERT ON events WHEN NEW.kind = 5 BEGIN $(stored_post "$late" "$sealed_tags") END;"
 run_test a_moderators_deletion_of_an_encrypted_post_is_accepted

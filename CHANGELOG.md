@@ -9,11 +9,18 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 
 - **A reaction, comment or report belongs where everything it names belongs**, `nostr-bbs-relay-worker`. No schema change.
   - It names a thing by an `e`, `E`, `q`, `a` or `A` tag, holding an event id or an address, or by a board's address in a
-    `board` tag. A value that leads to nothing on the relay is refused. At most eight things may be named.
-  - Boards, cards, calendar events and their answers, and what quotes a board or card, count as posts do: it is read by
-    those who may read all it names, and an encrypted zone takes no readable comment on anything in it. Reacting to or
-    commenting on a post, board, card or calendar event takes write access to its zone; what is said about a calendar
-    event also takes, and is read with, a full view of that event.
+    `board` tag. The author in an address may be in capitals; its last part is compared exactly. At most eight things may
+    be named.
+  - It is read by those who may read all it names, whenever it was stored. That holds for posts, boards, cards, calendar
+    events and their answers, what quotes a board or card, private messages (their sender and recipients) and moderation
+    events. Admins also read every report, so a recipient can report a message they received.
+  - Writing one takes the same. Reacting to or commenting on a post, board, card or calendar event also takes write access to
+    its zone. A calendar event must be shown in full, not as a busy time. An encrypted zone takes no readable comment.
+  - What the writer may not read is refused in the same words as what the relay does not hold: "referenced event unknown".
+    A card outside its board's zone is refused so too. A lookup that failed says "try again".
+  - One answer to a read runs at most 50 lookups for this. What is not looked up by then is shown to its author and admins only.
+  - For operators, before deploying: lookups by address need `idx_events_replaceable`. The check in section 4 of
+    `docs/runbooks/applying-pending-relay-schema-changes.md` covers it, and the relay logs its repair when it is missing.
 - **A reaction, comment or report is judged by every post it names, whoever writes it**, `nostr-bbs-relay-worker`. A readable
   comment is refused when any post it names is encrypted. All three are refused when any post named is not on the relay, or
   when more than eight are named. No schema change.
