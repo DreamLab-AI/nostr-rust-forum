@@ -11,8 +11,7 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
   - A reaction or comment on something this relay no longer holds is shown only to its writer, and so is one the relay cannot
     place for another reason. Admins do not see it. They still read every report.
   - So once a private message is deleted, what was said about it is shown only to whoever said it.
-  - The lookups for one answer go first to what asks for least: each author's events share one turn, and the shortest go first.
-    What an ordinary comment names is looked up before what a very large one names.
+  - The lookups for one answer are ordered and bounded.
   - A card on a board that is not stored, or that its author may not read, is refused as "referenced event unknown", as a
     comment on that board is. So is an agent intent, approval request or calendar event about one. When the author may read
     the board, a wrong zone tag is refused as before.
