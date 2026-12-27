@@ -35,7 +35,8 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
   - An extension signs a member's first profile only in a run they start, after the relay has said that there is none. It is
     not asked on a page load.
   - With an extension, the poker table asks the house for its tables when the member presses "Ask the house" (in the BBS,
-    "Ping house"). Opening the table asks the extension for nothing.
+    "Ping house"). Opening the table asks the extension for nothing. Only a private message that arrives after that press is
+    taken for the house's answer.
 - **A form can be left while the relay takes its time**, `nostr-bbs-client-core` (`relay::{not_done, unless_kept}`,
   `stores::unanswered::send_same`), the forum client and the BBS client. No relay or schema change.
   - A forum reply that is refused, or not answered, after the member has left the topic is kept as that topic's draft, and
