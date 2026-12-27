@@ -574,6 +574,66 @@ fn upgrade_in_either_order_ends_on_the_same_schema() {
     );
 }
 
+/// Why a missing tag index is put back by its own statement and never by the
+/// file it comes from. On a new database, before the first request, the file is
+/// safe: there is nothing to reset and the first pass drops the old trigger.
+#[test]
+fn the_index_repair_leaves_tag_times_and_triggers_alone_and_0004_does_not() {
+    let file = |number: u32| {
+        let all = migrations();
+        all.into_iter().find(|m| m.number == number).unwrap()
+    };
+    let post = |db: &Connection, id: &str| {
+        db.execute(
+            "INSERT INTO events (id, pubkey, created_at, kind, tags, content, sig) \
+             VALUES (?1, 'p', 1700000000, 42, '[[\"e\",\"c\"],[\"t\",\"x\"]]', '', '')",
+            [id],
+        )
+        .unwrap();
+    };
+    let count = |db: &Connection, sql: &str| db.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+    let untimed = "SELECT COUNT(*) FROM event_tags WHERE created_at = 0";
+    let of_new = "SELECT COUNT(*) FROM event_tags WHERE event_id = 'new'";
+    let old_writer = "SELECT COUNT(*) FROM sqlite_master WHERE name = 'trg_event_tags_ai'";
+    let in_use = || {
+        let db = deployed();
+        post(&db, "old");
+        db.execute_batch("DROP INDEX idx_event_tags_lookup; DROP INDEX idx_event_tags_event;")
+            .unwrap();
+        db
+    };
+
+    let repaired = in_use();
+    for (_, sql) in crate::NAMED_INDEXES {
+        repaired.execute_batch(sql).unwrap();
+    }
+    post(&repaired, "new");
+    assert_eq!(count(&repaired, untimed), 0);
+    assert_eq!(count(&repaired, old_writer), 0);
+    assert_eq!(count(&repaired, of_new), 2);
+
+    let by_file = in_use();
+    check::apply_file(&by_file, &file(4)).unwrap();
+    assert_eq!(count(&by_file, untimed), 2, "every tag's time is lost");
+    assert_eq!(count(&by_file, old_writer), 1);
+    post(&by_file, "new");
+    assert_eq!(count(&by_file, of_new), 4, "each tag is written twice");
+
+    // SETUP.md: 0009, then 0004, then the first request.
+    let set_up = fresh();
+    for number in [9, 4] {
+        check::apply_file(&set_up, &file(number)).unwrap();
+    }
+    ensure(&set_up, all_on());
+    post(&set_up, "new");
+    assert_eq!(count(&set_up, untimed), 0);
+    assert_eq!(count(&set_up, old_writer), 0);
+    assert_eq!(count(&set_up, of_new), 2);
+    let names = "SELECT COUNT(*) FROM sqlite_master WHERE name IN \
+                 ('idx_event_tags_lookup', 'idx_event_tags_event', 'idx_event_tags_time')";
+    assert_eq!(count(&set_up, names), 3);
+}
+
 #[test]
 fn ensure_schema_alone_on_an_empty_database_reports_what_it_skips() {
     // `ensure_schema` assumes `event_tags` exists (created by migration 0004, never by

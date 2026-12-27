@@ -2,11 +2,14 @@
 //! statements: it answers what the one-at-a-time lookup answers, in a number
 //! of statements that does not grow with the number of reactions.
 
-use super::super::nip_handlers::{SEALED_TARGET_SQL, TARGET_BY_ID_SQL};
+use super::super::nip_handlers::{
+    reference_write_rejection, scope_of_targets, RefScope, SEALED_TARGET_SQL, TARGET_BY_ID_SQL,
+};
 use super::*;
 use crate::relay_do::governance_harness::block_on;
 use rusqlite::{params, Connection};
 use std::cell::Cell;
+use TargetLookupError::{Missing, Unavailable};
 
 struct Sqlite {
     c: Connection,
@@ -69,12 +72,12 @@ impl Sqlite {
         );
     }
 
-    fn tick(&self) -> Result<(), ()> {
+    fn tick(&self) -> Result<(), TargetLookupError> {
         self.statements.set(self.statements.get() + 1);
         match self.fail_at.get() {
             Some(0) => {
                 self.fail_at.set(None);
-                Err(())
+                Err(Unavailable)
             }
             n => {
                 self.fail_at.set(n.map(|n| n - 1));
@@ -107,7 +110,7 @@ impl Sqlite {
     }
 
     /// The lookup as it was: one id at a time, following one hop.
-    fn one_by_one(&self, id: &str, hops: u8) -> Result<Vec<String>, ()> {
+    fn one_by_one(&self, id: &str, hops: u8) -> Placement {
         let events = |rows: Vec<TargetRow>| -> Vec<NostrEvent> {
             rows.into_iter()
                 .filter_map(|r| r.into_target().map(|(_, e)| e))
@@ -120,10 +123,12 @@ impl Sqlite {
             let sql = format!("{SEALED_TARGET_SQL} LIMIT {}", MAX_REFERENCE_TARGETS + 1);
             found = events(self.rows(&sql, &[&id, &"[]"]));
             if found.is_empty() || found.len() > MAX_REFERENCE_TARGETS {
-                return Err(());
+                return Err(Missing);
             }
         }
-        let shape = target_shape(&found)?.within(hops)?;
+        let shape = target_shape(&found)
+            .and_then(|shape| shape.within(hops))
+            .map_err(|()| Missing)?;
         let mut channels = shape.channels;
         for next in shape.next {
             for c in self.one_by_one(&next, hops - 1)? {
@@ -138,12 +143,12 @@ impl Sqlite {
 
 impl ReferenceDb for Sqlite {
     async fn by_ids(&self, ids: &[String]) -> Result<Vec<TargetRow>, ()> {
-        self.tick()?;
+        self.tick().map_err(|_| ())?;
         let ids = serde_json::to_string(ids).unwrap();
         Ok(self.rows(TARGETS_BY_IDS_SQL, &[&ids]))
     }
     async fn sealed(&self, originals: &[String]) -> Result<Vec<TargetRow>, ()> {
-        self.tick()?;
+        self.tick().map_err(|_| ())?;
         let ids = serde_json::to_string(originals).unwrap();
         let cap = (MAX_REFERENCE_TARGETS + 1) as i64;
         Ok(self.rows(SEALED_TARGETS_SQL, &[&ids, &"[]", &cap]))
@@ -162,13 +167,14 @@ fn reaction(target: &str) -> NostrEvent {
     }
 }
 
-fn answers(db: &Sqlite, ids: &[String]) -> HashMap<String, Result<Vec<String>, ()>> {
+fn answers(db: &Sqlite, ids: &[String]) -> HashMap<String, Placement> {
     block_on(resolve_batch(db, ids, NOTHING))
         .into_iter()
         .map(|(id, r)| {
             let answer = match r {
                 Resolution::Direct(c) => Ok(c),
-                Resolution::Missing => Err(()),
+                Resolution::Missing => Err(Missing),
+                Resolution::Unavailable => Err(Unavailable),
                 Resolution::Settled(a) => a,
             };
             (id, answer)
@@ -177,7 +183,7 @@ fn answers(db: &Sqlite, ids: &[String]) -> HashMap<String, Result<Vec<String>, (
 }
 
 /// Sort the channels: their order never decides anything.
-fn sorted(r: Result<Vec<String>, ()>) -> Result<Vec<String>, ()> {
+fn sorted(r: Placement) -> Placement {
     r.map(|mut c| {
         c.sort();
         c
@@ -335,7 +341,7 @@ fn two_hops_cost_at_most_four_statements() {
     assert_eq!(db.statements.get(), 4);
     assert_eq!(got["c7"], Ok(vec!["chan".into()]));
     assert_eq!(got["d7"], Ok(vec!["chan".into()]));
-    assert_eq!(got["lost7"], Err(()));
+    assert_eq!(got["lost7"], Err(Missing));
 }
 
 #[test]
@@ -356,7 +362,7 @@ fn a_failed_statement_leaves_its_ids_to_the_per_event_path() {
     db.fail_at.set(Some(2));
     let got = answers(&db, &ids);
     assert_eq!(got.get("comment"), None);
-    assert_eq!(got["gone"], Err(()));
+    assert_eq!(got["gone"], Err(Missing));
 }
 
 #[test]
@@ -420,22 +426,45 @@ fn the_memos_never_answer_more_than_was_found() {
     memos.remember("post", Resolution::Direct(vec!["chan".into()]), 100);
     memos.remember("gone", Resolution::Missing, 100);
     memos.remember("comment", Resolution::Settled(placed()), 100);
-    memos.remember("split", Resolution::Settled(Err(())), 100);
+    memos.remember("split", Resolution::Settled(Err(Missing)), 100);
     for hops in [0, 1] {
         assert_eq!(memos.get("post", hops, 101), Some(placed()));
-        assert_eq!(memos.get("gone", hops, 101), Some(Err(())), "refused");
+        assert_eq!(memos.get("gone", hops, 101), Some(Err(Missing)), "refused");
         assert_eq!(memos.get("never-seen", hops, 101), None);
     }
     // An answer that took a hop is for callers that have one.
     assert_eq!(memos.get("comment", 1, 101), Some(placed()));
     assert_eq!(memos.get("comment", 0, 101), None);
-    assert_eq!(memos.get("split", 1, 101), Some(Err(())), "stays refused");
+    assert_eq!(
+        memos.get("split", 1, 101),
+        Some(Err(Missing)),
+        "stays refused"
+    );
     assert_eq!(memos.get("split", 0, 101), None);
     // Only what is placed by its own tags is kept for long.
     assert_eq!(memos.get("post", 1, 110), Some(placed()));
     for id in ["gone", "comment", "split"] {
         assert_eq!(memos.get(id, 1, 110), None, "{id}");
     }
+}
+
+/// A lookup that failed is remembered as that, not as "not stored": the two
+/// refusals differ, and only the first says to try again.
+#[test]
+fn the_memos_keep_a_failed_lookup_apart_from_an_absent_post() {
+    let memos = TargetMemos::new(60, 5);
+    memos.remember("failed", Resolution::Unavailable, 100);
+    for hops in [0, 1] {
+        assert_eq!(memos.get("failed", hops, 101), Some(Err(Unavailable)));
+    }
+    assert_eq!(memos.get("failed", 1, 110), None, "asked again soon");
+
+    // A comment whose own target failed is not settled as unplaceable.
+    let db = Sqlite::new();
+    db.put("comment", "member", 1111, &[&["E", "failed"]]);
+    let known = |id: &str| memos.get(id, 0, 101);
+    let got = block_on(resolve_batch(&db, &["comment".to_string()], &known));
+    assert_eq!(got, vec![]);
 }
 
 #[test]
@@ -457,6 +486,80 @@ fn a_caller_without_hops_is_refused_a_reference_to_a_reference() {
     assert!(onward.within(1).is_ok());
 }
 
+/// A reaction, comment or report is judged by every post it names, whoever
+/// writes it: a readable comment is refused when any of them is encrypted, and
+/// all three when any is unknown or there are too many.
+#[test]
+fn every_post_named_counts_whoever_writes() {
+    const UNKNOWN: Option<&str> = Some("blocked: referenced event unknown");
+    const READABLE: Option<&str> = Some("blocked: encrypted zone requires zone-key ciphertext");
+    let db = Sqlite::new();
+    db.envelope("envelope", "admin", "sealed", "locked");
+    let open: Vec<String> = (0..MAX_REFERENCE_TARGETS)
+        .map(|i| format!("open-{i}"))
+        .collect();
+    for id in &open {
+        db.post(id, "public");
+    }
+    let scope = |named: &[&str]| {
+        let targets: Vec<String> = named.iter().map(|id| id.to_string()).collect();
+        block_on(scope_of_targets(
+            &targets,
+            async |id: &str| db.one_by_one(id, 1),
+            async |channel: &str| Ok::<_, ()>((channel == "locked").then(|| "zone2".to_string())),
+        ))
+    };
+    // `comment`: the answer to a readable comment; `other`: to a reaction or a
+    // report. The writer may read and write the zone.
+    let check = |named: &[&str], comment: Option<&str>, other: Option<&str>| {
+        for is_admin in [true, false] {
+            for (kind, want) in [(1111, comment), (7, other), (1984, other)] {
+                let got = reference_write_rejection(
+                    &scope(named),
+                    kind,
+                    is_admin,
+                    |_| true,
+                    |_| true,
+                    |zone| zone == "zone2",
+                    |_| false,
+                );
+                assert_eq!(got, want, "{named:?}, kind {kind}, admin {is_admin}");
+            }
+        }
+    };
+    let open: Vec<&str> = open.iter().map(String::as_str).collect();
+
+    check(&["open-0"], None, None);
+    check(&["sealed"], READABLE, None);
+    check(&["open-0", "sealed"], READABLE, None);
+    check(&["sealed", "open-0"], READABLE, None);
+    for named in [&["gone"][..], &["gone", "sealed"], &["sealed", "gone"]] {
+        check(named, UNKNOWN, UNKNOWN);
+    }
+    // As many as may be named, then one more; the encrypted one last or first.
+    check(&open, None, None);
+    let last = [&open[1..], &["sealed"]].concat();
+    let first = [&["sealed"], &open[1..]].concat();
+    for named in [&last, &first] {
+        assert_eq!(named.len(), MAX_REFERENCE_TARGETS);
+        check(named, READABLE, None);
+    }
+    let last = [&open[..], &["sealed"]].concat();
+    let first = [&["sealed"], &open[..]].concat();
+    let all_open = [&open[..], &["public"]].concat();
+    for named in [&last, &first, &all_open] {
+        assert_eq!(named.len(), MAX_REFERENCE_TARGETS + 1);
+        check(named, UNKNOWN, UNKNOWN);
+    }
+
+    // A failed lookup is never taken for an unknown post, whatever its place:
+    // "gone" takes two statements, and the third is the next post's.
+    for (named, fail_at) in [(["sealed", "gone"], 1), (["gone", "sealed"], 2)] {
+        db.fail_at.set(Some(fail_at));
+        assert_eq!(scope(&named), RefScope::Unavailable, "{named:?}");
+    }
+}
+
 /// An envelope whose `sealed` tag has no epoch number places nothing, in the
 /// batch as one at a time.
 #[test]
@@ -474,7 +577,7 @@ fn a_malformed_sealed_tag_places_nothing() {
             ],
         );
         let ids = ["original".to_string()];
-        assert_eq!(answers(&db, &ids)["original"], Err(()), "{epoch:?}");
-        assert_eq!(db.one_by_one("original", 1), Err(()), "{epoch:?}");
+        assert_eq!(answers(&db, &ids)["original"], Err(Missing), "{epoch:?}");
+        assert_eq!(db.one_by_one("original", 1), Err(Missing), "{epoch:?}");
     }
 }

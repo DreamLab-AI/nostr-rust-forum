@@ -1035,3 +1035,110 @@ fn a_move_without_an_approval_is_refused_while_the_gate_enforces() {
 fn a_move_without_an_approval_is_stored_while_the_gate_warns() {
     moves_without_an_approval(false);
 }
+
+/// The original id of the encrypted post the script stored.
+fn sealed_original() -> String {
+    std::env::var("RELAY_SEALED_ORIGINAL").unwrap()
+}
+
+/// A readable reaction, comment or report on each of `targets`.
+fn about(who: &Identity, kind: u64, targets: &[&str]) -> NostrEvent {
+    let author = "a".repeat(64);
+    let mut tags: Vec<[&str; 2]> = targets.iter().map(|id| ["e", *id]).collect();
+    tags.push(["p", &author]);
+    let tags: Vec<&[&str]> = tags.iter().map(|t| &t[..]).collect();
+    signed(who, kind, now_secs(), &tags, "+")
+}
+
+/// The script dropped the indexes the encrypted-post lookups name. Whoever
+/// deletes, reacts, comments or reports is told to try again, admins included:
+/// an accepted deletion would leave the encrypted copy behind, and an accepted
+/// comment would be readable text about an encrypted post.
+#[test]
+#[ignore = "needs a local relay: scripts/tests/relay-handlers-local-relay.sh"]
+fn what_needs_an_encrypted_post_is_refused_while_an_index_is_missing() {
+    let url = local_relay();
+    let admin = Identity::from_env("RELAY_ADMIN_SK").unwrap();
+    let writer = Identity::from_env("RELAY_WRITER_SK").unwrap();
+    let original = sealed_original();
+    on_one_thread(async {
+        for who in [&admin, &writer] {
+            let mut session = RelaySession::connect(&url, who).await.unwrap();
+            let deletion = signed(who, 5, now_secs(), &[&["e", &original]], "");
+            let answer = session.publish(&deletion, who).await.unwrap();
+            refused(&answer, "could not check deletion targets, try again");
+            // Twice: the second answer comes from the relay's memo.
+            for kind in [7, 1111, 1984, 7, 1111, 1984] {
+                let answer = session.publish(&about(who, kind, &[&original]), who).await;
+                let why = "could not check the referenced event, try again";
+                refused(&answer.unwrap(), why);
+            }
+        }
+    });
+}
+
+/// A reaction, comment or report is judged by every post it names, whoever
+/// writes it. The script stored the encrypted post, and nine readable ones in a
+/// channel of no zone.
+#[test]
+#[ignore = "needs a local relay: scripts/tests/relay-handlers-local-relay.sh"]
+fn every_post_named_counts_whoever_writes() {
+    let url = local_relay();
+    let admin = Identity::from_env("RELAY_ADMIN_SK").unwrap();
+    let writer = Identity::from_env("RELAY_WRITER_SK").unwrap();
+    let sealed = sealed_original();
+    let open: Vec<String> = (1..=9).map(|i| format!("{i:x}d").repeat(32)).collect();
+    let open: Vec<&str> = open.iter().map(String::as_str).collect();
+    let gone = "0f".repeat(32);
+    let unknown = "referenced event unknown";
+    let readable = "encrypted zone requires zone-key ciphertext";
+    on_one_thread(async {
+        for who in [&admin, &writer] {
+            let mut session = RelaySession::connect(&url, who).await.unwrap();
+            for named in [
+                vec![&gone, sealed.as_str()],
+                vec![&sealed, gone.as_str()],
+                [&open[..8], &[&sealed]].concat(),
+                [&[sealed.as_str()], &open[..8]].concat(),
+                open.clone(),
+                vec![&gone],
+            ] {
+                for kind in [7, 1111, 1984] {
+                    let answer = session.publish(&about(who, kind, &named), who).await;
+                    refused(&answer.unwrap(), unknown);
+                }
+            }
+            for named in [
+                vec![open[0], &sealed],
+                vec![&sealed, open[0]],
+                [&open[..7], &[&sealed]].concat(),
+            ] {
+                let answer = session.publish(&about(who, 1111, &named), who).await;
+                refused(&answer.unwrap(), readable);
+            }
+            let answer = session.publish(&about(who, 1111, &open[..8]), who).await;
+            accepted(&answer.unwrap());
+        }
+    });
+}
+
+/// With the indexes back the encrypted post is found: an admin's readable
+/// comment on it is refused for what it is, a reaction is accepted, and so is
+/// the deletion; the script then looks for the encrypted copy.
+#[test]
+#[ignore = "needs a local relay: scripts/tests/relay-handlers-local-relay.sh"]
+fn a_moderators_deletion_of_an_encrypted_post_is_accepted() {
+    let url = local_relay();
+    let admin = Identity::from_env("RELAY_ADMIN_SK").unwrap();
+    let original = sealed_original();
+    on_one_thread(async {
+        let mut session = RelaySession::connect(&url, &admin).await.unwrap();
+        let comment = about(&admin, 1111, &[&original]);
+        let answer = session.publish(&comment, &admin).await.unwrap();
+        refused(&answer, "encrypted zone requires zone-key ciphertext");
+        let reaction = about(&admin, 7, &[&original]);
+        accepted(&session.publish(&reaction, &admin).await.unwrap());
+        let deletion = signed(&admin, 5, now_secs(), &[&["e", &original]], "");
+        accepted(&session.publish(&deletion, &admin).await.unwrap());
+    });
+}

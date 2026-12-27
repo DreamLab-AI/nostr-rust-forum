@@ -747,7 +747,7 @@ pub(crate) mod tests {
             .find("None => self.save_event(&event, treatment).await,")
             .expect("the save");
         let process = src
-            .find("self.process_deletion(&event, can_delete_any).await;")
+            .find("self.process_deletion(&event, can_delete_any, &sealed_copies)")
             .expect("the deletion");
         assert!(member_block_end < gate && gate < save && save < process);
     }
