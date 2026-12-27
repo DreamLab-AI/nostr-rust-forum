@@ -366,23 +366,30 @@ never archive text.
 - Reading the relay is the other cost. Paging is 1,000 events per REQ, so
   the first full read of the relay's sealed envelopes takes longest.
 
-## Planned with the next index rebuild
+## Changing the model library
 
-Move `candle-core` and `candle-nn` from 0.9 to 0.11.1 or later (recorded
-2026-12-22, not done). It brings `zip` 9.1.3 or later and so clears the five
-Dependabot alerts on `zip` 7.4.0. It may also change the vectors the model
-gives, and vectors from two versions must not share an index. So, in one change:
+Vectors from two versions of `candle-core` may differ, and an index must not mix
+vectors that do not compare. So measure before a move to another version: embed
+the same texts with both, and compare the vectors and the order of the results.
 
-0. For this and any other index build, use a release that checks the model file
-   against its pinned SHA-256: 1.0.0-beta.26 or later.
-1. Embed a fixed set of texts with the old version and keep the vectors.
-2. Bump, embed the same texts, and compare. Write the difference down.
-3. Make the Q8 file again (`model-q8`), build the whole index again from the
-   relay, and publish both, so the clients load the new pair together.
-4. Drop the `zip` entries from `deny.toml`, `scripts/security-audit.sh` and
-   `docs/security/advisory-exceptions.md`.
+**0.9.2 to 0.11.1, measured 2026-12-27: no rebuild needed.** 600 passages from
+this repository's documents and 100 queries, on one x86-64 machine:
 
-Until then the archive parser sees only the pinned checkpoint file.
+| Compared | Result |
+|---|---|
+| Q8 file written by `model-q8` | same bytes (SHA-256 `75dc3005...`, the file the site pins) |
+| Query vectors, browser build with `simd128` | same bits |
+| Index vectors, FP32 | at most 2.7e-7 apart per number; 1 - cosine at most 5.5e-13 |
+| Top 10, for old index with new browser, new index with old browser, and both new | same order for 100 of 100 queries |
+
+For scale, the FP32 and Q8 models that search already compares with each other
+are up to 5.7e-3 apart per number. The Q8 model run natively moved by up to
+3.6e-3; nothing in production runs it that way. Not measured: another processor
+type, and real posts.
+
+If a later version does change the order of results, make the Q8 file again
+(`model-q8`), build the whole index again from the relay, and publish both
+together.
 
 ## Not tested against real infrastructure
 
