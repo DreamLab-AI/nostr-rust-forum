@@ -13,7 +13,8 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
     the root's.
   - Where a pod has no rule at its root, or only one that cannot be read in the older key-value store, the owner may put one
     there. An older rule that can be read stays in force.
-  - The rule at a pod's root is not deleted, by anybody: `405`. Another is put over it.
+  - A pod's root and the rule there are not deleted, by anybody: `405`. Another rule is put over the old one. Both name the
+    methods they take in `Allow`, and what they take in `Accept-Post` or `Accept-Put`.
   - Nobody else may do any of this, and until then every read and every other write is refused, the owner's too.
   - A rule that can be read stands, also one that leaves the owner out. The new rule must leave the owner in control, as always.
   - A repair goes over what it was let through for. If that has changed meanwhile the answer is `409`.

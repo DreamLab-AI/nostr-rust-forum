@@ -74,19 +74,24 @@ The pod Worker now consumes Solid's `classify_policy_read` contract for every R2
 ## Note, 2026-12-27: the owner puts right a rule that cannot be read or is missing
 
 A stored rule that is broken, too large or refused by the parser still denies everybody, and so does a pod without any rule. One
-way out is open, to the pod's owner alone: the key the pod is named for, proven by the request's signature and by nothing a
+way out is open, a local extension that neither the Solid Protocol nor Web Access Control describes, to the pod's owner alone: the key the pod is named for, proven by the request's signature and by nothing a
 stored rule says. Every other request, a `GET` of the rule included, stays refused until a rule that can be read is there.
 
 - **Over a rule that cannot be read** the owner may `PUT` one, and may `DELETE` it anywhere but at the root.
 - **At a root without a rule** the owner may `PUT` one, if the pod holds anything. A key without a pod is provisioned.
 - **The older key-value store** holds one rule for a whole pod, in force only where the bucket has none. One that can be read
   governs, whatever it says. One that cannot is as good as none: the owner puts a rule at the root, which then decides.
-- **The rule at the root is not deleted**, by anybody and whatever it says: `405`, with an `Allow` header without `DELETE`, as the
-  Solid Protocol asks for the root container's ACL resource. Without it nobody has access, the owner included.
+- **The root container and the rule there are not deleted**, by anybody and whatever the rule says: `405`, as the Solid Protocol
+  asks. Without the rule nobody has access, the owner included. Both name the methods they take in `Allow`, and what they take in
+  `Accept-Post` (the container) and `Accept-Put` (the rule), on `GET`, `HEAD` and `OPTIONS`; `DELETE` is not among them.
 - **A rule that can be read is never passed over**, not even one that leaves the owner out. The worker stores no such rule from a
   request, so one can only be older than that check or put there by an operator. An operator repairs it.
-- **What cannot be read** is what the shared resolver calls invalid, and JSON that its parser refused and whose second reading,
-  as Turtle, found no rule. A Turtle rule can be read. `{}` can be read too: it lets nobody in.
+- **An operator who shuts an owner out** of a pod must look at the folders' rules too: the nearest rule decides, and the owner may
+  repair one that cannot be read.
+- **What cannot be read** is what the shared resolver calls invalid, and text in which it finds nothing granted to anybody and
+  which is neither JSON that its parser accepts nor Turtle that a strict parser accepts, such as good JSON behind a byte-order
+  mark. Broken text of which a rule is in force all the same stands: an operator repairs it. A Turtle rule can
+  be read. So can `{}`, and Turtle without a rule: they let nobody in.
 - **The new rule** meets the conditions of any other: JSON-LD within the cap, with `Control` for the owner.
 - **Races.** The new rule is written only over the version that was judged, or only if there still is none; otherwise the answer
   is `409`. R2 has no conditional delete. Whatever a request can have stored meanwhile leaves the owner in control, so the owner

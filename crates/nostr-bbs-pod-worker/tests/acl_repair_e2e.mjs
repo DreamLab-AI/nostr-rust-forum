@@ -91,11 +91,14 @@ async function ask(who, method, path, body, between = {}) {
     headers["Content-Length"] = `${Buffer.byteLength(body)}`;
   }
   const resp = await mf.dispatchFetch(url, { method, headers, body });
-  allow = resp.headers.get("Allow");
+  told = ["Allow", "Accept-Put", "Accept-Post"].map((name) => resp.headers.get(name));
   await resp.arrayBuffer();
   return resp.status;
 }
-let allow;
+/** What the last answer says of the methods its target takes. */
+let told;
+const ROOT = ["GET, HEAD, OPTIONS, POST", null, "*/*"];
+const ROOT_RULE = ["GET, HEAD, OPTIONS, PUT", "application/ld+json", null];
 
 const READ = "acl:Read";
 const ALL = [READ, "acl:Write", "acl:Control"];
@@ -112,6 +115,10 @@ const rule = (...grants) =>
       "acl:mode": modes.map((mode) => ({ "@id": mode })),
     })),
   });
+const prefix = "@prefix acl: <http://www.w3.org/ns/auth/acl#> .";
+const turtle = ({ key }) =>
+  `${prefix}\n<#x> a acl:Authorization ; acl:agent <did:nostr:${key}> ;\n` +
+  "acl:accessTo <./> ; acl:default <./> ; acl:mode acl:Read, acl:Control .";
 const good = rule([owner, ALL]);
 const shared = rule([owner, ALL], [delegate, ALL]);
 const withoutOwner = rule([delegate, ALL]);
@@ -121,6 +128,22 @@ const unreadable = {
   "cut short": good.slice(0, 200),
   "refused by the parser": good.replace('"./"', '"https://ACL-BASE.INVALID/box/"'),
   "too large": good + " ".repeat(64 * 1024),
+  // Text that names the term and is neither JSON nor Turtle.
+  "JSON behind a byte-order mark": "\ufeff" + good,
+  "text before the JSON": "// acl:Authorization\n" + good,
+  "an HTML page": "<!doctype html><p>acl:Authorization</p>",
+  "broken Turtle": `${prefix}\nacl:Authorization`,
+  "Turtle cut short": turtle(owner).slice(0, 90),
+};
+/** Rules that can be read and leave the owner out. */
+const standing = {
+  "another's": withoutOwner,
+  "the owner may only read": rule([owner, [READ]]),
+  "an empty graph": '{"@graph":[]}',
+  "an empty document": "{}",
+  "another's, in Turtle": turtle(delegate),
+  "the same behind a byte-order mark": "\ufeff" + turtle(delegate),
+  "Turtle without a rule": `${prefix}\n# acl:Authorization\n<#x> a <./other> .`,
 };
 
 const relay = await mf.getD1Database("RELAY_DB");
@@ -215,10 +238,10 @@ try {
         });
     }
     await test(`${place}: a rule that can be read and leaves the owner out stands`, async () => {
-      for (const body of [withoutOwner, rule([owner, [READ]]), '{"@graph":[]}', "{}"]) {
+      for (const [what, body] of Object.entries(standing)) {
         await reset(body);
-        same(await ask(owner, "PUT", acl, good), 403);
-        same(await ask(owner, "DELETE", acl), path ? 403 : 405);
+        same(await ask(owner, "PUT", acl, good), 403, what);
+        same(await ask(owner, "DELETE", acl), path ? 403 : 405, what);
         same(await stored(acl), body);
       }
     });
@@ -266,9 +289,34 @@ try {
       else await put("/.acl", body);
       for (const [name, who] of Object.entries({ owner, ...others })) {
         same(await ask(who, "DELETE", "/.acl"), 405, name);
-        same(allow, "GET, HEAD, PUT");
+        same(told, ROOT_RULE);
       }
       same(await stored("/.acl"), body ?? undefined);
+    }
+  });
+
+  await test("the root itself is deleted by nobody", async () => {
+    await put("/.acl", shared);
+    const marker = await stored("/");
+    for (const [name, who] of Object.entries({ owner, ...others })) {
+      same(await ask(who, "DELETE", "/"), 405, name);
+      same(told, ROOT);
+    }
+    same([await stored("/"), await stored("/.acl"), await stored("/box/a.txt")], [marker, shared, "hi"]);
+    same(marker === undefined, false);
+    same(await ask(owner, "PUT", "/", "x"), 405);
+    same(told, ROOT);
+  });
+  await test("the root and its rule say which methods they take", async () => {
+    await put("/.acl", good);
+    for (const [path, says] of [["/", ROOT], ["/.acl", ROOT_RULE]]) {
+      for (const [method, status] of [["GET", 200], ["HEAD", 200], ["OPTIONS", 204]]) {
+        same(await ask(method === "OPTIONS" ? null : owner, method, path), status);
+        same(told, says, `${method} ${path}`);
+      }
+      // Nothing to whoever is refused.
+      same(await ask(member, "GET", path), 403);
+      same(told, [null, null, null]);
     }
   });
 
@@ -330,7 +378,7 @@ try {
     });
   }
   await test("the root, an older rule that can be read governs", async () => {
-    for (const old of [withoutOwner, rule([owner, [READ]]), "{}"]) {
+    for (const old of Object.values(standing)) {
       await without(old);
       same(await ask(owner, "PUT", "/.acl", good), 403);
       same(await stored("/.acl"), undefined);
