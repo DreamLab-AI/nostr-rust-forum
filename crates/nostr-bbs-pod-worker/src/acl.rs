@@ -245,6 +245,31 @@ pub fn owner_may_repair(
         && cannot_be_read(&format!("pods/{owner}{acl_path}"), stored)
 }
 
+/// The rule at a pod's root.
+pub const ROOT_ACL: &str = "/.acl";
+
+/// Where the older key-value store keeps a pod's rule: in force only where no rule is
+/// stored in the bucket ([`find_effective_acl`]).
+pub fn old_rule_key(owner: &str) -> String {
+    format!("acl:{owner}")
+}
+
+/// Whether the owner of a pod may put a rule at its root, without `acl:Control`,
+/// where none is stored in the bucket: nobody has access to such a pod.
+///
+/// `old` is the older store's entry. One that can be read governs, whatever it says
+/// of the owner; one that cannot be read is as good as none. `has_pod`: something is
+/// stored for the key. A key without a pod is provisioned.
+pub fn owner_may_start_over(
+    owner: &str,
+    requester: Option<&str>,
+    old: Option<&str>,
+    has_pod: bool,
+) -> bool {
+    let unread = |rule: &str| cannot_be_read(&old_rule_key(owner), rule.as_bytes());
+    requester == Some(owner) && has_pod && old.is_none_or(unread)
+}
+
 /// Whether [`find_effective_acl`] gets nothing out of the rule `stored` at `key`,
 /// because it is broken or refused: no document, or, for JSON that its own parser
 /// refused, a document without a rule from the second attempt, as Turtle.
@@ -460,7 +485,7 @@ pub async fn find_effective_acl(
     // (2) KV miss-fallback ONLY: a legacy pod-level ACL. Reached solely when
     // the R2 walk resolved nothing, so it can never shadow a more-specific R2
     // sidecar (and therefore can never mask a delegation grant).
-    let kv_key = format!("acl:{owner_pubkey}");
+    let kv_key = old_rule_key(owner_pubkey);
     match kv.get(&kv_key).text().await {
         Ok(Some(text)) => settled_document(classify_kit_policy(
             &kv_key,
@@ -1934,5 +1959,32 @@ mod tests {
             "/box/sub/",
             b"{nope"
         ));
+    }
+
+    /// A pod without a rule at its root is its owner's to give one, unless the older
+    /// store has one that can be read.
+    #[test]
+    fn the_owner_starts_over_where_there_is_no_rule() {
+        let owner = "a".repeat(64);
+        let other = "b".repeat(64);
+        let may = |who: Option<&str>, old: Option<&str>, has_pod: bool| {
+            owner_may_start_over(&owner, who, old, has_pod)
+        };
+        let grant = |key: &str| {
+            let agent = format!("did:nostr:{key}");
+            let doc = build_delegation_acl(&agent, &agent, "/", &[AccessMode::Read]);
+            serde_json::to_string(&doc).unwrap()
+        };
+        let (own, others) = (grant(&owner), grant(&other));
+        for old in [None, Some("{nope"), Some(""), Some(&own[..200])] {
+            assert!(may(Some(&owner), old, true), "{old:?}");
+            assert!(!may(Some(&owner), old, false), "{old:?}");
+            for who in [None, Some(other.as_str())] {
+                assert!(!may(who, old, true), "{who:?} {old:?}");
+            }
+        }
+        for old in [own.as_str(), others.as_str(), "{}"] {
+            assert!(!may(Some(&owner), Some(old), true), "{old}");
+        }
     }
 }

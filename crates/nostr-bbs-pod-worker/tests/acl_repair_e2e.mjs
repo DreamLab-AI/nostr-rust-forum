@@ -91,9 +91,11 @@ async function ask(who, method, path, body, between = {}) {
     headers["Content-Length"] = `${Buffer.byteLength(body)}`;
   }
   const resp = await mf.dispatchFetch(url, { method, headers, body });
+  allow = resp.headers.get("Allow");
   await resp.arrayBuffer();
   return resp.status;
 }
+let allow;
 
 const READ = "acl:Read";
 const ALL = [READ, "acl:Write", "acl:Control"];
@@ -123,6 +125,8 @@ const unreadable = {
 
 const relay = await mf.getD1Database("RELAY_DB");
 const bucket = await mf.getR2Bucket("PODS");
+// The older store: one rule for a whole pod, in force where the bucket has none.
+const older = await mf.getKVNamespace("POD_META");
 const put = (path, body) => bucket.put(`pods/${owner.key}${path}`, body);
 const stored = async (path) => (await bucket.get(`pods/${owner.key}${path}`))?.text();
 
@@ -169,7 +173,7 @@ try {
           const no = who ? 403 : 401;
           for (const replacement of [good, shared, withoutOwner])
             same(await ask(who, "PUT", acl, replacement), no, `${name} PUT`);
-          same(await ask(who, "DELETE", acl), no, `${name} DELETE`);
+          same(await ask(who, "DELETE", acl), path ? no : 405, `${name} DELETE`);
           same(await ask(who, "GET", acl), no, `${name} GET`);
           same(await ask(who, "GET", file), no, `${name} GET file`);
         }
@@ -200,20 +204,21 @@ try {
         same(await ask(delegate, "GET", file), 200);
         same(await ask(member, "GET", file), 403);
       });
-      await test(`${place}, ${cause}: the owner deletes it`, async () => {
-        await reset(body);
-        same(await ask(owner, "DELETE", acl), 200);
-        same(await stored(acl), undefined);
-        // A folder is under the root's rule again. Without any rule nobody is let in.
-        same(await ask(owner, "GET", file), path ? 200 : 403);
-        same(await ask(owner, "PUT", acl, good), path ? 201 : 403);
-      });
+      if (path)
+        await test(`${place}, ${cause}: the owner deletes it`, async () => {
+          await reset(body);
+          same(await ask(owner, "DELETE", acl), 200);
+          same(await stored(acl), undefined);
+          // The folder is under the root's rule again.
+          same(await ask(owner, "GET", file), 200);
+          same(await ask(owner, "PUT", acl, good), 201);
+        });
     }
     await test(`${place}: a rule that can be read and leaves the owner out stands`, async () => {
       for (const body of [withoutOwner, rule([owner, [READ]]), '{"@graph":[]}', "{}"]) {
         await reset(body);
         same(await ask(owner, "PUT", acl, good), 403);
-        same(await ask(owner, "DELETE", acl), 403);
+        same(await ask(owner, "DELETE", acl), path ? 403 : 405);
         same(await stored(acl), body);
       }
     });
@@ -233,6 +238,7 @@ try {
       const both = await Promise.all([good, shared].map((body) => ask(owner, "PUT", acl, body)));
       same(both.includes(201) && both.every((status) => [201, 409].includes(status)), true, `${both}`);
       same([good, shared].includes(await stored(acl)), true);
+      if (!path) return;
       // A deletion after another repair deletes a rule its owner controls.
       await reset("{nope");
       same(await ask(owner, "DELETE", acl, undefined, between("delete", shared)), 200);
@@ -252,6 +258,103 @@ try {
       same(await stored(acl), shared);
     });
   }
+
+  await test("the root: its rule is deleted by nobody, whatever it is", async () => {
+    await bucket.delete(`pods/${owner.key}/box/.acl`);
+    for (const body of [good, shared, withoutOwner, "{}", ...Object.values(unreadable), null]) {
+      if (body === null) await bucket.delete(`pods/${owner.key}/.acl`);
+      else await put("/.acl", body);
+      for (const [name, who] of Object.entries({ owner, ...others })) {
+        same(await ask(who, "DELETE", "/.acl"), 405, name);
+        same(allow, "GET, HEAD, PUT");
+      }
+      same(await stored("/.acl"), body ?? undefined);
+    }
+  });
+
+  // No rule in the bucket, and in the older store none, or one nobody can read.
+  const entry = `acl:${owner.key}`;
+  const without = async (old, folder = null) => {
+    await bucket.delete(`pods/${owner.key}/.acl`);
+    await bucket.delete(`pods/${owner.key}/box/.acl`);
+    if (folder !== null) await put("/box/.acl", folder);
+    if (old === null) await older.delete(entry);
+    else await older.put(entry, old);
+  };
+  const file = "/box/a.txt";
+  for (const [cause, old] of Object.entries({ "no rule at all": null, ...unreadable })) {
+    const name = old === null ? cause : `only an older rule, ${cause}`;
+    await test(`the root, ${name}: the owner puts one there, and nobody else`, async () => {
+      await without(old);
+      for (const [other, who] of Object.entries(others)) {
+        const no = who ? 403 : 401;
+        for (const body of [good, shared, withoutOwner])
+          same(await ask(who, "PUT", "/.acl", body), no, `${other} PUT`);
+        same(await ask(who, "GET", "/.acl"), no, other);
+        same(await ask(who, "GET", file), no, other);
+      }
+      for (const [method, target, sent] of [
+        ["GET", "/.acl"],
+        ["GET", file],
+        ["PUT", file, "new"],
+        ["DELETE", file],
+        ["PUT", "/box/.acl", good],
+        ["DELETE", "/box/.acl"],
+        ["PUT", "/box.acl", good],
+      ])
+        same(await ask(owner, method, target, sent), 403, `${method} ${target}`);
+      for (const bad of [...Object.values(unreadable), withoutOwner, "{}"])
+        same([413, 422].includes(await ask(owner, "PUT", "/.acl", bad)), true, bad.slice(0, 40));
+      same(await stored("/.acl"), undefined);
+      same(await older.get(entry), old);
+
+      same(await ask(owner, "PUT", "/.acl", shared), 201);
+      same(await stored("/.acl"), shared);
+      same(await ask(owner, "GET", file), 200);
+      same(await ask(delegate, "GET", file), 200);
+      same(await ask(member, "GET", file), 403);
+      // The older entry stays, and has no say any more.
+      same(await older.get(entry), old);
+    });
+    await test(`the root, ${name}: a rule that is there first stands`, async () => {
+      const between = (body) => ({ "x-between-at": "put", "x-between": body });
+      for (const first of [shared, withoutOwner]) {
+        await without(old);
+        same(await ask(owner, "PUT", "/.acl", good, between(first)), 409);
+        same(await stored("/.acl"), first);
+      }
+      await without(old);
+      const both = await Promise.all([good, shared].map((body) => ask(owner, "PUT", "/.acl", body)));
+      same(both.includes(201) && both.every((status) => [201, 409].includes(status)), true, `${both}`);
+      same([good, shared].includes(await stored("/.acl")), true);
+    });
+  }
+  await test("the root, an older rule that can be read governs", async () => {
+    for (const old of [withoutOwner, rule([owner, [READ]]), "{}"]) {
+      await without(old);
+      same(await ask(owner, "PUT", "/.acl", good), 403);
+      same(await stored("/.acl"), undefined);
+    }
+    // The owner has Control under this one.
+    await without(good);
+    same(await ask(owner, "GET", file), 200);
+    same(await ask(owner, "PUT", "/.acl", shared), 201);
+  });
+  await test("a folder's rule deleted where the root has none: the owner still has a way back", async () => {
+    await without(null, "{nope");
+    same(await ask(owner, "DELETE", "/box/.acl"), 200);
+    same(await ask(owner, "GET", file), 403);
+    same(await ask(owner, "PUT", "/.acl", good), 201);
+    same(await ask(owner, "GET", file), 200);
+  });
+  await test("a key without a pod is provisioned, not repaired", async () => {
+    await without(null);
+    for (const { key } of (await bucket.list({ prefix: `pods/${owner.key}/` })).objects) await bucket.delete(key);
+    same(await ask(owner, "PUT", "/.acl", good), 403);
+    same(await stored("/.acl"), undefined);
+    same(await ask(owner, "POST", "/.provision"), 201);
+    same(await ask(owner, "GET", "/.acl"), 200);
+  });
 } finally {
   await mf.dispose();
 }

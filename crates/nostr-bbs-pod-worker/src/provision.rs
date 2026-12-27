@@ -405,14 +405,7 @@ impl PodStore for CfStore<'_> {
     }
 
     async fn prefix_is_empty(&self, owner_pubkey: &str) -> Result<bool> {
-        let page = self
-            .bucket
-            .list()
-            .prefix(format!("pods/{owner_pubkey}/"))
-            .limit(1)
-            .execute()
-            .await?;
-        Ok(page.objects().is_empty())
+        nothing_stored(self.bucket, owner_pubkey).await
     }
 
     async fn propose_layout(&self, owner_pubkey: &str, layout: Layout) -> Result<()> {
@@ -485,6 +478,13 @@ pub async fn provision_pod(
 /// The WebID of a pod under its recorded layout.
 pub fn webid_of(pod_base: &str, owner_pubkey: &str, layout: Layout) -> String {
     webid_for(pod_base, owner_pubkey, layout)
+}
+
+/// Whether no object is stored under `pods/<owner>/`.
+pub(crate) async fn nothing_stored(bucket: &Bucket, owner_pubkey: &str) -> Result<bool> {
+    let prefix = format!("pods/{owner_pubkey}/");
+    let page = bucket.list().prefix(prefix).limit(1).execute().await?;
+    Ok(page.objects().is_empty())
 }
 
 /// Check if a pod exists (has a root container).
