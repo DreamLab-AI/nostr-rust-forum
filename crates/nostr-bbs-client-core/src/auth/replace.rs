@@ -573,6 +573,45 @@ mod tests {
     }
 
     #[test]
+    fn a_locked_account_is_not_the_member_on_the_page() {
+        Owner::new().with(|| {
+            empty_device();
+            let auth = page();
+            let seen = || {
+                (
+                    auth.member().get_untracked(),
+                    auth.is_locked().get_untracked(),
+                )
+            };
+            assert_eq!(seen(), (None, false));
+            lock_member_1();
+            let auth = page();
+            let seen = || {
+                (
+                    auth.member().get_untracked(),
+                    auth.is_locked().get_untracked(),
+                )
+            };
+            assert_eq!(seen(), (None, true));
+            assert_eq!(*WAYS[0].1(auth).borrow(), Some(Ok(())));
+            assert_eq!(seen(), (Some(account(2)), false));
+        });
+    }
+
+    #[test]
+    fn a_name_that_was_not_typed_is_none() {
+        Owner::new().with(|| {
+            for (typed, name) in [("", None), ("  ", None), (" Bea ", Some("Bea"))] {
+                empty_device();
+                let auth = page();
+                let made = start(async move { auth.register_with_generated_key(typed).await });
+                assert!(matches!(*made.borrow(), Some(Ok(_))));
+                assert_eq!(auth.nickname().get_untracked().as_deref(), name);
+            }
+        });
+    }
+
+    #[test]
     fn the_question_comes_before_a_passkey_is_made() {
         Owner::new().with(|| {
             empty_device();
