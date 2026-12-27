@@ -49,14 +49,18 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
   the relay named beside an assignee. Tags the fields speak for are written once, from the fields.
   - Breaking for Rust callers: `KanbanCard` and `CardInput` have a new field `tags`. Start a new version from
     `KanbanCard::to_input`; for a new card leave `tags` empty.
+  - An edited card keeps its expiry, and the forum's edit form shows the date.
 - **On the BBS agents page a card is made once for each request and follows its case from there**, `nostr-bbs-bbs-client`. A
   rationale or delegate being typed stays when receipts, risk levels, decisions or other requests arrive. A newer version
-  of a request is a new card, because the words were about the one shown.
+  of a request is a new card, because the words were about the one shown. What is typed also stays when the member opens
+  another tab of the page and comes back, and a case stays listed while something is typed for it, even when its risk level
+  turns out to be a hidden one.
 - **In the BBS, a post sent again after no answer goes to the same topic with the same quote**, `nostr-bbs-bbs-client`. A post
-  with another quote is a new one. A reply box opened again on such a text quotes the same post.
+  with another quote is a new one.
+- **In the BBS, the post a reply quotes is part of its draft**, `nostr-bbs-bbs-client`. It is there again with the text when
+  the member comes back to the topic, also after a reload, and a quote the member has removed stays removed.
 - **Only a private message that arrives after the member asked the poker house is taken for its answer**,
   `nostr-bbs-client-core`.
-
 
 ## [1.0.0-beta.29] — 2026-12-27
 

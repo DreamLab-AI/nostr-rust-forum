@@ -44,6 +44,7 @@ wasm-bindgen-futures = { workspace = true }
 js-sys = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
 comrak = { workspace = true }
 qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 web-sys = { workspace = true, features = [

@@ -54,6 +54,7 @@ use nostr_bbs_client_core::utils::lookup::{
 };
 use nostr_bbs_client_core::utils::scroll_anchor;
 use nostr_bbs_client_core::utils::sealed_attachment::{carries_key, name_sealed_links};
+use nostr_bbs_client_core::utils::web_storage::Area;
 use nostr_bbs_client_core::utils::{format_relative_time, set_timeout_once, shorten_pubkey};
 use nostr_bbs_client_core::zone_crypto::store::{
     restored_envelope_of, try_use_zone_key_store, ZoneWriter,
@@ -93,34 +94,10 @@ fn same_post(text: &str) -> String {
 /// The posts on their way to the relay, by member, section and text. It
 /// outlives the box a post was sent from: a box opened on the same draft
 /// meanwhile holds the text too, and must not send it a second time.
-///
-/// It also remembers which post such a reply quotes until it is accepted, so
-/// that a box opened on it again is the same reply.
-#[derive(Clone, Copy)]
-pub struct PostsWaiting(Waiting, StoredValue<HashMap<String, (String, String)>>);
-
-impl Default for PostsWaiting {
-    fn default() -> Self {
-        Self(Waiting::default(), StoredValue::new(HashMap::new()))
-    }
-}
+#[derive(Clone, Copy, Default)]
+pub struct PostsWaiting(Waiting);
 
 impl PostsWaiting {
-    /// `text` goes out as a reply in `topic` that quotes `quote`.
-    fn set_quote(self, member: &str, topic: &str, text: &str, quote: Option<(String, String)>) {
-        let key = Self::key(member, topic, text);
-        self.1.update_value(|quotes| match quote {
-            Some(quote) => drop(quotes.insert(key, quote)),
-            None => drop(quotes.remove(&key)),
-        });
-    }
-
-    /// The post `text` quoted when it was last sent in `topic`.
-    fn quote(self, member: &str, topic: &str, text: &str) -> Option<(String, String)> {
-        let key = Self::key(member, topic, text);
-        self.1.with_value(|quotes| quotes.get(&key).cloned())
-    }
-
     fn key(member: &str, scope: &str, text: &str) -> String {
         asked(&[member, scope, &same_post(text)])
     }
@@ -158,38 +135,83 @@ fn note_accepted(pubkey: &str, scope: &str, sent: String) {
 }
 
 fn load_draft(pubkey: Option<&str>, scope: &str) -> String {
-    #[cfg(target_arch = "wasm32")]
-    if let Some(pk) = pubkey {
-        if let Some(st) = web_sys::window().and_then(|w| w.local_storage().ok().flatten()) {
-            return st
-                .get_item(&draft_key(pk, scope))
-                .ok()
-                .flatten()
-                .unwrap_or_default();
-        }
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    let _ = (pubkey, scope);
-    String::new()
+    pubkey
+        .and_then(|pk| Area::Local.get(&draft_key(pk, scope)))
+        .unwrap_or_default()
 }
 
 /// Save the member's draft. An encrypted attachment is kept by name only: its
-/// key belongs nowhere but in the encrypted message.
+/// key belongs nowhere but in the encrypted message. No text, no quoted post.
 fn save_draft(pubkey: Option<&str>, scope: &str, text: &str) {
-    let text = &draft_text(text);
-    #[cfg(target_arch = "wasm32")]
-    if let Some(pk) = pubkey {
-        if let Some(st) = web_sys::window().and_then(|w| w.local_storage().ok().flatten()) {
-            let k = draft_key(pk, scope);
-            if text.trim().is_empty() {
-                let _ = st.remove_item(&k);
-            } else {
-                let _ = st.set_item(&k, text);
-            }
-        }
+    let Some(pk) = pubkey else {
+        return;
+    };
+    let text = draft_text(text);
+    if text.trim().is_empty() {
+        Area::Local.remove(&draft_key(pk, scope));
+        Area::Local.remove(&quote_key(pk, scope));
+    } else {
+        Area::Local.set(&draft_key(pk, scope), &text);
     }
-    #[cfg(not(target_arch = "wasm32"))]
-    let _ = (pubkey, scope, text);
+}
+
+/// A post that a reply quotes: its id and author.
+type Quote = (String, String);
+
+/// A section has one draft, so one quoted post is kept beside it: with the topic
+/// it is for and a digest of the text. It counts for that topic and text only.
+fn quote_key(pubkey: &str, scope: &str) -> String {
+    format!("draft-quote:v1:{pubkey}:{scope}")
+}
+
+fn text_digest(text: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(same_post(text).as_bytes());
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The post that the draft `text` quotes in `topic`.
+fn load_quote(pubkey: &str, scope: &str, topic: &str, text: &str) -> Option<Quote> {
+    let (for_topic, digest, quote): (String, String, Quote) =
+        Area::Local.get_json(&quote_key(pubkey, scope))?;
+    (for_topic == topic && digest == text_digest(text)).then_some(quote)
+}
+
+fn save_quote(pubkey: &str, scope: &str, topic: &str, text: &str, quote: Option<&Quote>) {
+    let key = quote_key(pubkey, scope);
+    match quote.filter(|_| !same_post(text).is_empty()) {
+        Some(quote) => {
+            Area::Local.set_json(&key, &(topic, text_digest(text), quote));
+        }
+        None => Area::Local.remove(&key),
+    }
+}
+
+/// What a reply box holds: its text and the post it quotes.
+#[derive(Clone, Debug, PartialEq)]
+struct Reply {
+    text: String,
+    quote: Option<Quote>,
+}
+
+/// Keep the quoted post with the draft of `now`, and return what the box is to
+/// hold. `before` is what it held; `None` when its topic has just become known.
+/// Then, if it still holds the draft it was `opened` on, it quotes what that
+/// draft quoted, unless the member has chosen a post already.
+fn keep_quote(
+    (pubkey, scope, topic): (&str, &str, &str),
+    opened: &str,
+    before: Option<&Reply>,
+    mut now: Reply,
+) -> Reply {
+    match before {
+        None if now.quote.is_none() && now.text == opened => {
+            now.quote = load_quote(pubkey, scope, topic, opened);
+        }
+        Some(before) if *before == now => {}
+        _ => save_quote(pubkey, scope, topic, &now.text, now.quote.as_ref()),
+    }
+    now
 }
 
 pub(crate) fn snippet(content: &str, max: usize) -> String {
@@ -2417,6 +2439,7 @@ fn PostComposer(
     let channels = use_channel_store();
 
     let initial_draft = load_draft(auth.pubkey().get_untracked().as_deref(), &channel_id);
+    let opened_on = initial_draft.clone();
     let text = RwSignal::new(initial_draft);
     let sending = RwSignal::new(false);
     let posts = expect_context::<PostsWaiting>();
@@ -2456,25 +2479,27 @@ fn PostComposer(
             && text.try_with_untracked(|t| same_post(t) == sent) == Some(true)
         {
             let _ = text.try_set(String::new());
+            let _ = reply_to.try_set(None);
         }
     });
 
-    // A reply sent from here before the member left quotes the same post. Once,
-    // when the topic is known: from then on the choice is the member's.
+    // The post a reply quotes is part of its draft.
     if let Some(topic) = topic {
-        Effect::new(move |done: Option<bool>| {
-            if done == Some(true) {
-                return true;
-            }
-            let Some(root) = topic.get() else {
-                return false;
+        let scope = channel_id.clone();
+        Effect::new(move |before: Option<Option<Reply>>| {
+            let root = topic.get()?;
+            let me = auth.pubkey().get_untracked()?;
+            let now = Reply {
+                text: text.try_get()?,
+                quote: reply_to.try_get()?,
             };
-            let me = auth.pubkey().get_untracked().unwrap_or_default();
-            let quote = text.with_untracked(|t| posts.quote(&me, &root.id, t));
-            if quote.is_some() && reply_to.with_untracked(Option::is_none) {
-                reply_to.set(quote);
+            let chosen = now.quote.clone();
+            let draft = (me.as_str(), scope.as_str(), root.id.as_str());
+            let held = keep_quote(draft, &opened_on, before.flatten().as_ref(), now);
+            if held.quote != chosen {
+                reply_to.set(held.quote.clone());
             }
-            true
+            Some(held)
         });
     }
 
@@ -2509,11 +2534,7 @@ fn PostComposer(
             let Some(on_its_way) = posts.start(&me, &cid, &body) else {
                 return;
             };
-            let topic_id = topic.and_then(|t| t.get_untracked()).map(|r| r.id);
             let key = post_key(&me, &tags, &body);
-            if let Some(topic_id) = &topic_id {
-                posts.set_quote(&me, topic_id, &body, rtarget);
-            }
             let cid = cid.clone();
             let relay = relay.clone();
             sending.set(true);
@@ -2584,9 +2605,6 @@ fn PostComposer(
                             let _ = text.try_set(String::new());
                         }
                         let _ = reply_to.try_set(None);
-                        if let Some(topic_id) = &topic_id {
-                            posts.set_quote(&me, topic_id, &sent, None);
-                        }
                         // Its callback goes with it, and would panic;
                         // what stays is the draft, now sent.
                         if !sending.is_disposed() {
@@ -2768,12 +2786,13 @@ fn PostComposer(
 #[cfg(test)]
 mod tests {
     use super::{
-        board_card, board_card_memo, post_key, topic_reply_tags, topic_root_tags, BoardWait,
-        PostsWaiting,
+        board_card, board_card_memo, keep_quote, load_draft, load_quote, post_key, quote_key,
+        save_draft, topic_reply_tags, topic_root_tags, BoardWait, PostsWaiting, Reply,
     };
     use leptos::prelude::*;
     use nostr_bbs_client_core::relay::sign_in::SignIn;
     use nostr_bbs_client_core::utils::host::virtual_time as clock;
+    use nostr_bbs_client_core::utils::web_storage::Area;
 
     /// A members-only board the relay never answers for, `session` being
     /// (signed in, with an extension).
@@ -2809,23 +2828,88 @@ mod tests {
         assert_ne!(first, post_key("you", &tags("topic", None), "Thanks"));
     }
 
+    /// A reply box: opened, then used, then left.
+    struct ReplyBox(&'static str, String, Reply);
+
+    impl ReplyBox {
+        fn open(topic: &'static str) -> Self {
+            let text = load_draft(Some("me"), "board");
+            let empty = Reply {
+                text: text.clone(),
+                quote: None,
+            };
+            let held = keep_quote(("me", "board", topic), &text, None, empty);
+            Self(topic, text, held)
+        }
+
+        fn now(&mut self, text: &str, quote: Option<&str>) {
+            save_draft(Some("me"), "board", text);
+            let now = Reply {
+                text: text.into(),
+                quote: quote.map(|id| (id.to_string(), "pk".to_string())),
+            };
+            let before = Some(&self.2);
+            self.2 = keep_quote(("me", "board", self.0), &self.1, before, now);
+        }
+
+        fn quotes(&self) -> Option<&str> {
+            self.2.quote.as_ref().map(|(id, _)| id.as_str())
+        }
+    }
+
     #[test]
-    fn a_reply_keeps_the_post_it_quotes_until_it_is_accepted() {
-        Owner::new().with(|| {
-            let posts = PostsWaiting::default();
-            let quote = Some(("post".to_string(), "pk".to_string()));
-            posts.set_quote("me", "topic", "Yes\n", quote.clone());
-            assert_eq!(posts.quote("me", "topic", "Yes"), quote);
-            for (member, topic, text) in [
-                ("me", "topic", "Yes, but"),
-                ("me", "other", "Yes"),
-                ("you", "topic", "Yes"),
-            ] {
-                assert_eq!(posts.quote(member, topic, text), None);
-            }
-            posts.set_quote("me", "topic", "Yes", None);
-            assert_eq!(posts.quote("me", "topic", "Yes"), None);
-        });
+    fn a_drafted_reply_keeps_the_post_it_quotes() {
+        let mut first = ReplyBox::open("topic");
+        first.now("", Some("post"));
+        first.now("Yes", Some("post"));
+        assert_eq!(ReplyBox::open("topic").quotes(), Some("post"));
+        // Opening the section's draft in another topic quotes nothing there and
+        // changes nothing here.
+        assert_eq!(ReplyBox::open("other").quotes(), None);
+        let mut again = ReplyBox::open("topic");
+        assert_eq!(again.quotes(), Some("post"));
+        // The last choice is what is kept: another post, then none.
+        again.now("Yes", Some("second"));
+        assert_eq!(ReplyBox::open("topic").quotes(), Some("second"));
+        again.now("Yes", None);
+        assert_eq!(ReplyBox::open("topic").quotes(), None);
+    }
+
+    #[test]
+    fn a_quoted_post_goes_with_its_text() {
+        let mut first = ReplyBox::open("topic");
+        first.now("Yes", Some("post"));
+        // Written over in another topic, it is another reply.
+        ReplyBox::open("other").now("Something else", None);
+        assert_eq!(ReplyBox::open("topic").quotes(), None);
+
+        ReplyBox::open("topic").now("Yes", Some("post"));
+        // The forum writes the same draft, and knows nothing of the quote.
+        save_draft(Some("me"), "board", "Written in the forum");
+        assert_eq!(ReplyBox::open("topic").quotes(), None);
+        save_draft(Some("me"), "board", "Yes");
+        assert_eq!(ReplyBox::open("topic").quotes(), Some("post"));
+        assert!(Area::Local.get(&quote_key("me", "board")).is_some());
+        assert_eq!(load_quote("you", "board", "topic", "Yes"), None);
+        // Accepted by the relay, or emptied.
+        save_draft(Some("me"), "board", "");
+        assert_eq!(Area::Local.get(&quote_key("me", "board")), None);
+    }
+
+    #[test]
+    fn what_the_member_does_before_the_topic_is_known_counts() {
+        ReplyBox::open("topic").now("Yes", Some("post"));
+        let step = |text: &str, quote: Option<&str>| {
+            let now = Reply {
+                text: text.into(),
+                quote: quote.map(|id| (id.to_string(), "pk".to_string())),
+            };
+            let held = keep_quote(("me", "board", "topic"), "Yes", None, now);
+            held.quote.map(|(id, _)| id)
+        };
+        assert_eq!(step("Yes", Some("second")).as_deref(), Some("second"));
+        assert_eq!(step("Yes", None).as_deref(), Some("second"));
+        assert_eq!(step("Yes, but", None), None);
     }
 
     #[test]

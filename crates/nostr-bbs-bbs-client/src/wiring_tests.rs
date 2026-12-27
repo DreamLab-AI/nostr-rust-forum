@@ -220,24 +220,19 @@ fn a_form_that_waits_for_the_relay_can_be_left_and_sends_once() {
     assert!(composer.contains(
         "if key == draft_key(&me, &cid_accepted) \
          && text.try_with_untracked(|t| same_post(t) == sent) == Some(true) { \
-         let _ = text.try_set(String::new()); }"
+         let _ = text.try_set(String::new()); let _ = reply_to.try_set(None); }"
     ));
     assert_eq!(post.matches(".run(").count(), 1);
     // Send is off for a text that is on its way, in whatever box, and a text
     // the relay was silent about goes out as the same event.
     assert!(post.contains("let Some(on_its_way) = posts.start(&me, &cid, &body) else { return; };"));
     assert!(post.contains("match writer.publish_once(&relay, &key, build).await {"));
-    // The same event only for the same topic and quoted post, which a box opened
-    // again takes over until the relay has the reply.
-    assert!(post.contains(
-        "let key = post_key(&me, &tags, &body); if let Some(topic_id) = &topic_id { \
-         posts.set_quote(&me, topic_id, &body, rtarget); }"
-    ));
-    let accepted = post.split_once("Ok(signed) => {").unwrap().1;
-    let accepted = accepted.split_once("Err(why) =>").unwrap().0;
-    assert!(accepted.contains("posts.set_quote(&me, topic_id, &sent, None);"));
+    // The same event only for the same topic and quoted post, which is kept with
+    // the draft from the moment the topic is known.
+    assert!(post.contains("let key = post_key(&me, &tags, &body);"));
     assert!(composer.contains(
-        "if quote.is_some() && reply_to.with_untracked(Option::is_none) { reply_to.set(quote); }"
+        "let held = keep_quote(draft, &opened_on, before.flatten().as_ref(), now); \
+         if held.quote != chosen { reply_to.set(held.quote.clone()); } Some(held)"
     ));
     assert!(post.contains("drop(on_its_way); let _ = sending.try_set(false); });"));
     assert!(thread.contains("disabled=move || { on_its_way() ||"));
