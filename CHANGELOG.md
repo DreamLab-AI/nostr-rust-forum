@@ -7,6 +7,13 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 
 ## [Unreleased]
 
+- **A reaction, comment or report belongs where everything it names belongs**, `nostr-bbs-relay-worker`. No schema change.
+  - It names a thing by an `e`, `E`, `q`, `a` or `A` tag, holding an event id or an address, or by a board's address in a
+    `board` tag. A value that leads to nothing on the relay is refused. At most eight things may be named.
+  - Boards, cards, calendar events and their answers, and what quotes a board or card, count as posts do: it is read by
+    those who may read all it names, and an encrypted zone takes no readable comment on anything in it. Reacting to or
+    commenting on a post, board, card or calendar event takes write access to its zone; what is said about a calendar
+    event also takes, and is read with, a full view of that event.
 - **A reaction, comment or report is judged by every post it names, whoever writes it**, `nostr-bbs-relay-worker`. A readable
   comment is refused when any post it names is encrypted. All three are refused when any post named is not on the relay, or
   when more than eight are named. No schema change.

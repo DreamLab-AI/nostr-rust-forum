@@ -361,15 +361,43 @@ impl<S: KanbanStore> Boards<'_, S> {
         write_zone(event, &board, is_admin)
     }
 
-    /// [`readers`] of a kanban event.
-    async fn readers(&self, event: &NostrEvent) -> Readers {
-        let board = match board_of(event) {
+    /// The board a kanban event is read by, remembered. A board event is read
+    /// by its own tag.
+    async fn board_read_by(&self, event: &NostrEvent) -> StoredBoard {
+        match board_of(event) {
             Some((pubkey, d)) if event.kind != KIND_KANBAN_BOARD => {
                 self.remembered(KIND_KANBAN_BOARD, &pubkey, &d).await
             }
             _ => StoredBoard::Absent,
+        }
+    }
+
+    /// [`readers`] of a kanban event.
+    async fn readers(&self, event: &NostrEvent) -> Readers {
+        readers(event, &self.board_read_by(event).await)
+    }
+
+    /// Who may read `event` for the board it is, is on or quotes; `None` when it
+    /// has none. `Err`: a board could not be looked up, so nothing is known.
+    async fn audience(&self, event: &NostrEvent) -> Result<Option<Readers>, ()> {
+        if is_kanban_kind(event.kind) {
+            let board = self.board_read_by(event).await;
+            return match board {
+                StoredBoard::Unknown => Err(()),
+                board => Ok(Some(readers(event, &board))),
+            };
+        }
+        let Some(named) = quoted(event) else {
+            return Ok(None);
         };
-        readers(event, &board)
+        if named.len() > MAX_QUOTED {
+            return Ok(Some(Readers::AuthorOnly));
+        }
+        let boards = self.boards_quoted(event, &named).await;
+        if boards.contains(&StoredBoard::Unknown) {
+            return Err(());
+        }
+        Ok(Some(quote_readers(event, &boards)))
     }
 
     /// [`quote_readers`] of an event that quotes a card, `None` for any other.
@@ -378,11 +406,23 @@ impl<S: KanbanStore> Boards<'_, S> {
         if named.len() > MAX_QUOTED {
             return Some(Readers::AuthorOnly);
         }
-        let mut boards = self.remembered_all(&named).await;
-        if let Some(id) = request_to_ask(event, &named) {
+        Some(quote_readers(
+            event,
+            &self.boards_quoted(event, &named).await,
+        ))
+    }
+
+    /// The boards of what `event` quotes (`named`), or of the request it answers.
+    async fn boards_quoted(
+        &self,
+        event: &NostrEvent,
+        named: &[(u64, String, String)],
+    ) -> Vec<StoredBoard> {
+        let mut boards = self.remembered_all(named).await;
+        if let Some(id) = request_to_ask(event, named) {
             boards.push(self.of_request(event, id).await);
         }
-        Some(quote_readers(event, &boards))
+        boards
     }
 
     /// Why an event that quotes a card is refused before it is stored
@@ -504,6 +544,12 @@ impl NostrRelayDO {
     /// Who may read an event that quotes a card, `None` for any other event.
     pub(crate) async fn kanban_quote_readers(&self, event: &NostrEvent) -> Option<Readers> {
         self.boards().quote_readers(event).await
+    }
+
+    /// Who may read `event` for the board it is, is on or quotes; `None` when it
+    /// has none, `Err` when a board could not be looked up.
+    pub(crate) async fn kanban_audience(&self, event: &NostrEvent) -> Result<Option<Readers>, ()> {
+        self.boards().audience(event).await
     }
 
     /// Why `event` is refused for the zone of a card it quotes, or `None`.
@@ -1230,6 +1276,39 @@ mod tests {
         let refused = ready(store.at(0).quote_refusal(&intent(None)));
         assert_eq!(refused, Some(BOARD_LOOKUP_REFUSAL));
         assert_eq!(ready(store.at(5).readers(&card(None))), Readers::AuthorOnly);
+    }
+
+    /// What a comment on a kanban event, or on what quotes one, is judged by:
+    /// the readers of that event, and nothing when a board cannot be looked up.
+    #[test]
+    fn an_audience_is_the_events_readers_or_a_failed_lookup() {
+        let store = Stored::new(&[board(Some("family")), card(Some("family"))]);
+        let family = || Readers::Zones(vec!["family".into()]);
+        let asked = |e: &NostrEvent, now: u64| ready(store.at(now).audience(e));
+        for e in [
+            board(Some("family")),
+            card(Some("family")),
+            names_card(MEMBER),
+        ] {
+            assert_eq!(asked(&e, 0), Ok(Some(family())), "{}", e.kind);
+        }
+        assert_eq!(asked(&card(None), 0), Ok(Some(Readers::AuthorOnly)));
+        assert_eq!(asked(&names_card(OTHER), 0), Ok(Some(Readers::AuthorOnly)));
+        assert_eq!(asked(&event(1, MEMBER, None, vec![]), 0), Ok(None));
+        // More than may be named, without a lookup.
+        let mut many = names_card(MEMBER);
+        many.tags = (0..=MAX_QUOTED)
+            .map(|i| t(&["a", &format!("30302:{MEMBER}:c{i}")]))
+            .collect();
+        store
+            .failing
+            .replace(vec![KIND_KANBAN_BOARD, KIND_KANBAN_CARD]);
+        assert_eq!(asked(&many, 5), Ok(Some(Readers::AuthorOnly)));
+        // Its own tag never stands in for a board that could not be read.
+        for e in [card(Some("family")), names_card(MEMBER)] {
+            assert_eq!(asked(&e, 5), Err(()), "{}", e.kind);
+        }
+        assert_eq!(asked(&board(Some("family")), 5), Ok(Some(family())));
     }
 
     /// Two authors' boards of one name are two boards, remembered or not.

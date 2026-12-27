@@ -129,15 +129,11 @@ impl Sqlite {
         let shape = target_shape(&found)
             .and_then(|shape| shape.within(hops))
             .map_err(|()| Missing)?;
-        let mut channels = shape.channels;
+        let mut places = channels(shape.channels);
         for next in shape.next {
-            for c in self.one_by_one(&next, hops - 1)? {
-                if !channels.contains(&c) {
-                    channels.push(c);
-                }
-            }
+            merge_places(&mut places, self.one_by_one(&next, hops - 1)?);
         }
-        Ok(channels)
+        Ok(places)
     }
 }
 
@@ -153,6 +149,10 @@ impl ReferenceDb for Sqlite {
         let cap = (MAX_REFERENCE_TARGETS + 1) as i64;
         Ok(self.rows(SEALED_TARGETS_SQL, &[&ids, &"[]", &cap]))
     }
+}
+
+fn channels(ids: Vec<String>) -> Vec<Place> {
+    ids.into_iter().map(Place::Channel).collect()
 }
 
 fn reaction(target: &str) -> NostrEvent {
@@ -172,7 +172,8 @@ fn answers(db: &Sqlite, ids: &[String]) -> HashMap<String, Placement> {
         .into_iter()
         .map(|(id, r)| {
             let answer = match r {
-                Resolution::Direct(c) => Ok(c),
+                Resolution::Direct(c) => Ok(channels(c)),
+                Resolution::Changing(places) => Ok(places),
                 Resolution::Missing => Err(Missing),
                 Resolution::Unavailable => Err(Unavailable),
                 Resolution::Settled(a) => a,
@@ -182,10 +183,10 @@ fn answers(db: &Sqlite, ids: &[String]) -> HashMap<String, Placement> {
         .collect()
 }
 
-/// Sort the channels: their order never decides anything.
+/// Sort the places: their order never decides anything.
 fn sorted(r: Placement) -> Placement {
     r.map(|mut c| {
-        c.sort();
+        c.sort_by_key(|place| format!("{place:?}"));
         c
     })
 }
@@ -278,6 +279,29 @@ fn every_kind_of_target_is_decided_as_one_at_a_time() {
     let too_many: Vec<&[&str]> = too_many.iter().map(Vec::as_slice).collect();
     db.put("comment-wide", "member", 1111, &too_many);
 
+    // What has places of its own, or is named by address, is left to the
+    // per-event path, and so is whatever leads there.
+    let address = format!("30302:{}:card", "a".repeat(64));
+    let board = format!("30301:{}:board", "a".repeat(64));
+    db.put("a-card", "member", 30302, &[&["d", "card"], &["a", &board]]);
+    db.put("a-date", "member", 31923, &[&["zone", "zone2"]]);
+    db.put("a-quote", "member", 42, &[&["e", "chan-a"], &["a", &board]]);
+    db.put("on-card", "member", 1111, &[&["e", "a-card"]]);
+    db.put(
+        "on-address",
+        "member",
+        1111,
+        &[&["e", "post"], &["a", &address]],
+    );
+    let left = ["a-card", "a-date", "a-quote", "on-card", "on-address"];
+    let left = left.map(String::from);
+    let together = answers(&db, &left);
+    for id in &left {
+        assert_eq!(together.get(id), None, "{id}, together");
+        let alone = answers(&db, std::slice::from_ref(id));
+        assert_eq!(alone.get(id), None, "{id}, alone");
+    }
+
     let ids: Vec<String> = [
         "post",
         "post-b",
@@ -369,7 +393,7 @@ fn a_failed_statement_leaves_its_ids_to_the_per_event_path() {
 fn memoised_targets_are_not_asked_for_again() {
     let db = Sqlite::new();
     db.put("comment", "member", 1111, &[&["E", "post"]]);
-    let known = |id: &str| (id == "post").then(|| Ok(vec!["chan".to_string()]));
+    let known = |id: &str| (id == "post").then(|| Ok(vec!["chan".into()]));
     let events = [reaction("post"), reaction("comment"), reaction("comment")];
     let wanted = wanted_targets(&events, &known);
     assert_eq!(wanted, vec!["comment".to_string()]);
@@ -422,7 +446,7 @@ fn req_and_count_resolve_their_targets_before_the_per_event_gate() {
 #[test]
 fn the_memos_never_answer_more_than_was_found() {
     let memos = TargetMemos::new(60, 5);
-    let placed = || Ok(vec!["chan".to_string()]);
+    let placed = || Ok(vec!["chan".into()]);
     memos.remember("post", Resolution::Direct(vec!["chan".into()]), 100);
     memos.remember("gone", Resolution::Missing, 100);
     memos.remember("comment", Resolution::Settled(placed()), 100);
@@ -579,5 +603,188 @@ fn a_malformed_sealed_tag_places_nothing() {
         let ids = ["original".to_string()];
         assert_eq!(answers(&db, &ids)["original"], Err(Missing), "{epoch:?}");
         assert_eq!(db.one_by_one("original", 1), Err(Missing), "{epoch:?}");
+    }
+}
+
+fn event(kind: u64, tags: &[&[&str]]) -> NostrEvent {
+    let mut e = reaction("");
+    e.kind = kind;
+    e.tags = tags
+        .iter()
+        .map(|t| t.iter().map(|v| v.to_string()).collect())
+        .collect();
+    e
+}
+
+/// Each kind that lives in a zone is placed there, by its own rule.
+#[test]
+fn every_kind_in_a_zone_has_its_place() {
+    let zone = |rule: ZoneRule| {
+        Place::Zone(RefZone {
+            zone: "zone2".into(),
+            rule,
+        })
+    };
+    let members = || Some(Readers::Zones(vec!["zone2".into()]));
+    let board = format!("30301:{}:board", "a".repeat(64));
+    for kind in [30301, 30302] {
+        let e = event(kind, &[&["d", "x"], &["a", &board]]);
+        assert!(has_own_places(&e), "{kind}");
+        assert_eq!(own_places(&e, members(), None), [zone(ZoneRule::Post)]);
+        assert_eq!(own_places(&e, Some(Readers::Everyone), None), []);
+        let author = Some(Readers::AuthorOnly);
+        assert_eq!(own_places(&e, author, None), [Place::Hidden]);
+    }
+    for kind in [38000, 31402, 31403, 42] {
+        let e = event(kind, &[&["a", &board]]);
+        assert!(has_own_places(&e), "{kind}");
+        assert_eq!(own_places(&e, members(), None), [zone(ZoneRule::Quote)]);
+    }
+    for kind in [31922, 31923] {
+        for venue in [None, Some("hall".to_string())] {
+            let mut e = event(kind, &[&["zone", "zone2"]]);
+            if let Some(venue) = &venue {
+                e.tags.push(vec!["venue".into(), venue.clone()]);
+            }
+            assert!(has_own_places(&e), "{kind}");
+            let placed = own_places(&e, None, None);
+            assert_eq!(placed, [zone(ZoneRule::Calendar(venue))]);
+        }
+        assert_eq!(own_places(&event(kind, &[]), None, None), [], "{kind}");
+    }
+    // An answer is placed by the event it answers, never by its own tag.
+    let rsvp = event(31925, &[&["e", "date"], &["zone", "public"]]);
+    assert!(has_own_places(&rsvp));
+    let answered = Some(("zone2".to_string(), None));
+    let placed = own_places(&rsvp, None, answered);
+    assert_eq!(placed, [zone(ZoneRule::Calendar(None))]);
+    assert_eq!(own_places(&rsvp, None, None), [Place::Hidden]);
+    // Channel events, notes and references are placed by their tags alone.
+    for kind in [1, 7, 40, 41, 42, 1111, 1984, 30023] {
+        assert!(!has_own_places(&event(kind, &[&["e", "x"]])), "{kind}");
+    }
+}
+
+/// A place counts whatever else is named, and one for the author alone is as
+/// unknown.
+#[test]
+fn a_reference_is_judged_by_every_place_it_leads_to() {
+    let scope = |places: &[(&str, Placement)]| {
+        let named: Vec<String> = places.iter().map(|(id, _)| id.to_string()).collect();
+        block_on(scope_of_targets(
+            &named,
+            async |id: &str| places.iter().find(|(n, _)| *n == id).unwrap().1.clone(),
+            async |channel: &str| Ok::<_, ()>((channel == "locked").then(|| "zone2".to_string())),
+        ))
+    };
+    let post = RefZone::from("zone2");
+    let date = RefZone {
+        zone: "zone3".into(),
+        rule: ZoneRule::Calendar(None),
+    };
+    let open = || ("open", Ok(vec!["public".into()]));
+    let card = || ("card", Ok(vec![Place::Zone(post.clone())]));
+    let zones = |all: &[&RefZone]| RefScope::Zones(all.iter().map(|z| (*z).clone()).collect());
+    assert_eq!(scope(&[open()]), RefScope::Unscoped);
+    assert_eq!(scope(&[open(), card()]), zones(&[&post]));
+    let locked = ("locked-post", Ok(vec!["locked".into()]));
+    assert_eq!(scope(&[locked, card()]), zones(&[&post]), "once");
+    let both = Ok(vec!["locked".into(), Place::Zone(date.clone())]);
+    assert_eq!(scope(&[("both", both)]), zones(&[&post, &date]));
+    let hidden = || ("hidden", Ok(vec![Place::Hidden]));
+    assert_eq!(scope(&[hidden(), card()]), RefScope::Unknown);
+    assert_eq!(scope(&[card(), hidden()]), RefScope::Unknown);
+    let failed = ("failed", Err(Unavailable));
+    assert_eq!(scope(&[hidden(), failed]), RefScope::Unavailable);
+}
+
+/// An address finds the latest version of what is stored there and nothing
+/// else, through its index whatever the statistics say.
+#[test]
+fn an_address_finds_the_latest_version_through_its_index() {
+    let (me, other) = ("a".repeat(64), "b".repeat(64));
+    let c = Connection::open_in_memory().unwrap();
+    c.execute_batch(include_str!("../../migrations/0009_events.sql"))
+        .unwrap();
+    let put = |id: &str, pubkey: &str, at: i64, kind: i64, d: &str| {
+        c.execute(
+            "INSERT INTO events (id, pubkey, created_at, kind, tags, content, sig, d_tag) \
+             VALUES (?1, ?2, ?3, ?4, '[]', '', '', ?5)",
+            params![id, pubkey, at, kind, d],
+        )
+        .unwrap();
+    };
+    put("old", &me, 1, 30302, "Card");
+    put("new", &me, 2, 30302, "Card");
+    put("other-case", &me, 3, 30302, "card");
+    put("other-kind", &me, 3, 30301, "Card");
+    put("other-author", &other, 3, 30302, "Card");
+    put("unnamed", &me, 3, 30023, "");
+    put("list", &me, 2, 10002, "stray");
+    put("post", &me, 2, 42, "");
+    // Statistics taken when these few rows were all there was.
+    c.execute_batch(
+        "ANALYZE; UPDATE sqlite_stat1 SET stat = '8 1'; \
+         UPDATE sqlite_stat1 SET stat = '8 8 8 8' WHERE idx = 'idx_events_replaceable'; \
+         ANALYZE sqlite_schema;",
+    )
+    .unwrap();
+    let find = |target: &str| -> Option<String> {
+        let address = address_of(target).expect(target);
+        let (sql, by_d) = address_lookup(&address)?;
+        let kind = address.kind as i64;
+        let mut binds: Vec<&dyn rusqlite::ToSql> = vec![&kind, &address.pubkey];
+        if by_d {
+            binds.push(&address.d);
+        }
+        let plan: Vec<String> = c
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .unwrap()
+            .query_map(binds.as_slice(), |r| r.get(3))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert!(
+            plan[0].contains("idx_events_replaceable (kind=? AND pubkey=?"),
+            "{plan:?}"
+        );
+        assert_eq!(plan[0].contains("d_tag=?"), by_d, "{plan:?}");
+        let mut st = c.prepare(sql).unwrap();
+        let mut found = st.query_map(binds.as_slice(), |r| r.get("id")).unwrap();
+        found.next().map(Result::unwrap)
+    };
+    let found = |target: String| find(&target);
+    assert_eq!(found(format!("30302:{me}:Card")).as_deref(), Some("new"));
+    assert_eq!(
+        found(format!("30302:{me}:card")).as_deref(),
+        Some("other-case")
+    );
+    assert_eq!(found(format!("30023:{me}:")).as_deref(), Some("unnamed"));
+    assert_eq!(found(format!("10002:{me}:")).as_deref(), Some("list"));
+    for nothing in [
+        format!("30302:{me}:gone"),
+        format!("30302:{me}:"),
+        format!("30302:{other}:card"),
+        // No such address: a list has no `d`, a post none at all.
+        format!("10002:{me}:stray"),
+        format!("42:{me}:"),
+    ] {
+        assert_eq!(found(nothing.clone()), None, "{nothing}");
+    }
+    for id in ["a".repeat(64), format!("30302:{}:card", me.to_uppercase())] {
+        assert_eq!(address_of(&id), None, "{id}");
+    }
+}
+
+/// What can change is remembered for as short a time as what is unknown, and
+/// needs no hop.
+#[test]
+fn a_changing_place_is_remembered_briefly() {
+    let memos = TargetMemos::new(60, 5);
+    let places = vec![Place::Zone("zone2".into()), Place::Hidden];
+    memos.remember("card", Resolution::Changing(places.clone()), 100);
+    for hops in [0, 1] {
+        assert_eq!(memos.get("card", hops, 101), Some(Ok(places.clone())));
+        assert_eq!(memos.get("card", hops, 110), None);
     }
 }

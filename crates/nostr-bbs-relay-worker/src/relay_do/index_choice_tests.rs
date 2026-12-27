@@ -23,7 +23,7 @@ use super::nip_handlers::{
     SealedCopy, ViewerContext, DELETE_LOOKUP_REFUSAL, DELETE_SEALED_REFUSAL, MAX_REFERENCE_TARGETS,
     SEALED_TARGET_SQL,
 };
-use super::reference_lookup::{target_shape, SEALED_TARGETS_SQL};
+use super::reference_lookup::{target_shape, RefZone, SEALED_TARGETS_SQL};
 use super::storage::{cut_rows, nip40_expired, MAX_ROWS_PER_FRAME};
 use super::topic_page::{RESOLVE_LIMIT, RESOLVE_ROOT_SQL};
 use crate::schema_replay_tests::deployed;
@@ -1082,12 +1082,12 @@ fn who_may_read(envelopes: &[Row]) -> Vec<(&'static str, bool)> {
         match target_shape(&events) {
             Err(()) => RefScope::Unknown,
             Ok(shape) => {
-                let bound: Vec<String> = shape
+                let bound: Vec<RefZone> = shape
                     .channels
                     .iter()
                     .filter_map(|c| match c.as_str() {
-                        "locked" => Some("zone2".to_string()),
-                        "public" => Some("pub".to_string()),
+                        "locked" => Some("zone2".into()),
+                        "public" => Some("pub".into()),
                         _ => None,
                     })
                     .collect();

@@ -10,14 +10,19 @@
 //! then for the targets of those that are themselves references. The per-event
 //! gate then finds every answer in the relay's memos.
 //!
-//! The rules are those of [`NostrRelayDO::reference_target_channels`], which
-//! still resolves whatever is not memoised; both read [`target_shape`].
+//! The rules are those of [`NostrRelayDO::reference_target_places`], which
+//! still resolves whatever is not memoised; both read [`target_shape`]. What is
+//! named by address, or has readers of its own ([`has_own_places`]), is left to
+//! it.
 
 use std::collections::HashMap;
 
-use nostr_bbs_core::NostrEvent;
+use nostr_bbs_core::coordinate::{parse_coordinate, Coordinate};
+use nostr_bbs_core::{is_kanban_kind, read_venue_tag, read_zone_tag, NostrEvent};
 use wasm_bindgen::JsValue;
 
+use super::calendar_projection::{is_projected_calendar_kind, project_tier, Projection};
+use super::kanban_zone::{quoted, Readers};
 use super::nip_handlers::{
     is_reference_kind, parse_trusted_sealers, reference_targets, stored_target_channel,
     TargetLookupError, MAX_REFERENCE_TARGETS,
@@ -61,6 +66,149 @@ pub(crate) const SEALED_TARGETS_SQL: &str =
                             WHERE a.new_pubkey IN (SELECT pubkey FROM whitelist WHERE is_admin = 1)) \
             OR s.pubkey IN (SELECT value FROM json_each(?2)))\
      ) WHERE nth <= ?3";
+
+/// The latest version stored at an address: `?1` its kind, `?2` its author,
+/// `?3` its `d`.
+pub(crate) const TARGET_BY_ADDRESS_SQL: &str =
+    "SELECT id, pubkey, created_at, kind, tags, content, sig \
+     FROM events INDEXED BY idx_events_replaceable \
+     WHERE kind = ?1 AND pubkey = ?2 AND d_tag = ?3 ORDER BY created_at DESC, id LIMIT 1";
+
+/// The same for a kind with one version for each author, whatever `d` it has.
+pub(crate) const TARGET_BY_AUTHOR_SQL: &str =
+    "SELECT id, pubkey, created_at, kind, tags, content, sig \
+     FROM events INDEXED BY idx_events_replaceable \
+     WHERE kind = ?1 AND pubkey = ?2 ORDER BY created_at DESC, id LIMIT 1";
+
+/// The address a target is, when it is one and not an event id.
+pub(crate) fn address_of(target: &str) -> Option<Coordinate<'_>> {
+    parse_coordinate(target).ok()
+}
+
+/// The statement that finds what is stored at an address, and whether it takes
+/// the `d`. `None`: events of that kind have no address.
+pub(crate) fn address_lookup(address: &Coordinate<'_>) -> Option<(&'static str, bool)> {
+    match address.kind {
+        30_000..=39_999 => Some((TARGET_BY_ADDRESS_SQL, true)),
+        0 | 3 | 10_000..=19_999 if address.d.is_empty() => Some((TARGET_BY_AUTHOR_SQL, false)),
+        _ => None,
+    }
+}
+
+/// How a zone holds what a reference names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ZoneRule {
+    /// A post, a board or a card: writing about it takes write access.
+    Post,
+    /// Something that quotes a card or board of the zone: read access.
+    Quote,
+    /// A calendar event, with its venue, or an answer to one: the event must be
+    /// shown to the reader or writer in full, not as a busy time.
+    Calendar(Option<String>),
+}
+
+/// A zone that something named by a reference is in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RefZone {
+    pub(crate) zone: String,
+    pub(crate) rule: ZoneRule,
+}
+
+impl RefZone {
+    /// Whether someone with `cohorts` may see what is there, given what they
+    /// may read of zones.
+    pub(crate) fn shown_to(
+        &self,
+        cohorts: &[String],
+        is_admin: bool,
+        can_read: impl Fn(&str) -> bool,
+    ) -> bool {
+        match &self.rule {
+            ZoneRule::Post | ZoneRule::Quote => can_read(&self.zone),
+            ZoneRule::Calendar(venue) => {
+                let venue = venue.as_deref();
+                project_tier(cohorts, &self.zone, venue, false, is_admin) == Projection::Full
+            }
+        }
+    }
+}
+
+impl From<&str> for RefZone {
+    fn from(zone: &str) -> Self {
+        Self {
+            zone: zone.into(),
+            rule: ZoneRule::Post,
+        }
+    }
+}
+
+/// Where something named by a reference is. What is in no place is open.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Place {
+    /// A channel, whose zone is looked up apart.
+    Channel(String),
+    /// A zone.
+    Zone(RefZone),
+    /// For its author and admins only: a card outside its board's zone, say.
+    Hidden,
+}
+
+impl From<&str> for Place {
+    fn from(channel: &str) -> Self {
+        Self::Channel(channel.into())
+    }
+}
+
+/// Whether who may read `target` depends on more than its channel: it is a
+/// board or a card, quotes one, or is in the calendar.
+pub(crate) fn has_own_places(target: &NostrEvent) -> bool {
+    !is_reference_kind(target.kind)
+        && (is_kanban_kind(target.kind)
+            || is_projected_calendar_kind(target.kind)
+            || quoted(target).is_some())
+}
+
+/// The places of a `target` beside its channel, from who may read it for its
+/// board (`readers`) and, when it answers a calendar event, that event's zone and
+/// venue (`answered`). The same rules as `authorize_event` reads the target by.
+pub(crate) fn own_places(
+    target: &NostrEvent,
+    readers: Option<Readers>,
+    answered: Option<(String, Option<String>)>,
+) -> Vec<Place> {
+    let mut places = match readers {
+        None | Some(Readers::Everyone) => Vec::new(),
+        Some(Readers::AuthorOnly) => vec![Place::Hidden],
+        Some(Readers::Zones(zones)) => zones
+            .into_iter()
+            .map(|zone| {
+                let rule = if is_kanban_kind(target.kind) {
+                    ZoneRule::Post
+                } else {
+                    ZoneRule::Quote
+                };
+                Place::Zone(RefZone { zone, rule })
+            })
+            .collect(),
+    };
+    let calendar = |zone: String, venue: Option<String>| {
+        Place::Zone(RefZone {
+            zone,
+            rule: ZoneRule::Calendar(venue),
+        })
+    };
+    if target.kind == nostr_bbs_core::KIND_CALENDAR_RSVP {
+        places.push(answered.map_or(Place::Hidden, |(zone, venue)| calendar(zone, venue)));
+    } else if is_projected_calendar_kind(target.kind) {
+        if let Some(zone) = read_zone_tag(target) {
+            places.push(calendar(
+                zone.to_string(),
+                read_venue_tag(target).map(str::to_string),
+            ));
+        }
+    }
+    places
+}
 
 /// What placement reads of a stored event.
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -142,16 +290,18 @@ pub(crate) fn target_shape(targets: &[NostrEvent]) -> Result<TargetShape, ()> {
     Ok(shape)
 }
 
-/// The channels an id's readers must be able to read, or why there are none:
+/// The places a target's readers must be able to read, or why there are none:
 /// it cannot be placed, or could not be looked up. The two are never mixed up:
 /// only the second can be tried again.
-pub(crate) type Placement = Result<Vec<String>, TargetLookupError>;
+pub(crate) type Placement = Result<Vec<Place>, TargetLookupError>;
 
 /// What [`resolve_batch`] found for one id.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Resolution {
     /// Stored and placed by its own tags: these channels.
     Direct(Vec<String>),
+    /// Named by address, or with places of its own, which can change: these.
+    Changing(Vec<Place>),
     /// Nothing (or too much) is stored for it.
     Missing,
     /// It could not be looked up.
@@ -165,6 +315,7 @@ pub(crate) struct TargetMemos {
     /// Targets placed by their own tags. Unknown ones are kept apart and for
     /// less time: they may arrive later, or the lookup may work again.
     pub(crate) direct: TtlCache<Vec<String>>,
+    changing: TtlCache<Vec<Place>>,
     unknown: TtlCache<TargetLookupError>,
     settled: TtlCache<Placement>,
 }
@@ -174,6 +325,7 @@ impl TargetMemos {
     pub(crate) fn new(ttl: u64, short: u64) -> Self {
         Self {
             direct: TtlCache::new(ttl),
+            changing: TtlCache::new(short),
             unknown: TtlCache::new(short),
             settled: TtlCache::new(short),
         }
@@ -182,6 +334,7 @@ impl TargetMemos {
     pub(crate) fn remember(&self, id: &str, resolution: Resolution, now: u64) {
         match resolution {
             Resolution::Direct(channels) => self.direct.insert(id, channels, now),
+            Resolution::Changing(places) => self.changing.insert(id, places, now),
             Resolution::Missing => self.unknown.insert(id, TargetLookupError::Missing, now),
             Resolution::Unavailable => {
                 self.unknown.insert(id, TargetLookupError::Unavailable, now);
@@ -195,6 +348,9 @@ impl TargetMemos {
     /// never depends on the budget it was memoised under.
     pub(crate) fn get(&self, id: &str, hops: u8, now: u64) -> Option<Placement> {
         if let Some(hit) = self.direct.get(id, now) {
+            return Some(Ok(hit.into_iter().map(Place::Channel).collect()));
+        }
+        if let Some(hit) = self.changing.get(id, now) {
             return Some(Ok(hit));
         }
         if let Some(why) = self.unknown.get(id, now) {
@@ -218,7 +374,8 @@ pub(crate) trait ReferenceDb {
 }
 
 /// Load what is stored for each id. An id left out of the map could not be
-/// looked up; one with no events is not stored.
+/// looked up, or its places are not in its own tags ([`has_own_places`]); one
+/// with no events is not stored.
 async fn load<D: ReferenceDb>(db: &D, ids: &[String]) -> HashMap<String, Vec<NostrEvent>> {
     let mut found: HashMap<String, Vec<NostrEvent>> = HashMap::new();
     for chunk in ids.chunks(BATCH_IDS) {
@@ -253,13 +410,15 @@ async fn load<D: ReferenceDb>(db: &D, ids: &[String]) -> HashMap<String, Vec<Nos
             }
         }
     }
+    found.retain(|_, events| !events.iter().any(has_own_places));
     found
 }
 
 /// Resolve every id in `wanted`, following one hop as the per-event path does
 /// with a hop budget of one. `known` answers an id the caller has memoised.
-/// An id whose lookup failed is left out: the caller's per-event path then
-/// decides it as it always did.
+/// An id whose lookup failed is left out, as is one that leads to an address or
+/// to something with places of its own: the caller's per-event path then
+/// decides it. `wanted` holds no address.
 pub(crate) async fn resolve_batch<D: ReferenceDb>(
     db: &D,
     wanted: &[String],
@@ -274,7 +433,11 @@ pub(crate) async fn resolve_batch<D: ReferenceDb>(
     let mut onward: Vec<String> = Vec::new();
     for shape in shapes.values().flatten() {
         for id in &shape.next {
-            if !first.contains_key(id) && known(id).is_none() && !onward.contains(id) {
+            if address_of(id).is_none()
+                && !first.contains_key(id)
+                && known(id).is_none()
+                && !onward.contains(id)
+            {
                 onward.push(id.clone());
             }
         }
@@ -290,7 +453,9 @@ pub(crate) async fn resolve_batch<D: ReferenceDb>(
     let last_hop = |id: &String| -> Option<Placement> {
         if let Some(events) = first.get(id).or_else(|| second.get(id)) {
             return Some(match target_shape(events) {
-                Ok(s) if s.next.is_empty() && !events.is_empty() => Ok(s.channels),
+                Ok(s) if s.next.is_empty() && !events.is_empty() => {
+                    Ok(s.channels.into_iter().map(Place::Channel).collect())
+                }
                 _ => Err(TargetLookupError::Missing),
             });
         }
@@ -320,21 +485,16 @@ pub(crate) async fn resolve_batch<D: ReferenceDb>(
                 let Some(hops) = s.next.iter().map(last_hop).collect::<Option<Vec<_>>>() else {
                     continue;
                 };
-                let mut channels = s.channels.clone();
+                let mut places: Vec<Place> =
+                    s.channels.iter().cloned().map(Place::Channel).collect();
                 let mut placed = Ok(());
                 for hop in hops {
                     match hop {
-                        Ok(cs) => {
-                            for c in cs {
-                                if !channels.contains(&c) {
-                                    channels.push(c);
-                                }
-                            }
-                        }
+                        Ok(more) => merge_places(&mut places, more),
                         Err(why) => placed = Err(why),
                     }
                 }
-                Resolution::Settled(placed.map(|()| channels))
+                Resolution::Settled(placed.map(|()| places))
             }
         };
         out.push((id.clone(), resolution));
@@ -342,8 +502,18 @@ pub(crate) async fn resolve_batch<D: ReferenceDb>(
     out
 }
 
+/// Add to `places` those of `more` it does not hold.
+pub(crate) fn merge_places(places: &mut Vec<Place>, more: Vec<Place>) {
+    for place in more {
+        if !places.contains(&place) {
+            places.push(place);
+        }
+    }
+}
+
 /// The distinct ids the reference-kind events among `events` need resolved,
-/// leaving out those `known` answers and events the gate refuses unlooked-up.
+/// leaving out addresses, those `known` answers and events the gate refuses
+/// unlooked-up.
 pub(crate) fn wanted_targets(
     events: &[NostrEvent],
     known: &dyn Fn(&str) -> Option<Placement>,
@@ -356,7 +526,7 @@ pub(crate) fn wanted_targets(
             continue;
         }
         for id in targets {
-            if seen.insert(id.clone()) && known(&id).is_none() {
+            if address_of(&id).is_none() && seen.insert(id.clone()) && known(&id).is_none() {
                 out.push(id);
             }
         }
@@ -407,7 +577,7 @@ impl ReferenceDb for D1Reference {
 
 impl NostrRelayDO {
     /// Resolve the targets of every reaction, comment and report in an answer
-    /// together, into the memos [`Self::reference_target_channels`] reads. A
+    /// together, into the memos [`Self::reference_target_places`] reads. A
     /// failed statement memoises nothing.
     pub(crate) async fn prefetch_reference_targets(&self, events: &[NostrEvent]) {
         let now = auth::js_now_secs();
