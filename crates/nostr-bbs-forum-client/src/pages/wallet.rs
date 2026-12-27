@@ -47,6 +47,60 @@ const PACK_SATS: u64 = 2_000;
 /// What a transfer typically costs: shown before review, not charged by it.
 const FEE_HINT: u64 = 250;
 
+/// The link "How this works" gives to a chain's public data.
+#[derive(Debug, PartialEq, Eq)]
+struct ChainDataLink {
+    /// The words before the link.
+    label: &'static str,
+    /// Where it goes.
+    href: String,
+    /// What it reads.
+    text: String,
+}
+
+/// Where a member can look at `chain_id` outside this page: the public
+/// explorer where it can show the chain, otherwise the chain's sealed
+/// document on its mirror (`mirror`, no trailing slash), which is where
+/// this page reads the chain from. The explorer is never linked for a
+/// chain it reports as an unknown parent.
+fn chain_data_link(chain_id: &str, mirror: &str, explorer: bool) -> ChainDataLink {
+    if explorer {
+        ChainDataLink {
+            label: "Chain explorer: ",
+            href: format!("https://sidestr.com/explorer/?chain={chain_id}"),
+            text: "sidestr.com/explorer".to_string(),
+        }
+    } else {
+        let document = format!("{mirror}/chain.json");
+        ChainDataLink {
+            label: "Chain data, on its public mirror: ",
+            href: document.clone(),
+            text: document,
+        }
+    }
+}
+
+/// What a member whose wallet on `chain_id` is empty is told. Where the
+/// chain has a faucet they are pointed at it; where it has none the faucet
+/// is not mentioned, and they are told who can send them some.
+fn newcomer_text(chain_id: &str, ticker: &str, has_asset: bool, faucet: bool) -> String {
+    match (faucet, has_asset) {
+        (true, true) => format!(
+            "New here? Ask the {chain_id} faucet for a starter pack: {PACK_UNITS} {ticker} and {} sats.",
+            grouped(PACK_SATS)
+        ),
+        (true, false) => {
+            format!("New here? Ask the {chain_id} faucet for a starter pack of sats.")
+        }
+        (false, true) => format!(
+            "New here? Nothing hands out {ticker} on {chain_id}. A member who holds {ticker} can send you a starter pack from their wallet: {ticker} to tip with and sats for fees."
+        ),
+        (false, false) => format!(
+            "New here? Nothing hands out sats on {chain_id}. A member who holds some can send them to you from their wallet."
+        ),
+    }
+}
+
 /// Abridge a key, script or address ([`Abbrev::Wallet`], character-safe).
 fn short(s: &str) -> String {
     Abbrev::Wallet.apply(s)
@@ -664,19 +718,18 @@ fn ChainWallet(wallet: WalletStore, wallets: Wallets) -> impl IntoView {
                                 {empty.then(|| view! {
                                     <div class="rounded-lg border border-gray-600/50 p-3">
                                         <p class="text-sm text-gray-300">
-                                            {if has_asset {
-                                                format!("New here? Ask the {} faucet for a starter pack: {PACK_UNITS} {ticker} and {} sats.", profile.id, grouped(PACK_SATS))
-                                            } else {
-                                                format!("New here? Ask the {} faucet for a starter pack of sats.", profile.id)
-                                            }}
+                                            {newcomer_text(profile.id, ticker, has_asset, profile.faucet)}
                                         </p>
-                                        <button
-                                            class="mt-2 px-3 py-1.5 rounded-lg bg-gray-700/70 hover:bg-gray-700 text-sm text-gray-100 disabled:opacity-40"
-                                            disabled=move || faucet_busy.get()
-                                            on:click=ask_faucet
-                                        >
-                                            {move || if faucet_busy.get() { "Asking…" } else { "Ask the faucet" }}
-                                        </button>
+                                        // a chain without a faucet has no button to ask one
+                                        {profile.faucet.then(|| view! {
+                                            <button
+                                                class="mt-2 px-3 py-1.5 rounded-lg bg-gray-700/70 hover:bg-gray-700 text-sm text-gray-100 disabled:opacity-40"
+                                                disabled=move || faucet_busy.get()
+                                                on:click=ask_faucet
+                                            >
+                                                {move || if faucet_busy.get() { "Asking…" } else { "Ask the faucet" }}
+                                            </button>
+                                        })}
                                     </div>
                                 })}
                             </div>
@@ -904,8 +957,13 @@ fn ChainWallet(wallet: WalletStore, wallets: Wallets) -> impl IntoView {
                         <p class="text-amber-200/80">{format!("Only move {ticker} from this wallet. Other sidestr wallets don't know about {ticker} yet and could destroy it if you spend the same key's coins there.")}</p>
                     })}
                     <p>
-                        "Chain explorer: "
-                        <a class="text-amber-400 hover:text-amber-300" href=format!("https://sidestr.com/explorer/?chain={}", profile.id) target="_blank" rel="noopener noreferrer">"sidestr.com/explorer"</a>
+                        {
+                            let link = chain_data_link(profile.id, &profile.mirror, profile.explorer);
+                            view! {
+                                {link.label}
+                                <a class="text-amber-400 hover:text-amber-300 break-all" href=link.href target="_blank" rel="noopener noreferrer">{link.text}</a>
+                            }
+                        }
                         {profile.asset_id.clone().map(|id| view! { {format!(" · {ticker} asset id ")} <code class="text-xs break-all">{id}</code> })}
                     </p>
                 </div>
@@ -915,4 +973,62 @@ fn ChainWallet(wallet: WalletStore, wallets: Wallets) -> impl IntoView {
         </div>
     }
     .into_any()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The two older chains point a newcomer at their faucet, in the words
+    /// they always had; `sidestr:dream` has none and never names one.
+    #[test]
+    fn a_newcomer_is_pointed_at_a_faucet_only_where_there_is_one() {
+        assert_eq!(
+            newcomer_text("sidestr:dreamlab", "DREAM", true, true),
+            "New here? Ask the sidestr:dreamlab faucet for a starter pack: 100 DREAM and 2,000 sats."
+        );
+        assert_eq!(
+            newcomer_text("sidestr:dreamlab-txbt4", "BLAKES7", false, true),
+            "New here? Ask the sidestr:dreamlab-txbt4 faucet for a starter pack of sats."
+        );
+        let dream = newcomer_text("sidestr:dream", "DREAM", true, false);
+        assert_eq!(
+            dream,
+            "New here? Nothing hands out DREAM on sidestr:dream. A member who holds DREAM can send you a starter pack from their wallet: DREAM to tip with and sats for fees."
+        );
+        let bare = newcomer_text("sidestr:dream", "DREAM", false, false);
+        for text in [dream, bare] {
+            assert!(!text.to_lowercase().contains("faucet"), "{text}");
+        }
+    }
+
+    /// The explorer is linked, as it always was, for the chains it can
+    /// show; for `sidestr:dream` the page points at the mirror's document
+    /// and never at the explorer.
+    #[test]
+    fn the_explorer_is_linked_only_where_it_can_show_the_chain() {
+        for id in ["sidestr:dreamlab", "sidestr:dreamlab-txbt4"] {
+            let pin = chain::pin(id).unwrap();
+            assert_eq!(
+                chain_data_link(pin.id, pin.mirror, pin.explorer),
+                ChainDataLink {
+                    label: "Chain explorer: ",
+                    href: format!("https://sidestr.com/explorer/?chain={id}"),
+                    text: "sidestr.com/explorer".to_string(),
+                }
+            );
+        }
+        let pin = &chain::DREAM_TBTC5;
+        let link = chain_data_link(pin.id, pin.mirror, pin.explorer);
+        assert_eq!(link.label, "Chain data, on its public mirror: ");
+        assert_eq!(
+            link.href,
+            format!("{}/chain.json", chain::TBTC5_DEFAULT_MIRROR)
+        );
+        assert_eq!(link.text, link.href);
+        assert!(!link.href.contains("explorer"), "{}", link.href);
+        // a deployment's own mirror is the one named
+        let own = chain_data_link("sidestr:dream", "https://m.example/dream", false);
+        assert_eq!(own.href, "https://m.example/dream/chain.json");
+    }
 }

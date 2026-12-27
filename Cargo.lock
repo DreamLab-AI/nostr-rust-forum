@@ -5289,9 +5289,9 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
 name = "sidestr-agent"
-version = "0.6.0"
+version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "df8ed4601336b99749f55c1fd702bd857f6f4e87756263197985cee5cef7d6b5"
+checksum = "d55837d4e0273b7da9bc7ae34198d377c82e717f4169772a4789bc234c4a842c"
 dependencies = [
  "bech32 0.11.1",
  "bitcoin",
@@ -5309,9 +5309,9 @@ dependencies = [
 
 [[package]]
 name = "sidestr-core"
-version = "0.4.2"
+version = "0.4.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "653cae67acf8295790e2cf6535380fdffb95696216a57ef70a7e588d292cea4a"
+checksum = "3f6824627e33eb7241ff70ecbaa971cb5ace7ceee4f13245f546d4e704ce5cd6"
 dependencies = [
  "bech32 0.11.1",
  "bitcoin",
@@ -5363,9 +5363,9 @@ dependencies = [
 
 [[package]]
 name = "sidestr-wallet"
-version = "0.5.3"
+version = "0.5.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "467c2966c2a0953061e8b8c785d05c52a7422892e2170ed5d6903ca5e49f4f79"
+checksum = "c34eaafb625471875465a0f9be482d2f48a5a2b0be529ec81130d5a2bcdca72c"
 dependencies = [
  "bitcoin",
  "hex",

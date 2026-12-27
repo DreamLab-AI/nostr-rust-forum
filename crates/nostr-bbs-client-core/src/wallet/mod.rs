@@ -350,7 +350,7 @@ fn random_32() -> Option<[u8; 32]> {
 }
 
 /// Where a member's pending transactions on a chain are kept: namespaced by
-/// chain, so the two chains' lists never mix.
+/// chain, so the chains' lists never mix.
 fn pending_key(chain_id: &str, owner: &str) -> String {
     format!("sidestr.pending.{chain_id}.{owner}")
 }
@@ -1019,7 +1019,12 @@ impl WalletStore {
 
     /// Ask this chain's faucet for a starter pack (kind 23501). Signed with a
     /// throwaway key: the request names only the chain and the address to pay.
+    /// Refused, with nothing published, for a chain whose pin has no faucet
+    /// ([`chain::faucet_refusal`]): nobody would answer it.
     pub async fn request_faucet(&self, pubkey_hex: &str) -> Result<usize, String> {
+        if let Some(refusal) = chain::faucet_refusal(self.pin(), self.ticker()) {
+            return Err(refusal);
+        }
         let address =
             chain::address_of(self.pin(), pubkey_hex).ok_or("No wallet address for this key.")?;
         let secret = random_32().ok_or("This browser has no secure random source.")?;
@@ -1097,7 +1102,11 @@ mod tests {
             Some(format!("sidestr.pending.{me}"))
         );
         assert_eq!(legacy_pending_key(chain::TXBT4_CHAIN_ID, &me), None);
-        assert_ne!(legacy_pending_key(chain::CHAIN_ID, &me), Some(a));
+        assert_ne!(legacy_pending_key(chain::CHAIN_ID, &me), Some(a.clone()));
+        // the testnet5 chain has its own list and inherits nothing
+        let c = pending_key(chain::TBTC5_CHAIN_ID, &me);
+        assert!(c != a && c != b && c.contains("sidestr:dream."));
+        assert_eq!(legacy_pending_key(chain::TBTC5_CHAIN_ID, &me), None);
     }
 
     /// A transfer whose coin another mined transaction spent can never

@@ -38,6 +38,10 @@ the clients that read it, not by the producer.
    *Amended 2026-10-03 by [ADR-2021](ADR-2021-two-pinned-sidestr-chains-dreamlab-and-dreamlab-txbt4.md):
    the lock holds two compiled-in chains, `sidestr:dreamlab` and `sidestr:dreamlab-txbt4`; config
    still cannot name a third.*
+   *Amended 2026-12-26 by [ADR-2054](ADR-2054-dream-moves-to-sidestr-dream-beside-testnet5-as-a-third-pinned-chain.md):
+   DREAM is issued again on a third compiled-in chain, `sidestr:dream` beside testnet5, with a
+   supply of 1,000,000,000 and its own asset id. This chain's pin and the asset id above are
+   unchanged and kept for rollback; config still cannot name a chain that is not pinned.*
 2. **The identity key is the wallet, on this testnet chain only.** A member's receive script is
    `5120‖pubkey`, so anyone can pay anyone by npub, with nothing for the recipient to set up. This is
    a deliberate, scoped departure from agentbox ADR-2101 D3 (derived spend keys), which is proposed
@@ -62,6 +66,9 @@ the clients that read it, not by the producer.
 6. **Provisioning is one transaction.** A "starter pack" carries DREAM (on a 330-sat carrier) and
    plain sats (for the recipient's fees). It goes to a member or a registered agent by npub. The
    `sidestr-agent faucet` answers kind-23501 requests the same way, once per script per day.
+   *Amended 2026-12-26 by [ADR-2054](ADR-2054-dream-moves-to-sidestr-dream-beside-testnet5-as-a-third-pinned-chain.md):
+   a pin says whether its chain has a faucet. `sidestr:dream` has none, so the wallet offers none
+   there and publishes no request for it.*
 7. **Coins that carry DREAM are never spent as plain sats.** Plain payments select only coins the
    view reads as carrying nothing. Every built transfer is checked against the view before it is
    signed.

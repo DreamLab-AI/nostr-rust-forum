@@ -35,6 +35,18 @@ use crate::wallet::{use_wallets, ChainProfile, LoadStatus, SpendPath, WalletStor
 
 const PRESETS: [u64; 4] = [10, 25, 50, 100];
 
+/// What a member who holds none of a chain's asset reads in the tip panel.
+/// The faucet is named only where the chain has one.
+fn nothing_to_tip_text(ticker: &str, faucet: bool) -> String {
+    if faucet {
+        format!(
+            "You have no {ticker} yet. Members can send you some, or ask the faucet from your wallet."
+        )
+    } else {
+        format!("You have no {ticker} yet. A member who holds {ticker} can send you some.")
+    }
+}
+
 /// Group digits in threes: `12,500`.
 pub(crate) fn grouped(n: u64) -> String {
     let s = n.to_string();
@@ -323,7 +335,7 @@ pub(crate) fn TipControl(
         if bal == 0 {
             return view! {
                 {back}
-                <p class="text-xs text-gray-400">{format!("You have no {ticker} yet. Members can send you some, or ask the faucet from your wallet.")}</p>
+                <p class="text-xs text-gray-400">{nothing_to_tip_text(ticker, wallet.profile.faucet)}</p>
                 <a href=base_href("/wallet") class="mt-2 inline-block text-xs text-amber-400 hover:text-amber-300">"Open wallet →"</a>
             }.into_any();
         }
@@ -472,6 +484,18 @@ mod tests {
         assert_eq!(grouped(12_500), "12,500");
     }
 
+    #[test]
+    fn the_faucet_is_advised_only_where_the_chain_has_one() {
+        assert_eq!(
+            nothing_to_tip_text("DREAM", true),
+            "You have no DREAM yet. Members can send you some, or ask the faucet from your wallet."
+        );
+        assert_eq!(
+            nothing_to_tip_text("DREAM", false),
+            "You have no DREAM yet. A member who holds DREAM can send you some."
+        );
+    }
+
     /// The picker opens on the wallet's active chain, and on the first row
     /// when the active chain has no asset to tip in.
     #[test]
@@ -482,6 +506,11 @@ mod tests {
         // BLAKES7 not yet named: only dreamlab is a row, whatever is active
         assert_eq!(default_row(&rows[..1], chain::TXBT4_CHAIN_ID), 0);
         assert_eq!(default_row(&rows, "sidestr:other"), 0);
+        // the testnet5 chain is a row like any other when it is offered
+        let rows = [chain::TBTC5_CHAIN_ID, chain::TXBT4_CHAIN_ID];
+        assert_eq!(default_row(&rows, chain::TBTC5_CHAIN_ID), 0);
+        assert_eq!(default_row(&rows, chain::TXBT4_CHAIN_ID), 1);
+        assert_eq!(default_row(&rows, chain::CHAIN_ID), 0);
     }
 
     /// Totals are per asset, in the wallet's order, never summed, and an
