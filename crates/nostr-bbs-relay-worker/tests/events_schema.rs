@@ -141,7 +141,10 @@ fn ensure_schema_creates_events_before_altering_or_indexing_it() {
     let alter = lib
         .find("ALTER TABLE events ADD COLUMN d_tag")
         .expect("alter");
-    let index = lib.find("idx_events_replaceable").expect("index");
+    // The statement the schema pass runs; the repair for operators ends in `;`.
+    let index = lib
+        .find("idx_events_replaceable ON events(kind, pubkey, d_tag)\"")
+        .expect("index");
     assert!(create < alter && alter < index);
 }
 

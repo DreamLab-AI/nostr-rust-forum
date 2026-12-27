@@ -171,7 +171,7 @@ impl NostrRelayDO {
                     continue;
                 }
                 let ctx = self.resolve_viewer_context(authed_pubkey.clone()).await;
-                match self.authorize_event(event, &ctx, zones).await {
+                match self.authorize_event(event, &ctx, zones, None).await {
                     ReadDecision::Deliver => Some(event.clone()),
                     ReadDecision::DeliverAs(out) => Some(out),
                     ReadDecision::Withhold => continue,

@@ -91,7 +91,7 @@ impl NostrRelayDO {
             let mut allowed = Vec::with_capacity(candidates.len());
             for (pk, cat) in candidates {
                 let ctx = self.resolve_viewer_context(Some(pk.clone())).await;
-                match self.authorize_event(event, &ctx, &zones).await {
+                match self.authorize_event(event, &ctx, &zones, None).await {
                     ReadDecision::Withhold => {}
                     ReadDecision::Deliver | ReadDecision::DeliverAs(_) => allowed.push((pk, cat)),
                 }

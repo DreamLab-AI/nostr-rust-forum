@@ -1122,6 +1122,194 @@ fn every_post_named_counts_whoever_writes() {
     });
 }
 
+/// Whatever tag names it, and by id or by address, what is in a zone keeps what
+/// is said about it to that zone. The writer may write in every zone used here;
+/// the reader has the cohort of the boards' zones alone, the member of neither.
+#[test]
+#[ignore = "needs a local relay: scripts/tests/relay-handlers-local-relay.sh"]
+fn every_form_of_reference_is_judged_by_where_it_leads() {
+    let url = local_relay();
+    let [admin, member, writer, reader] = ["ADMIN", "MEMBER", "WRITER", "READER"]
+        .map(|who| Identity::from_env(&format!("RELAY_{who}_SK")).unwrap());
+    let original = sealed_original();
+    let unknown = "referenced event unknown";
+    let readable = "encrypted zone requires zone-key ciphertext";
+    let me = writer.pubkey();
+    let address = |kind: u64, d: &str| format!("{kind}:{me}:{d}");
+    let naming = |who: &Identity, kind: u64, tag: &str, target: &str| {
+        signed(who, kind, now_secs(), &[&[tag, target], &["p", me]], tag)
+    };
+    on_one_thread(async {
+        let mut a = RelaySession::connect(&url, &admin).await.unwrap();
+        let mut m = RelaySession::connect(&url, &member).await.unwrap();
+        let mut w = RelaySession::connect(&url, &writer).await.unwrap();
+        let mut r = RelaySession::connect(&url, &reader).await.unwrap();
+
+        // (what, its id, its address if it has one, whether the reader sees it)
+        let mut hidden: Vec<(&str, String, Option<String>, bool)> = Vec::new();
+        let mut named = Vec::new();
+        for (d, zone) in [
+            ("forms", Some("plain")),
+            ("forms-sealed", Some("sealed")),
+            ("forms-open", None),
+        ] {
+            let coord = address(30301, d);
+            let t: &[&[&str]] = &[&["d", d], &["title", "B"], &["col", "todo", "To do", "0"]];
+            let board = zoned(&writer, 30301, now_secs(), t, zone);
+            accepted(&w.publish(&board, &writer).await.unwrap());
+            let t: &[&[&str]] = &[&["d", d], &["a", &coord], &["title", "T"], &["s", "todo"]];
+            let card = zoned(&writer, 30302, now_secs(), t, zone);
+            accepted(&w.publish(&card, &writer).await.unwrap());
+            named.push([(board.id, coord), (card.id, address(30302, d))]);
+        }
+        let [plain, sealed, open]: [[(String, String); 2]; 3] = named.try_into().unwrap();
+        for (id, coord) in plain {
+            hidden.push(("board or card", id, Some(coord), true));
+        }
+        let t: &[&[&str]] = &[&["d", "forms"], &["title", "T"], &["start", "1900000000"]];
+        let date = zoned(&writer, 31923, now_secs(), t, Some("business"));
+        accepted(&w.publish(&date, &writer).await.unwrap());
+        let t: &[&[&str]] = &[&["d", "forms"], &["e", &date.id], &["status", "accepted"]];
+        let answer = signed(&writer, 31925, now_secs(), t, "");
+        accepted(&w.publish(&answer, &writer).await.unwrap());
+        let on_board: &[&[&str]] = &[&["d", "forms"], &["a", &address(30301, "forms")]];
+        let intent = zoned(&writer, 38000, now_secs(), on_board, Some("plain"));
+        accepted(&w.publish(&intent, &writer).await.unwrap());
+        hidden.push(("date", date.id, Some(address(31923, "forms")), false));
+        hidden.push(("answer", answer.id, Some(address(31925, "forms")), false));
+        hidden.push(("intent", intent.id, Some(address(38000, "forms")), true));
+
+        // What the relay says of something it does not have. An outsider reads
+        // the same, to the letter, of what is hidden from them.
+        let mut gone = std::collections::BTreeMap::new();
+        for kind in [7, 1111, 1984] {
+            for target in ["0f".repeat(32), address(31923, "gone")] {
+                let said = naming(&member, kind, "a", &target);
+                let answer = m.publish(&said, &member).await.unwrap();
+                refused(&answer, unknown);
+                let before = gone.insert(kind, format!("{answer:?}"));
+                assert!(before.is_none_or(|b| b == gone[&kind]));
+            }
+        }
+
+        for (what, id, coord, reader_sees) in &hidden {
+            for target in std::iter::once(id).chain(coord) {
+                for tag in ["e", "E", "q", "a", "A"] {
+                    // The tags are read alike for all three kinds.
+                    let kinds: &[u64] = if tag == "q" {
+                        &[7, 1111, 1984]
+                    } else {
+                        &[1111]
+                    };
+                    for &kind in kinds {
+                        let said = naming(&member, kind, tag, target);
+                        let answer = m.publish(&said, &member).await.unwrap();
+                        assert_eq!(format!("{answer:?}"), gone[&kind], "{what} by {tag}");
+                        for who in [&admin, &writer] {
+                            let session = if who.pubkey() == me { &mut w } else { &mut a };
+                            let said = naming(who, kind, tag, target);
+                            accepted(&session.publish(&said, who).await.unwrap());
+                            let asked = json!({"ids": [said.id]});
+                            for (reads, sees) in
+                                [(&mut m, false), (&mut r, *reader_sees), (&mut w, true)]
+                            {
+                                let seen = reads.query(asked.clone()).await.unwrap().len();
+                                assert_eq!(seen, usize::from(sees), "{what} by {tag}, kind {kind}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // An encrypted zone takes no readable comment on anything in it.
+        let mut encrypted = vec![original];
+        for (id, coord) in sealed {
+            encrypted.extend([id, coord]);
+        }
+        for target in &encrypted {
+            for tag in ["e", "E", "q", "a", "A"] {
+                for (session, who) in [(&mut a, &admin), (&mut w, &writer)] {
+                    let said = naming(who, 1111, tag, target);
+                    refused(&session.publish(&said, who).await.unwrap(), readable);
+                }
+                let said = naming(&member, 1111, tag, target);
+                let answer = m.publish(&said, &member).await.unwrap();
+                assert_eq!(format!("{answer:?}"), gone[&1111], "encrypted, by {tag}");
+            }
+        }
+
+        // What the relay does not have may be anything.
+        for target in ["0f".repeat(32), address(30023, "gone"), "neither".into()] {
+            for tag in ["e", "E", "q", "a", "A"] {
+                for (session, who) in [(&mut a, &admin), (&mut w, &writer)] {
+                    let said = naming(who, 1111, tag, &target);
+                    refused(&session.publish(&said, who).await.unwrap(), unknown);
+                }
+            }
+        }
+
+        // An open board and its card are for everyone, and so is a comment.
+        for (id, coord) in open {
+            for (tag, target) in [("e", &id), ("q", &id), ("a", &coord), ("q", &coord)] {
+                let said = naming(&member, 1111, tag, target);
+                accepted(&m.publish(&said, &member).await.unwrap());
+                let seen = r.query(json!({"ids": [said.id]})).await.unwrap().len();
+                assert_eq!(seen, 1, "open, by {tag}");
+            }
+        }
+    });
+}
+
+/// Only its sender and recipients write or read about a private message, and
+/// whoever may read a moderation event about that. A recipient's report reaches
+/// the admins.
+#[test]
+#[ignore = "needs a local relay: scripts/tests/relay-handlers-local-relay.sh"]
+fn what_someone_cannot_read_they_cannot_write_about() {
+    let url = local_relay();
+    let [admin, sender, recipient, outsider] = ["ADMIN", "WRITER", "MEMBER", "READER"]
+        .map(|who| Identity::from_env(&format!("RELAY_{who}_SK")).unwrap());
+    let people = [&admin, &sender, &recipient, &outsider];
+    on_one_thread(async {
+        let mut sessions = Vec::new();
+        for who in people {
+            sessions.push(RelaySession::connect(&url, who).await.unwrap());
+        }
+        let to: &[&str] = &["p", recipient.pubkey()];
+        let mut targets = Vec::new();
+        for kind in [4, 1059] {
+            let message = signed(&sender, kind, now_secs(), &[to], "secret");
+            accepted(&sessions[1].publish(&message, &sender).await.unwrap());
+            targets.push((message.id, [false, true, true, false]));
+        }
+        let t: &[&[&str]] = &[&["d", "about"], to, &["reason", "test"]];
+        let warning = signed(&admin, 30912, now_secs(), t, "test");
+        accepted(&sessions[0].publish(&warning, &admin).await.unwrap());
+        targets.push((warning.id, [true; 4]));
+
+        for (id, reads) in &targets {
+            for kind in [7, 1111, 1984] {
+                for (writer, who) in people.into_iter().enumerate() {
+                    let said = about(who, kind, &[id]);
+                    let answer = sessions[writer].publish(&said, who).await.unwrap();
+                    if !reads[writer] {
+                        refused(&answer, "referenced event unknown");
+                        continue;
+                    }
+                    accepted(&answer);
+                    for (reader, session) in sessions.iter_mut().enumerate() {
+                        let asked = json!({"ids": [said.id]});
+                        let seen = session.query(asked).await.unwrap().len();
+                        let sees = reads[reader] || (kind == 1984 && reader == 0);
+                        assert_eq!(seen, usize::from(sees), "kind {kind}, reader {reader}");
+                    }
+                }
+            }
+        }
+    });
+}
+
 /// With the indexes back the encrypted post is found: an admin's readable
 /// comment on it is refused for what it is, a reaction is accepted, and so is
 /// the deletion; the script then looks for the encrypted copy.
