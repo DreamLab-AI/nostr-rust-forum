@@ -6,8 +6,8 @@
 > [ADR-2045](adr/ADR-2045-stratum-node-replaces-native-pod-tier.md); private member storage is now a Stratum node
 > reached from the browser, which is not a `solid-pod-rs` consumer in this repository.
 
-**Generated:** 2026-05-17 (1.0.0-beta.2 / git control panel + JSS #464 + native pod tier, since removed); pins refreshed 2026-07-18 for kit 1.0.0-beta.5; pin re-checked 2026-12-20
-**Pin:** `solid-pod-rs` `0.5.0-alpha.27` from crates.io, a caret range rather than an exact pin (`Cargo.toml:211`, `default-features = false, features = ["core"]`; `Cargo.lock` resolves `0.5.0-alpha.27`). Superseded: `=0.5.0-alpha.4` (2026-07), git revs `4ac7670` alpha.14 / `8668792`
+**Generated:** 2026-05-17 (1.0.0-beta.2 / git control panel + JSS #464 + native pod tier, since removed); pins refreshed 2026-07-18 for kit 1.0.0-beta.5; pin re-checked 2026-12-27
+**Pin:** `solid-pod-rs` `0.5.0-alpha.30` from crates.io, a caret range rather than an exact pin (`Cargo.toml:219`, `default-features = false, features = ["core"]`; `Cargo.lock` resolves `0.5.0-alpha.30`). Superseded: `=0.5.0-alpha.4` (2026-07), git revs `4ac7670` alpha.14 / `8668792`
 **Purpose:** Track every NRF call into `solid_pod_rs::*` so upstream Solid/JSS
 parity bumps can be audited at a glance. Re-export shims are surfaces NRF
 re-publishes verbatim per the ADR-076/078 absorption; internal uses are call
