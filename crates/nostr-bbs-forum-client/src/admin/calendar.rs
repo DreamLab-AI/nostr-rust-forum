@@ -107,7 +107,7 @@ pub fn AdminCalendar() -> impl IntoView {
         let loading_timeout = loading;
         crate::utils::set_timeout_once(
             move || {
-                if loading_timeout.get_untracked() {
+                if loading_timeout.try_get_untracked() == Some(true) {
                     loading_timeout.set(false);
                 }
             },

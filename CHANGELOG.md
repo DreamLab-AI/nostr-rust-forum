@@ -42,13 +42,29 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
   unchanged.
 - **Every swipe on a post or topic row works, not only the first**, `nostr-bbs-forum-client`. After one swipe the card lost
   its `touch-action`, so the browser took later sideways swipes on it for itself and cancelled them.
+- **Another account's stored key is removed from a device only after a question**, `nostr-bbs-client-core` (both clients). No
+  relay or schema change.
+  - Signing in with an extension, a passkey or a key, creating an account, a sign-in code and the installed app's own key all
+    ask first when this browser holds a key of another account: "Another account is stored on this device". The question names
+    nobody. It says that the key can be got back only with that account's recovery key or passkey. Cancel, the first choice,
+    changes nothing.
+  - An installed app's key that was stored without its account is matched to its account. One that cannot be matched counts as
+    another account's.
+  - The installed app asks before it opens as its own account in a browser where another account signed in last.
+  - Logging out leaves an installed app that belongs to another account as it is.
+  - A window whose account was replaced from another window drops that account's key when it logs out or loads again.
+- **A first profile is published only with a name**, `nostr-bbs-forum-client`. When the member has typed no name in this session
+  and their profile has none, nothing is published and the page asks for a name, with a link to Settings.
+- **Leaving a page early no longer stops the client**, both clients. A page's timer that fires after the page has been left
+  does nothing: on the login page within two and a half seconds of opening it, and on a note, the events list and two admin
+  lists within ten.
 - **The relay socket always belongs to the account on the page**, `nostr-bbs-client-core` (both clients) and the forum's
   `/connect` page. No relay or schema change.
   - Switching account signs the first account out, its stored zone keys settled as at any sign-out, and opens a fresh page
     for the second (`zone_crypto::sign_out::SignOut::switch_to`). No other sign-in replaces an account that is signed in.
-  - A sign-in over an account that is locked on the device signs that one out: its name, picture, alerts, notification list,
-    last place and installed-app key are removed. Its drafts, read marks, followed topics, mutes and zone keys stay under
-    its own key until it returns.
+  - A sign-in over an account that is locked on the device signs that one out: its name, picture, alerts, notification list
+    and last place are removed. Its drafts, read marks, followed topics, bookmarks, recent searches, mutes and zone keys stay
+    under its own key until it returns.
   - A stored name and picture belong to one account and are never shown, kept or published for another. A page writes to the
     stored session of its own account only, and logging out there ends no other account's session. Names stored by earlier
     versions are read again from the member's profile.
