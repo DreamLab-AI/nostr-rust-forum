@@ -1,7 +1,7 @@
 //! Reversible section-local topic groups. The relay owns the index, never
 //! modifies a signed post and never needs a zone key.
 use super::{section_stats as stats, writes_closed, NostrRelayDO};
-use crate::{admin_standing::admin_refusal, auth, zone_config::ZoneConfig};
+use crate::{auth, trust::admin_refusal, zone_config::ZoneConfig};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 

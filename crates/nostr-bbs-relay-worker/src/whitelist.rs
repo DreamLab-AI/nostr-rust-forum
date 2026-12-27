@@ -441,6 +441,12 @@ pub async fn handle_set_admin(mut req: Request, env: &Env) -> Result<Response> {
     };
 
     let new_admin_status = body.is_admin.unwrap_or(false);
+    if new_admin_status {
+        if let Some(reason) = crate::trust::admin_grant_refusal(&target_pubkey, env).await {
+            let status = nostr_bbs_core::admin_standing::refusal_status(reason);
+            return json_response(env, &json!({ "error": reason }), status);
+        }
+    }
     let db = env.d1("DB")?;
 
     // Safety: prevent demoting yourself if you're the last admin

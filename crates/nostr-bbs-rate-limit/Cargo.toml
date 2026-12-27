@@ -19,6 +19,7 @@ js-sys = { workspace = true }
 wasm-bindgen = { workspace = true }
 async-trait = { workspace = true }
 nostr-bbs-core = { workspace = true }
+serde = { workspace = true }
 sha2 = { workspace = true }
 hex = { workspace = true }
 

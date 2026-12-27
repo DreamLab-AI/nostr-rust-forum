@@ -8,6 +8,7 @@ use super::*;
 use crate::schema_replay_tests::deployed;
 use crate::trust::{SuspensionRow, SUSPENSION_SQL};
 use crate::user_admin::{SET_SILENCED_SQL, SET_SUSPENDED_SQL};
+use nostr_bbs_core::admin_standing::{SILENCED, SUSPENDED};
 use rusqlite::{params, Connection};
 
 const NOW: i64 = 1_000;
@@ -217,6 +218,8 @@ struct Relay {
     signed_in: Option<&'static str>,
     /// (device, owner, whether the relay remembers it yet)
     devices: Vec<(&'static str, &'static str, bool)>,
+    /// Whether those keys are revoked.
+    revoked: bool,
     suspended: Vec<&'static str>,
     silenced: Vec<&'static str>,
     banned: Vec<&'static str>,
@@ -288,9 +291,10 @@ fn answer(relay: &Relay, kind: u64, author: &str) -> Option<&'static str> {
         content: String::new(),
         sig: String::new(),
     };
-    // As the handler does: the owner of a gift wrap's author is not looked up.
+    // As the handler does: the owner of a gift wrap's author is not looked up, and
+    // a revoked key acts for nobody.
     let owner = block_on(relay.owner(author)).ok().flatten();
-    let owner = owner.filter(|_| needs_owner_lookup(kind));
+    let owner = owner.filter(|_| needs_owner_lookup(kind) && !relay.revoked);
     let owner = owner.as_deref().unwrap_or(author);
     let subjects = super::super::nip_handlers::sanction_subjects(author, owner);
     block_on(refusal(relay, 1, &event, &subjects))
@@ -348,9 +352,12 @@ fn a_sanctioned_members_connection_sends_nothing_for_anyone() {
 
 /// The owner's sanction holds for a device key that signs or is signed in, also
 /// before the relay remembers whose it is, and for one that signs a gift wrap.
+/// Revoking the key does not free it.
 #[test]
 fn a_device_key_answers_for_its_owner() {
-    for (mut relay, why) in sanctions("owner") {
+    let owners = [false, true].map(|revoked| sanctions("owner").map(|case| (revoked, case)));
+    for (revoked, (mut relay, why)) in owners.into_iter().flatten() {
+        relay.revoked = revoked;
         for remembered in [true, false] {
             relay.devices = vec![("device", "owner", remembered)];
             relay.signed_in = Some("device");
@@ -362,7 +369,10 @@ fn a_device_key_answers_for_its_owner() {
             assert_eq!(answer(&relay, 1059, "one-time"), None);
         }
         relay.devices = vec![("device", "owner", true)];
-        assert_eq!(answer(&relay, 1, "device"), Some(why));
+        for by in ["device", "another"] {
+            relay.signed_in = Some(by);
+            assert_eq!(answer(&relay, 1, "device"), Some(why), "{by}, {revoked}");
+        }
     }
     // A sanction on the device key alone leaves its owner's own key free.
     for (mut relay, why) in sanctions("device") {

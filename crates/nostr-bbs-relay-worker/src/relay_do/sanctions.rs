@@ -8,7 +8,7 @@
 //!
 //! - A suspended or silenced member publishes nothing, of any kind, and an admin
 //!   is not exempt (`trust::check_suspension`, ADR-2014). Nor does such an admin
-//!   change anything by a request that is no event (`crate::admin_standing`).
+//!   change anything by a request that is no event (`nostr_bbs_core::admin_standing`).
 //! - A banned or muted member keeps their own lists and settings. A kind is
 //!   refused unless [`allowed_while_sanctioned`] names it, so a kind this relay
 //!   does not know yet is refused too. Admins are exempt.
@@ -19,6 +19,7 @@
 //! A sanction or an owner that could not be looked up refuses, and the refusal
 //! says that it can be tried again.
 
+use nostr_bbs_core::admin_standing::suspension_refusal;
 use nostr_bbs_core::event::NostrEvent;
 use nostr_bbs_core::BANNED_OR_MUTED_REFUSAL;
 
@@ -37,28 +38,6 @@ use crate::trust::{self, LookupFailed};
 ///   sign in to read.
 pub fn allowed_while_sanctioned(kind: u64) -> bool {
     matches!(kind, 3 | 10002 | 10050 | 22242 | 24133 | 30078)
-}
-
-/// The refusal of anything a suspended member sends.
-const SUSPENDED: &str = "blocked: account suspended";
-/// The refusal of anything a silenced member sends.
-const SILENCED: &str = "blocked: account silenced (read-only)";
-
-/// Why every event is refused to those with these standings, each `(suspended,
-/// silenced)`, if it is. One that could not be looked up refuses as well, but can
-/// be tried again.
-pub(crate) fn suspension_refusal(
-    standings: &[Result<(bool, bool), LookupFailed>],
-) -> Option<&'static str> {
-    if standings.iter().any(|s| matches!(s, Ok((true, _)))) {
-        Some(SUSPENDED)
-    } else if standings.iter().any(|s| matches!(s, Ok((_, true)))) {
-        Some(SILENCED)
-    } else if standings.contains(&Err(LookupFailed)) {
-        Some(nip42::LOOKUP_FAILED_REASON)
-    } else {
-        None
-    }
 }
 
 /// The keys whose standing decides, each once: those the event was signed for
@@ -98,9 +77,10 @@ fn sanction_refusal(kind: u64, standings: &[Block], now: i64) -> Option<&'static
 pub(crate) trait Standings {
     /// Whoever is signed in on the connection.
     fn signed_in(&self, session_id: u64) -> Option<String>;
-    /// The owner of a device key, remembered for a minute.
+    /// The member whose device key it is or, once revoked, was: a sanction on them
+    /// holds for it all the same. Remembered for a minute.
     async fn owner(&self, key: &str) -> Result<Option<String>, LookupFailed>;
-    /// The owner of a device key, looked up now.
+    /// The same, looked up now.
     async fn owner_now(&self, key: &str) -> Result<Option<String>, LookupFailed>;
     /// Whether the member is `(suspended, silenced)`.
     async fn suspension(&self, key: &str) -> Result<(bool, bool), LookupFailed>;
@@ -145,14 +125,16 @@ async fn refusal<S: Standings>(
     }
     let connection: Vec<&str> = connection.iter().map(String::as_str).collect();
     // The author of a gift wrap is nearly always a one-time key, so its owner is
-    // not looked up before this.
-    let wrapped_by = if wrap && signed_in.as_ref() != Some(&event.pubkey) {
+    // not looked up before this. That of a revoked key is not in `author`.
+    let signed_for = if signed_in.as_ref() == Some(&event.pubkey) {
+        None
+    } else if wrap {
         known(relay.owner_now(&event.pubkey).await)
     } else {
-        None
+        known(relay.owner(&event.pubkey).await)
     };
     let mut author = author.to_vec();
-    author.extend(wrapped_by.as_deref());
+    author.extend(signed_for.as_deref());
 
     for key in answerable((&author, false), (&connection, false)) {
         standings.push(relay.suspension(key).await);
@@ -182,12 +164,16 @@ impl Standings for NostrRelayDO {
     }
 
     async fn owner(&self, key: &str) -> Result<Option<String>, LookupFailed> {
-        let owner = self.effective_pubkey(key).await?;
-        Ok((owner != key).then_some(owner))
+        if !self.device_keys_enabled() {
+            return Ok(None);
+        }
+        let link = self.cached_device_link(key).await?;
+        Ok(link.map(|link| link.owner_pubkey))
     }
 
     async fn owner_now(&self, key: &str) -> Result<Option<String>, LookupFailed> {
-        trust::device_owner_if_enabled(key, &self.env).await
+        let link = trust::device_link_if_enabled(key, &self.env).await?;
+        Ok(link.map(|link| link.owner_pubkey))
     }
 
     async fn suspension(&self, key: &str) -> Result<(bool, bool), LookupFailed> {
