@@ -93,10 +93,34 @@ fn same_post(text: &str) -> String {
 /// The posts on their way to the relay, by member, section and text. It
 /// outlives the box a post was sent from: a box opened on the same draft
 /// meanwhile holds the text too, and must not send it a second time.
-#[derive(Clone, Copy, Default)]
-pub struct PostsWaiting(Waiting);
+///
+/// It also remembers which post such a reply quotes until it is accepted, so
+/// that a box opened on it again is the same reply.
+#[derive(Clone, Copy)]
+pub struct PostsWaiting(Waiting, StoredValue<HashMap<String, (String, String)>>);
+
+impl Default for PostsWaiting {
+    fn default() -> Self {
+        Self(Waiting::default(), StoredValue::new(HashMap::new()))
+    }
+}
 
 impl PostsWaiting {
+    /// `text` goes out as a reply in `topic` that quotes `quote`.
+    fn set_quote(self, member: &str, topic: &str, text: &str, quote: Option<(String, String)>) {
+        let key = Self::key(member, topic, text);
+        self.1.update_value(|quotes| match quote {
+            Some(quote) => drop(quotes.insert(key, quote)),
+            None => drop(quotes.remove(&key)),
+        });
+    }
+
+    /// The post `text` quoted when it was last sent in `topic`.
+    fn quote(self, member: &str, topic: &str, text: &str) -> Option<(String, String)> {
+        let key = Self::key(member, topic, text);
+        self.1.with_value(|quotes| quotes.get(&key).cloned())
+    }
+
     fn key(member: &str, scope: &str, text: &str) -> String {
         asked(&[member, scope, &same_post(text)])
     }
@@ -110,6 +134,13 @@ impl PostsWaiting {
     fn start(self, member: &str, scope: &str, text: &str) -> Option<WaitingFor> {
         self.0.start(&Self::key(member, scope, text))
     }
+}
+
+/// What tells one post from another after silence: who writes, `tags` (the
+/// section, the topic and the post quoted) and the text.
+fn post_key(member: &str, tags: &[Vec<String>], text: &str) -> String {
+    let tags = serde_json::json!(tags).to_string();
+    asked(&[member, &tags, &same_post(text)])
 }
 
 thread_local! {
@@ -2428,6 +2459,25 @@ fn PostComposer(
         }
     });
 
+    // A reply sent from here before the member left quotes the same post. Once,
+    // when the topic is known: from then on the choice is the member's.
+    if let Some(topic) = topic {
+        Effect::new(move |done: Option<bool>| {
+            if done == Some(true) {
+                return true;
+            }
+            let Some(root) = topic.get() else {
+                return false;
+            };
+            let me = auth.pubkey().get_untracked().unwrap_or_default();
+            let quote = text.with_untracked(|t| posts.quote(&me, &root.id, t));
+            if quote.is_some() && reply_to.with_untracked(Option::is_none) {
+                reply_to.set(quote);
+            }
+            true
+        });
+    }
+
     let submit = {
         let cid = channel_id.clone();
         let relay = relay.clone();
@@ -2460,18 +2510,16 @@ fn PostComposer(
                 return;
             };
             let topic_id = topic.and_then(|t| t.get_untracked()).map(|r| r.id);
+            let key = post_key(&me, &tags, &body);
+            if let Some(topic_id) = &topic_id {
+                posts.set_quote(&me, topic_id, &body, rtarget);
+            }
             let cid = cid.clone();
             let relay = relay.clone();
             sending.set(true);
 
             wasm_bindgen_futures::spawn_local(async move {
                 let sent = same_post(&body);
-                let key = asked(&[
-                    me.as_str(),
-                    &cid,
-                    topic_id.as_deref().unwrap_or_default(),
-                    &sent,
-                ]);
                 // Resolve @handles against ProfileCache
                 if let Some(pc) = profiles {
                     let handles: Vec<String> = body
@@ -2536,6 +2584,9 @@ fn PostComposer(
                             let _ = text.try_set(String::new());
                         }
                         let _ = reply_to.try_set(None);
+                        if let Some(topic_id) = &topic_id {
+                            posts.set_quote(&me, topic_id, &sent, None);
+                        }
                         // Its callback goes with it, and would panic;
                         // what stays is the draft, now sent.
                         if !sending.is_disposed() {
@@ -2716,7 +2767,10 @@ fn PostComposer(
 
 #[cfg(test)]
 mod tests {
-    use super::{board_card, board_card_memo, BoardWait, PostsWaiting};
+    use super::{
+        board_card, board_card_memo, post_key, topic_reply_tags, topic_root_tags, BoardWait,
+        PostsWaiting,
+    };
     use leptos::prelude::*;
     use nostr_bbs_client_core::relay::sign_in::SignIn;
     use nostr_bbs_client_core::utils::host::virtual_time as clock;
@@ -2740,6 +2794,38 @@ mod tests {
         });
         clock::settle();
         (owner, card, attempt, sign_in)
+    }
+
+    #[test]
+    fn a_post_is_the_same_only_with_its_topic_and_the_post_it_quotes() {
+        let tags = |topic, quote| topic_reply_tags("board", topic, "author", quote);
+        let key = |tags: &[Vec<String>], text| post_key("me", tags, text);
+        let first = key(&tags("topic", None), "Thanks");
+        assert_eq!(first, key(&tags("topic", None), " Thanks\n"));
+        assert_ne!(first, key(&tags("other topic", None), "Thanks"));
+        assert_ne!(first, key(&tags("topic", Some(("post", "pk"))), "Thanks"));
+        assert_ne!(first, key(&topic_root_tags("board"), "Thanks"));
+        assert_ne!(first, key(&tags("topic", None), "Thanks!"));
+        assert_ne!(first, post_key("you", &tags("topic", None), "Thanks"));
+    }
+
+    #[test]
+    fn a_reply_keeps_the_post_it_quotes_until_it_is_accepted() {
+        Owner::new().with(|| {
+            let posts = PostsWaiting::default();
+            let quote = Some(("post".to_string(), "pk".to_string()));
+            posts.set_quote("me", "topic", "Yes\n", quote.clone());
+            assert_eq!(posts.quote("me", "topic", "Yes"), quote);
+            for (member, topic, text) in [
+                ("me", "topic", "Yes, but"),
+                ("me", "other", "Yes"),
+                ("you", "topic", "Yes"),
+            ] {
+                assert_eq!(posts.quote(member, topic, text), None);
+            }
+            posts.set_quote("me", "topic", "Yes", None);
+            assert_eq!(posts.quote("me", "topic", "Yes"), None);
+        });
     }
 
     #[test]

@@ -45,7 +45,8 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
   - The reload onto a new build of the forum waits while a reply is on its way, so that one that is refused is kept.
   - In the BBS, "Send" is off for a text that is on its way, also after the member has left and come back, and a box that
     still holds a post is cleared when the relay accepts it. When the relay does not answer, "Send" sends the same event
-    again, of which the relay stores one. This holds until the page is reloaded.
+    again, of which the relay stores one, as long as the topic and the post it quotes are the same. A reply box opened again
+    on such a text quotes the same post. This holds until the page is reloaded.
   - An edit, an event or a forum topic that fails after its form has closed is not kept; the message says so.
   - When the relay does not answer, the message says that there was no answer, and to check before sending again.
   - The BBS says that a post was deleted only once the relay has accepted the deletion, and shows a refusal.
