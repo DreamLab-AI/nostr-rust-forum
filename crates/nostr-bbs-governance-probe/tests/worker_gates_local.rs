@@ -884,3 +884,155 @@ fn a_kanban_case_is_served_to_admins_and_whoever_asked() {
         }
     });
 }
+
+/// The auth worker's admin routes that write, for an admin in the state the script
+/// has set: each is refused with `GATES_REFUSAL`, or by none of that when it is
+/// empty. What an admin reads is served in every state.
+#[test]
+#[ignore = "needs a local auth worker: scripts/tests/worker-gates-local.sh"]
+fn a_sanctioned_admin_writes_nothing() {
+    let base = local("GATES_AUTH");
+    let refusal = std::env::var("GATES_REFUSAL").unwrap();
+    let admin = Identity::from_env("GATES_ADMIN_SK").unwrap();
+    on_one_thread(async {
+        // The worker allows 20 requests a minute from one address.
+        let from = |n: usize| {
+            let mut headers = reqwest::header::HeaderMap::new();
+            let address = format!("198.51.100.{}", n + 1);
+            headers.insert("CF-Connecting-IP", address.parse().unwrap());
+            Http::with_headers(headers).unwrap()
+        };
+        let http = from(100);
+        let url = format!("{base}/api/admins");
+        let read = http.get_signed(&admin, &url).await.unwrap();
+        assert_eq!(read.status, 200);
+        let routes = [
+            "/api/admins/add",
+            "/api/admins/remove",
+            "/api/admins/delete-member",
+            "/api/mod/ban",
+            "/api/mod/reports/x/action",
+            "/api/admin/registrations/dismiss",
+            "/api/admin/user-groups",
+            "/api/welcome/configure",
+            "/api/welcome/set-bot-key",
+            "/api/welcome/test",
+            "/api/wot/set-referente",
+            "/api/wot/refresh",
+            "/api/wot/override/add",
+            "/api/governance/agents/register",
+            "/api/governance/agents/provision",
+            "/api/governance/agents/case-prefix",
+            "/api/governance/agents/revoke",
+            "/api/governance/roles/grant",
+            "/api/governance/roles/revoke",
+        ];
+        for (n, route) in routes.into_iter().enumerate() {
+            let http = from(n);
+            // Not a request any of them carries out.
+            let body = serde_json::json!({ "pubkey": "nobody", "n": refusal });
+            let url = format!("{base}{route}");
+            let answer = http.post_signed(&admin, &url, &body).await.unwrap();
+            if refusal.is_empty() {
+                let said = answer.body["error"].as_str().unwrap_or_default();
+                assert!(!said.starts_with("blocked: "), "{route}: {said}");
+                assert!(!said.starts_with("error: "), "{route}: {said}");
+                assert!(![401, 403].contains(&answer.status), "{route}: {said}");
+            } else {
+                let status = if refusal.starts_with("error: ") {
+                    503
+                } else {
+                    403
+                };
+                assert_eq!(answer.status, status, "{route}: {}", answer.body);
+                assert_eq!(answer.body["error"], refusal.as_str(), "{route}");
+            }
+        }
+    });
+}
+
+/// A registered device key is not made an admin, and one that is already both
+/// answers for its owner: revoked, or its owner deleted, it is held to the owner's
+/// suspension still. Run once for each `GATES_STEP`, against the auth worker and the
+/// relay in turn, on one database.
+#[test]
+#[ignore = "needs local auth and relay workers: scripts/tests/worker-gates-local.sh"]
+fn a_device_key_frees_nobody_of_a_suspension() {
+    let base = local("GATES_AUTH");
+    let step = std::env::var("GATES_STEP").unwrap();
+    let id = |name: &str| Identity::from_env(&format!("GATES_{name}_SK")).unwrap();
+    let (owner, other, device) = (id("ADMIN"), id("READER"), id("OWNER"));
+    let refused = "blocked: a device key cannot be made an admin";
+    let suspended = "blocked: account suspended";
+    on_one_thread(async {
+        let http = Http::new().unwrap();
+        let sent = std::cell::Cell::new(0);
+        // Asks, and expects to be let through (no reason) or refused with it.
+        let ask = async |by: &Identity, route: &str, mut body: serde_json::Value, why: &str| {
+            // Two equal requests in one second are a replay.
+            sent.set(sent.get() + 1);
+            body["n"] = json!(sent.get());
+            let url = format!("{base}{route}");
+            let answer = http.post_signed(by, &url, &body).await.unwrap();
+            let said = answer.body["error"].as_str().unwrap_or_default();
+            assert_eq!(said, why, "{step}: {route}");
+            assert_eq!(answer.status == 200, why.is_empty(), "{step}: {route}");
+        };
+        let of = |id: &Identity| json!({ "pubkey": id.pubkey() });
+        let grant = json!({ "pubkey": device.pubkey(), "is_admin": true });
+        let demote = json!({ "pubkey": other.pubkey(), "is_admin": false });
+        match step.as_str() {
+            "register" => {
+                let now = net::now_secs();
+                let link = |device: &Identity, owner: &Identity| {
+                    let proof = nostr_bbs_core::UnsignedEvent {
+                        pubkey: device.pubkey().into(),
+                        created_at: now,
+                        kind: 27236,
+                        tags: vec![
+                            vec!["owner".into(), owner.pubkey().into()],
+                            vec!["exp".into(), (now + 120).to_string()],
+                        ],
+                        content: String::new(),
+                    };
+                    let proof = device.sign(proof).unwrap();
+                    json!({ "device_pubkey": device.pubkey(), "device_proof": proof })
+                };
+                let register = "/api/devices/register";
+                ask(&owner, register, link(&device, &owner), "").await;
+                let nested = "a device key cannot register device keys";
+                ask(&device, register, link(&id("OTHER"), &device), nested).await;
+                ask(&owner, "/api/admins/add", of(&device), refused).await;
+            }
+            "suspend" => {
+                ask(&owner, "/api/whitelist/set-admin", grant, refused).await;
+                let suspend = json!({ "pubkey": owner.pubkey(), "duration": "1d" });
+                ask(&other, "/api/admin/suspend", suspend, "").await;
+                ask(&device, "/api/admin/suspend", of(&owner), suspended).await;
+            }
+            "revoke" => {
+                ask(&device, "/api/admins/remove", of(&other), suspended).await;
+                let lost = json!({ "device_pubkey": device.pubkey() });
+                ask(&owner, "/api/devices/revoke", lost, "").await;
+                ask(&device, "/api/admins/remove", of(&other), suspended).await;
+                ask(&other, "/api/admins/add", of(&device), refused).await;
+            }
+            "lift" => {
+                ask(&device, "/api/admin/suspend", of(&owner), suspended).await;
+                ask(
+                    &device,
+                    "/api/whitelist/set-admin",
+                    demote.clone(),
+                    suspended,
+                )
+                .await;
+                ask(&other, "/api/whitelist/set-admin", grant, refused).await;
+                ask(&other, "/api/admin/user/delete", of(&owner), "").await;
+                ask(&device, "/api/whitelist/set-admin", demote, suspended).await;
+                // Still an admin.
+                ask(&other, "/api/admin/notes", of(&device), "").await;
+            }
+            step => panic!("{step}"),
+        }
+    });
+}

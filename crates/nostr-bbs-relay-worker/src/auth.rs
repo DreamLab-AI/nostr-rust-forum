@@ -244,7 +244,8 @@ pub async fn require_nip98_admin(
 }
 
 /// [`require_nip98_admin`], for a request that writes: a suspended or silenced
-/// admin is refused, as for every event of theirs ([`crate::admin_standing`]).
+/// admin is refused, as for every event of theirs
+/// ([`nostr_bbs_core::admin_standing`]).
 pub async fn require_nip98_active_admin(
     auth_header: Option<&str>,
     request_url: &str,
@@ -267,11 +268,10 @@ pub async fn require_nip98_active_admin_or_own(
     env: &Env,
 ) -> Result<String, (serde_json::Value, u16)> {
     let admin = require_nip98_admin(auth_header, request_url, method, body, env).await?;
-    match crate::admin_standing::admin_refusal(&admin, lifts, env).await {
+    match crate::trust::admin_refusal(&admin, lifts, env).await {
         None => Ok(admin),
         Some(reason) => {
-            let failed = reason == crate::relay_do::nip42::LOOKUP_FAILED_REASON;
-            let status = if failed { 503 } else { 403 };
+            let status = nostr_bbs_core::admin_standing::refusal_status(reason);
             Err((serde_json::json!({ "error": reason }), status))
         }
     }

@@ -44,7 +44,7 @@ use serde_json::{json, Value};
 use wasm_bindgen::JsValue;
 use worker::{Env, Response, Result};
 
-use crate::admin::{canonical_url, is_admin, now_secs, require_authed};
+use crate::admin::{canonical_url, is_active_admin, is_admin, now_secs, require_authed};
 use crate::http::{error_json, json_response};
 
 /// Event kind of the member-signed authorization of an inbox key (the proof
@@ -607,7 +607,7 @@ pub async fn handle_revoke(
         Ok(pk) => pk,
         Err(b) => return json_response(env, &b, 401),
     };
-    let admin = is_admin(&caller, env).await;
+    let admin = is_active_admin(&caller, env).await;
     let r = do_revoke(&store(env)?, &caller, admin, body).await;
     reply(env, r)
 }
@@ -659,7 +659,7 @@ pub async fn handle_epoch(
         Ok(pk) => pk,
         Err(b) => return json_response(env, &b, 401),
     };
-    let admin = is_admin(&caller, env).await;
+    let admin = is_active_admin(&caller, env).await;
     let r = do_epoch(&store(env)?, &caller, admin, body, now_secs()).await;
     reply(env, r)
 }

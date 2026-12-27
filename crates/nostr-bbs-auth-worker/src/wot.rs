@@ -26,7 +26,7 @@ use serde_json::json;
 use wasm_bindgen::JsValue;
 use worker::{Env, Response, Result};
 
-use crate::admin::{canonical_url, now_secs, require_admin};
+use crate::admin::{canonical_url, now_secs, require_active_admin, require_admin};
 use crate::http::{error_json, json_response};
 
 // ---------------------------------------------------------------------------
@@ -219,7 +219,7 @@ pub async fn handle_set_referente(
 ) -> Result<Response> {
     let url = canonical_url(origin, "/api/wot/set-referente");
     if let Err((body, status)) =
-        require_admin(auth_header, &url, "POST", Some(body_bytes), env).await
+        require_active_admin(auth_header, &url, "POST", Some(body_bytes), env).await
     {
         return json_response(env, &body, status);
     }
@@ -273,7 +273,7 @@ pub async fn handle_refresh(
 ) -> Result<Response> {
     let url = canonical_url(origin, "/api/wot/refresh");
     if let Err((body, status)) =
-        require_admin(auth_header, &url, "POST", Some(body_bytes), env).await
+        require_active_admin(auth_header, &url, "POST", Some(body_bytes), env).await
     {
         return json_response(env, &body, status);
     }
@@ -384,7 +384,7 @@ pub async fn handle_override(
 ) -> Result<Response> {
     let url = canonical_url(origin, path);
     if let Err((body, status)) =
-        require_admin(auth_header, &url, "POST", Some(body_bytes), env).await
+        require_active_admin(auth_header, &url, "POST", Some(body_bytes), env).await
     {
         return json_response(env, &body, status);
     }

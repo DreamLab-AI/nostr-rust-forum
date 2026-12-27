@@ -10,11 +10,21 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 - **`solid-pod-rs` 0.5.0-alpha.30** (was alpha.27; still a caret requirement). The earlier versions are yanked from crates.io.
   The pod worker reads access rules with it, and refuses a rule that names the parser's reserved placeholder host however it
   is written. Nothing else the kit uses from the crate changes.
-- **A suspended or silenced admin changes nothing on the relay**, `nostr-bbs-relay-worker`. No schema change.
-  - Every request of theirs that writes is refused, as their events are: who is a member or an admin, groups, suspending and
-    silencing, notes, zone keys, topics, and what is shown.
+- **A suspended or silenced admin changes nothing**, `nostr-bbs-relay-worker`, `nostr-bbs-auth-worker`, `nostr-bbs-core`,
+  `nostr-bbs-rate-limit`. No schema change.
+  - On the relay, every request of theirs that writes is refused, as their events are: who is a member or an admin, groups,
+    suspending and silencing, notes, zone keys, topics, and what is shown.
   - The one exception: when no other admin is in good standing, an admin can lift their own suspension or silence. The admins
     of `ADMIN_PUBKEYS` count as admins here. So a relay always has an admin who can act.
+  - The admin routes of `nostr-bbs-auth-worker` that write follow the same rule: admins, members, moderation, registrations,
+    groups, welcome, web of trust, governance and epoch keys. On a route that is open to others too, such an admin has only
+    the rights everyone has. Lifting a state is done on the relay.
+  - A key registered as a device key cannot be made an admin. One that is both answers for its owner, whether or not
+    `DEVICE_KEYS_ENABLED` is on, `ADMIN_PUBKEYS` included.
+  - A device key answers for its owner's suspension, silence, ban or mute after it is revoked too, and keeps a suspension or
+    silence when its owner is deleted. Revoking stays open to a sanctioned member, for a lost device. A device key cannot
+    register device keys.
+  - The rule is in `nostr-bbs-core` (`admin_standing`), and what it reads in `nostr-bbs-rate-limit` (`admin_standing`).
   - When the relay cannot look up a suspension, a silence or the owner of a device key, it refuses with "try again", as it does
     for a ban. The admin routes then answer `503`.
 - **What names something the relay cannot place is its author's**, `nostr-bbs-relay-worker`. No schema change.

@@ -20,7 +20,13 @@
 //! before verifying: the token's clock is checked against the request-arrival
 //! time, the transfer is capped at [`MAX_TRANSFER_SECS`], and replay rows live
 //! for [`ARRIVAL_REPLAY_TTL_SECS`] so a slow replay cannot outlast them.
+//!
+//! ## Standing of admins
+//!
+//! [`admin_standing`] reads from the relay's database whether a member is
+//! suspended or silenced, and whether an admin's request may change anything.
 
+pub mod admin_standing;
 mod replay;
 
 pub use replay::{

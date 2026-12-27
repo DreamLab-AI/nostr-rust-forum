@@ -32,7 +32,7 @@ use std::collections::HashSet;
 use wasm_bindgen::JsValue;
 use worker::{Env, Response, Result};
 
-use crate::admin::{canonical_url, now_secs, require_admin, require_authed};
+use crate::admin::{canonical_url, now_secs, require_active_admin, require_admin, require_authed};
 use crate::http::{error_json, json_response};
 
 // ---------------------------------------------------------------------------
@@ -194,10 +194,11 @@ pub async fn handle_action(
     };
 
     let url = canonical_url(origin, path);
-    let admin_pubkey = match require_admin(auth_header, &url, "POST", Some(body_bytes), env).await {
-        Ok(pk) => pk,
-        Err((body, status)) => return json_response(env, &body, status),
-    };
+    let admin_pubkey =
+        match require_active_admin(auth_header, &url, "POST", Some(body_bytes), env).await {
+            Ok(pk) => pk,
+            Err((body, status)) => return json_response(env, &body, status),
+        };
 
     let body: ActionBody = match serde_json::from_slice(body_bytes) {
         Ok(b) => b,
@@ -545,7 +546,7 @@ pub async fn handle_report_action(
 ) -> Result<Response> {
     let path = format!("/api/mod/reports/{report_id}/action");
     let url = canonical_url(origin, &path);
-    let admin = match require_admin(auth_header, &url, "POST", Some(body_bytes), env).await {
+    let admin = match require_active_admin(auth_header, &url, "POST", Some(body_bytes), env).await {
         Ok(pk) => pk,
         Err((body, status)) => return json_response(env, &body, status),
     };

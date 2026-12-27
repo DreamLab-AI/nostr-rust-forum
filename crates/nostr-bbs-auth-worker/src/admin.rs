@@ -10,7 +10,9 @@
 //! SQL query constants.
 
 use nostr_bbs_core::admin_shared::IsAdminRow;
+use nostr_bbs_core::admin_standing::refusal_status;
 use nostr_bbs_core::nip98::Nip98Token;
+use nostr_bbs_rate_limit::admin_standing::admin_refusal;
 use wasm_bindgen::JsValue;
 use worker::{js_sys, Env};
 
@@ -119,6 +121,39 @@ pub async fn require_admin(
     Ok(token.pubkey)
 }
 
+/// [`require_admin`], for a request that writes: a suspended or silenced admin is
+/// refused, by the relay's own rule ([`nostr_bbs_core::admin_standing`]). No route
+/// of this worker lifts a suspension or silence, so none is the exception to it:
+/// the last admin lifts their own state on the relay.
+pub async fn require_active_admin(
+    auth_header: Option<&str>,
+    request_url: &str,
+    method: &str,
+    body: Option<&[u8]>,
+    env: &Env,
+) -> Result<String, (serde_json::Value, u16)> {
+    let admin = require_admin(auth_header, request_url, method, body, env).await?;
+    match refusal(&admin, env).await {
+        None => Ok(admin),
+        Some(reason) => Err((
+            serde_json::json!({ "error": reason }),
+            refusal_status(reason),
+        )),
+    }
+}
+
+/// Whether `pubkey` writes with an admin's rights, on a route that is open to
+/// others too: a suspended or silenced admin has only the rights everyone has
+/// there, and so has one whose standing could not be looked up.
+pub async fn is_active_admin(pubkey: &str, env: &Env) -> bool {
+    is_admin(pubkey, env).await && refusal(pubkey, env).await.is_none()
+}
+
+/// Why an admin's request that writes is refused, if it is.
+async fn refusal(admin: &str, env: &Env) -> Option<&'static str> {
+    admin_refusal(&admin.to_ascii_lowercase(), None, env, "RELAY_DB").await
+}
+
 /// Gate a request on valid NIP-98 auth only (no admin membership). Used by
 /// endpoints that any authenticated user may call (e.g. `/api/mod/report`,
 /// `/api/invites/create`).
@@ -178,6 +213,53 @@ pub fn canonical_url(origin_or_url: &str, path: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every request that writes with an admin's rights asks for their standing.
+    /// The checks that do not are made for `GET`, or are listed with the reason.
+    #[test]
+    fn every_admin_write_asks_for_the_standing() {
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let (mut writes, mut either, mut plain) = (0, 0, Vec::new());
+        for entry in std::fs::read_dir(src).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            if !name.ends_with(".rs") || name == "admin.rs" {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).unwrap();
+            let code = |line: &&str| !line.trim_start().starts_with("//");
+            let text = text.lines().filter(code).collect::<Vec<_>>().join("\n");
+            for rest in text.split(" require_admin(").skip(1) {
+                let call = &rest[..rest.find(".await").unwrap()];
+                assert!(call.contains("\"GET\""), "{name}: {call}");
+            }
+            writes += text.matches(" require_active_admin(").count();
+            either += text.matches("is_active_admin(").count();
+            let before: Vec<_> = text.split("is_admin(").collect();
+            for before in &before[..before.len() - 1] {
+                if before.ends_with([' ', ':', '!']) {
+                    plain.push(name.clone());
+                }
+            }
+        }
+        assert_eq!(writes, 19);
+        // Invites (create, revoke), recipient keys (revoke, epoch) and receipts.
+        assert_eq!(either, 5);
+        plain.sort();
+        let reads = [
+            // Whether a key may become a device key: an admin's may not.
+            "devices.rs",
+            // What an admin is shown, and a test that names the check.
+            "governance_api.rs",
+            "governance_api.rs",
+            "governance_api.rs",
+            "governance_api.rs",
+            "invites.rs",
+            "rationale_check.rs",
+            "recipient_keys.rs",
+        ];
+        assert_eq!(plain, reads);
+    }
 
     #[test]
     fn now_secs_is_nonzero_monotonic() {
