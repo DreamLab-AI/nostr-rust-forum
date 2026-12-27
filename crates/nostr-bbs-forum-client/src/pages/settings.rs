@@ -2021,10 +2021,9 @@ fn publish_profile_metadata(
                         auth.set_profile(Some(name_for_ack.clone()), avatar_for_ack.clone());
                         toasts.show(success_msg, ToastVariant::Success);
                     } else {
-                        toasts.show(
-                            format!("Profile rejected: {}", message),
-                            ToastVariant::Error,
-                        );
+                        let (text, variant) =
+                            nostr_bbs_client_core::toast::profile_refusal(&message);
+                        toasts.show(text, variant);
                     }
                 });
                 if let Err(e) = relay.publish_with_ack(&signed, Some(ack)) {

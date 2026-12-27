@@ -52,9 +52,10 @@ fn valid_pubkey(s: &str) -> bool {
 const DELETE_MEMBER_SQL: &str = "DELETE FROM whitelist WHERE lower(pubkey) = ?1";
 const DELETE_ALIASES_SQL: &str =
     "DELETE FROM pubkey_aliases WHERE lower(old_pubkey) = ?1 OR lower(new_pubkey) = ?1";
-const SET_SUSPENDED_SQL: &str =
+pub(crate) const SET_SUSPENDED_SQL: &str =
     "UPDATE whitelist SET suspended_until = ?2 WHERE lower(pubkey) = ?1";
-const SET_SILENCED_SQL: &str = "UPDATE whitelist SET silenced = ?2 WHERE lower(pubkey) = ?1";
+pub(crate) const SET_SILENCED_SQL: &str =
+    "UPDATE whitelist SET silenced = ?2 WHERE lower(pubkey) = ?1";
 const SET_NOTES_SQL: &str = "UPDATE whitelist SET user_notes = ?2 WHERE lower(pubkey) = ?1";
 /// The row the relay reads comes first, then any row that has notes.
 const GET_NOTES_SQL: &str = "SELECT user_notes FROM whitelist WHERE lower(pubkey) = ?1 \

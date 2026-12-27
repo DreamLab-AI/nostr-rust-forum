@@ -10,7 +10,7 @@ use nostr_bbs_client_core::relay::{Filter, RelayConnection};
 use nostr_bbs_client_core::stores::badges::{badge_def, use_badges};
 use nostr_bbs_client_core::stores::mute::use_mute_store;
 use nostr_bbs_client_core::stores::profile_cache::try_use_profile_cache;
-use nostr_bbs_client_core::toast::{use_toasts, ToastVariant};
+use nostr_bbs_client_core::toast::{profile_refusal, use_toasts, ToastVariant};
 use nostr_bbs_client_core::utils::{set_timeout_once, shorten_pubkey};
 use nostr_bbs_core::event::UnsignedEvent;
 use serde_json::{Map, Value};
@@ -279,13 +279,20 @@ pub fn ProfileView(pubkey: String) -> impl IntoView {
             match signer.sign_event(unsigned).await {
                 Ok(signed) => {
                     let ts = signed.created_at;
-                    relay.publish(&signed);
-                    if let Some(pc) = profile_cache {
-                        pc.upsert_from_kind0(&pk_up, &content, ts);
+                    match relay.publish_and_wait(&signed).await {
+                        Ok(()) => {
+                            if let Some(pc) = profile_cache {
+                                pc.upsert_from_kind0(&pk_up, &content, ts);
+                            }
+                            let _ = base.try_set(ProfileBase::Loaded(merged));
+                            let _ = editing.try_set(false);
+                            toasts.show("Profile updated (kind-0)", ToastVariant::Success);
+                        }
+                        Err(why) => {
+                            let (text, variant) = profile_refusal(&why);
+                            toasts.show(text, variant);
+                        }
                     }
-                    let _ = base.try_set(ProfileBase::Loaded(merged));
-                    let _ = editing.try_set(false);
-                    toasts.show("Profile updated (kind-0)", ToastVariant::Success);
                 }
                 Err(e) => toasts.show(format!("Profile sign failed: {e}"), ToastVariant::Error),
             }

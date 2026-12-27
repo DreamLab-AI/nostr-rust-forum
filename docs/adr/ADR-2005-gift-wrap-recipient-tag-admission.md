@@ -23,6 +23,11 @@ lineage: distils legacy ADR-104 (gift-wrap recipient admission); cross-refs the 
 > `recipient_keys::admit_recipient`, tested for each of these, a stranger and a missing `p` tag in
 > `relay_do/nip17_adoption_tests.rs`. The line numbers below are out of date.
 
+> **Note 2026-12-27.** Admission still keys on the recipient, never on the one-time author. The exclusion from ban-gating
+> below is replaced: a suspension, silence, ban or mute holds for whoever is signed in on the connection an event arrives on,
+> for every kind, gift wraps included (`relay_do/sanctions.rs`). That judges the connection, not the wrap's author, so the reason
+> given below for not judging the author stands.
+
 ## Context
 
 NIP-17/59 gift-wraps (kind 1059) are signed by a fresh ephemeral key per message, so the

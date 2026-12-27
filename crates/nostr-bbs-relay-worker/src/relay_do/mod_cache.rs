@@ -2,9 +2,9 @@
 //!
 //! The `moderation_actions` D1 table (mirrored from kind-30910/30911 Nostr
 //! events accepted at this relay) names pubkeys that are currently banned
-//! (no expiry) or muted (optional expiry in unix seconds). Kind-1 and
-//! kind-42 ingress calls [`ModCache::is_blocked`] before saving to drop
-//! content authored by those pubkeys.
+//! (no expiry) or muted (optional expiry in unix seconds). The write
+//! path asks [`ModCache::standing`] of an event's author and sender
+//! (`sanctions`).
 //!
 //! A 60-second per-DO cache keeps the hot path to an in-memory HashMap
 //! lookup instead of a D1 round-trip. Cache entries are stamped with
@@ -19,6 +19,9 @@ use worker::{js_sys, Env};
 
 /// TTL on cache entries (seconds).
 const CACHE_TTL_SECS: u64 = 60;
+
+/// Members remembered at once.
+const CACHE_MAX: usize = 4096;
 
 /// The strongest in-force moderation state for a pubkey.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,22 +63,10 @@ impl ModCache {
         self.entries.borrow_mut().remove(pubkey);
     }
 
-    /// Check whether `pubkey` is currently banned or actively muted.
-    ///
-    /// P2: fails CLOSED — `Block::Unknown` (D1 fault) returns `true` so banned
-    /// or muted users cannot post through a D1 outage.
-    pub async fn is_blocked(&self, pubkey: &str, env: &Env) -> bool {
+    /// Whether `pubkey` is banned or muted. A mute may have ended since it was
+    /// looked up; [`Block::Unknown`] is a failed lookup, and never remembered.
+    pub async fn standing(&self, pubkey: &str, env: &Env) -> Block {
         let now = now_secs();
-        match self.get_state(pubkey, now, env).await {
-            Block::Banned => true,
-            Block::MutedUntil(t) => t > now as i64,
-            Block::Unknown => true,
-            Block::None => false,
-        }
-    }
-
-    /// Lookup-or-refresh helper.
-    async fn get_state(&self, pubkey: &str, now: u64, env: &Env) -> Block {
         if let Some(entry) = self.entries.borrow().get(pubkey) {
             if now.saturating_sub(entry.loaded_at) < CACHE_TTL_SECS {
                 return entry.state;
@@ -86,7 +77,12 @@ impl ModCache {
         // 60s would block a legitimate user for the full TTL after D1 recovers;
         // instead we deny THIS request and let the next call retry D1.
         if fresh != Block::Unknown {
-            self.entries.borrow_mut().insert(
+            let mut entries = self.entries.borrow_mut();
+            // Every gift wrap has an author of its own: keep the memo small.
+            if entries.len() >= CACHE_MAX {
+                entries.clear();
+            }
+            entries.insert(
                 pubkey.to_string(),
                 Entry {
                     state: fresh,
@@ -353,7 +349,7 @@ mod tests {
         assert_eq!(resolve_block(&rows, NOW), Block::MutedUntil(NOW + 9000));
     }
 
-    // P2: Block::Unknown is the fail-CLOSED sentinel; is_blocked treats it as
+    // P2: Block::Unknown is the fail-CLOSED sentinel; the write path treats it as
     // blocked. resolve_block itself never produces Unknown (only D1 faults do).
     #[test]
     fn unknown_is_distinct_block_variant() {

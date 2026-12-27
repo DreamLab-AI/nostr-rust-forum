@@ -221,9 +221,10 @@ at `:2352`). The recipient is admitted when it is a configured `INGRESS_RECIPIEN
 (config, no flag), a registered zone epoch key (only with `ZONE_GROUPS_ENABLED`), or a
 registered inbox key judged by its owner's membership (only with `RECIPIENT_KEYS_ENABLED`);
 otherwise the recipient itself must be a whitelisted member. With both flags off, as the
-templates ship, that is ingress or whitelist. Ban-gating covers user-authored content kinds
-explicitly; gift-wraps are excluded from ban-gating because the recipient gate already
-bounds them (`nip_handlers.rs:71-77`).
+templates ship, that is ingress or whitelist. A suspension, silence,
+ban or mute holds for an event's author, a device key's owner and whoever is signed in on the
+connection, for every kind, gift-wraps included; a banned or muted member may still publish
+only their own lists and settings (`relay_do/sanctions.rs`).
 
 ## Known divergences & open items
 

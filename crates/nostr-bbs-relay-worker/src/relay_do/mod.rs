@@ -20,6 +20,7 @@
 //! - `panel_binding` -- ADR-2024 operator-bound escalation panels (`GOVERNANCE_PANEL_BINDING`)
 //! - `governance_deletion` -- KF-44: a kind-5 may not delete a projected governance envelope
 //! - `case_namespace` -- per-agent case-id prefixes for kind-31402 (`GOVERNANCE_CASE_NAMESPACE`)
+//! - `sanctions` -- what a banned or muted member may still publish
 //! - `section_stats` -- `SECTION-STATS`: one section's topics with activity and counts (ADR-2038)
 //! - `topic_page` -- `TOPIC-PAGE`: one numbered page of one topic's posts (ADR-2039)
 //! - `post_rules` -- the SQL tag readers `SECTION-STATS` builds its statements from
@@ -72,6 +73,7 @@ mod push_fanout;
 mod read_cache;
 pub(crate) mod receipts;
 pub(crate) mod reference_lookup;
+pub(crate) mod sanctions;
 mod section_stats;
 mod session;
 mod single_flight;
@@ -110,9 +112,9 @@ pub mod test_exports {
         AuthVerdict, AUTH_MAX_SKEW_SECS, KIND_AUTH, PROTECTED_READ_KINDS,
     };
     pub use super::nip_handlers::{
-        device_keys_enabled_var, effective_principal, is_ban_gated_kind, response_admission,
-        ResponseAdmission,
+        device_keys_enabled_var, effective_principal, response_admission, ResponseAdmission,
     };
+    pub use super::sanctions::allowed_while_sanctioned;
 }
 
 use std::cell::RefCell;

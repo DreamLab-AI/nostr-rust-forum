@@ -14,7 +14,7 @@ use nostr_bbs_core::signer::{PrfSigner, Signer};
 use nostr_bbs_core::{
     create_card_approval_request_signer, create_card_approval_response_with_reasoning_signer,
     create_card_result_approval_request_signer, KanbanCard, NostrEvent, PinnedRef, RunRef,
-    UnsignedEvent,
+    UnsignedEvent, BANNED_OR_MUTED_REFUSAL,
 };
 use serde_json::{json, Value};
 
@@ -146,18 +146,122 @@ async fn events(url: &str, admin: &Identity, member: &Identity) {
     let bare = signed(admin, 30302, now, &[&["d"], &["d", "card1"]], "{}");
     refused(&a.publish(&bare, admin).await.unwrap(), "event_unnamed");
 
-    // A ban and its lifting act within seconds. The relay remembers for a
-    // minute whether a member is banned, and the first post made it remember.
+    // A ban or a mute and its lifting act within seconds. The relay remembers for
+    // a minute whether a member is banned, and the first post made it remember.
     posts_until(&mut m, member, true).await;
+    let later = (now + 86_400).to_string();
     let d = format!("{}:{}", admin.pubkey(), member.pubkey());
     let sanction = |kind: u64, at: u64| {
         let t: &[&[&str]] = &[&["d", &d], &["p", member.pubkey()], &["reason", "test"]];
-        signed(admin, kind, at, t, "test")
+        let until: &[&[&str]] = &[&["expiration", &later]];
+        let t = if kind == 30911 {
+            [t, until].concat()
+        } else {
+            t.to_vec()
+        };
+        signed(admin, kind, at, &t, "test")
     };
-    accepted(&a.publish(&sanction(30910, now), admin).await.unwrap());
-    posts_until(&mut m, member, false).await;
-    accepted(&a.publish(&sanction(30915, now + 1), admin).await.unwrap());
-    posts_until(&mut m, member, true).await;
+    let one_time = Identity::from_env("RELAY_ONE_TIME_SK").unwrap();
+    let to_admin: &[&[&str]] = &[&["d", "x"], &["p", admin.pubkey()]];
+    for (kind, lifted, at) in [(30910, 30915, now), (30911, 30916, now + 2)] {
+        let state = if kind == 30910 { "banned" } else { "muted" };
+        // One-time keys sign gift wraps: the connection says who sends them.
+        let wrap = |text: &str| {
+            let text = format!("{state} {text}");
+            signed(
+                &one_time,
+                1059,
+                now_secs(),
+                &[&["p", admin.pubkey()]],
+                &text,
+            )
+        };
+        accepted(&m.publish(&wrap("before"), member).await.unwrap());
+        accepted(&a.publish(&sanction(kind, at), admin).await.unwrap());
+        posts_until(&mut m, member, false).await;
+        for kind in [
+            0, 4, 5, 6, 7, 14, 16, 40, 42, 1063, 1111, 1311, 1984, 9021, 9734, 9802, 20001, 30023,
+            30301, 30302, 30311, 30315, 30913, 31402, 31403, 31923, 31925, 38000, 6789,
+        ] {
+            let said = signed(member, kind, now, to_admin, "{}");
+            let answer = m.publish(&said, member).await.unwrap();
+            assert_eq!(answer.message, BANNED_OR_MUTED_REFUSAL, "{state}: {kind}");
+            // By another's connection too.
+            let answer = a.publish(&said, admin).await.unwrap();
+            assert_eq!(answer.message, BANNED_OR_MUTED_REFUSAL, "{state}: {kind}");
+        }
+        // Their connection carries nothing for anyone else.
+        for said in [wrap("during"), signed(admin, 1, now, &[], state)] {
+            let answer = m.publish(&said, member).await.unwrap();
+            assert_eq!(answer.message, BANNED_OR_MUTED_REFUSAL, "{state}");
+            accepted(&a.publish(&said, admin).await.unwrap());
+        }
+        // Their own lists and settings stay, and they read.
+        for kind in [3, 10002, 10050, 30078, 24133] {
+            let kept = signed(member, kind, at, to_admin, "{}");
+            accepted(&m.publish(&kept, member).await.unwrap());
+        }
+        let own = json!({"kinds": [10002], "authors": [member.pubkey()]});
+        assert_eq!(m.query(own).await.unwrap().len(), 1);
+        accepted(&a.publish(&sanction(lifted, at + 1), admin).await.unwrap());
+        posts_until(&mut m, member, true).await;
+        accepted(&m.publish(&wrap("after"), member).await.unwrap());
+    }
+
+    // A suspension or silence, by the admin routes: nothing is taken from the
+    // member or from their connection, own lists included. They still read.
+    let http = Http::new().unwrap();
+    let base = url.replacen("ws://", "http://", 1);
+    let set = |path: &str, body: Value| {
+        let (http, url) = (&http, format!("{base}/api/admin/{path}"));
+        async move {
+            let answer = http.post_signed(admin, &url, &body).await.unwrap();
+            assert_eq!(answer.status, 200, "{}", answer.body);
+        }
+    };
+    let who = member.pubkey();
+    for (path, on, off, why) in [
+        (
+            "suspend",
+            json!({ "pubkey": who, "duration": "1d" }),
+            json!({ "pubkey": who, "duration": "clear" }),
+            "blocked: account suspended",
+        ),
+        (
+            "silence",
+            json!({ "pubkey": who, "silenced": true }),
+            json!({ "pubkey": who, "silenced": false }),
+            "blocked: account silenced (read-only)",
+        ),
+    ] {
+        let wrap = |text: &str| {
+            let to: &[&[&str]] = &[&["p", admin.pubkey()]];
+            signed(&one_time, 1059, now_secs(), to, &format!("{path} {text}"))
+        };
+        accepted(&m.publish(&wrap("before"), member).await.unwrap());
+        set(path, on).await;
+        for kind in [
+            0, 1, 3, 4, 5, 7, 40, 42, 1111, 1984, 6789, 10002, 10050, 20001, 24133, 30023, 30078,
+            30301, 30302, 31402, 31923, 38000,
+        ] {
+            let said = signed(member, kind, now + 5, to_admin, "{}");
+            let answer = m.publish(&said, member).await.unwrap();
+            assert_eq!(answer.message, why, "{kind}");
+            let answer = a.publish(&said, admin).await.unwrap();
+            assert_eq!(answer.message, why, "{kind}, by another's connection");
+        }
+        for said in [wrap("during"), signed(admin, 1, now, &[], path)] {
+            let answer = m.publish(&said, member).await.unwrap();
+            assert_eq!(answer.message, why, "for another");
+            accepted(&a.publish(&said, admin).await.unwrap());
+        }
+        let mut again = RelaySession::connect(url, member).await.unwrap();
+        assert!(again.authenticated);
+        let own = json!({"kinds": [10002], "authors": [who]});
+        assert_eq!(again.query(own).await.unwrap().len(), 1);
+        set(path, off).await;
+        accepted(&m.publish(&wrap("after"), member).await.unwrap());
+    }
 
     // A consequential case needs the decider's reasons, a rule only the first
     // gate has. The member is also the registered agent that asks.

@@ -176,5 +176,5 @@ Decisions 1 to 4, 6, 8 and 9 are unchanged.
 in both profiles; the `room` profile itself is not, and the record stays `proposed` and `inactive`.
 
 - Addressable replacement is conditional, lowest id breaking a tie: `relay_do/storage.rs`, `ADDRESSABLE_INSERT_SQL`.
-- The ban gate covers kinds 9 and 34550: `relay_do/nip_handlers.rs`, `is_ban_gated_kind`.
+- The ban gate covers kinds 9 and 34550: `relay_do/sanctions.rs`, `allowed_while_sanctioned`.
 - The relay no longer advertises NIP-29: `nip11.rs`, `SUPPORTED_NIPS`, held by the test `nip_29_is_not_advertised`.

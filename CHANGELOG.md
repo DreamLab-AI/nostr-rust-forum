@@ -7,6 +7,19 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 
 ## [Unreleased]
 
+- **A sanction holds for a member's keys and connection, and a banned or muted member publishes only their own lists and
+  settings**, `nostr-bbs-relay-worker`, `nostr-bbs-core`, clients. No schema change.
+  - A suspension, silence, ban or mute holds for the event's author, the owner of a device key, and whoever is signed in on the
+    connection, whoever signed the event. A sanctioned member can still read and sign in.
+  - Suspended or silenced: every event is refused, an admin's too.
+  - Banned or muted: they can still save their contacts (kind 3), relay lists (10002), message relays (10050) and application
+    data (30078), and use remote signing (24133). Every other kind is refused, profiles (0) and private messages (1059)
+    included, and so is any kind the relay does not know. Admins are exempt.
+  - A ban and a mute allow the same. A ban ends when it is lifted; a mute also ends at its end time, if it has one.
+  - The refusal of a banned or muted member is final: "blocked: a banned or muted member cannot publish this". When the relay
+    could not look a ban up, the refusal says "try again" instead.
+  - The clients do not send a profile refused for a ban or mute again, and say only that a change was not saved. The BBS client
+    waits for the relay's answer before it says that a profile was saved.
 - **A reaction, comment or report belongs where everything it names belongs**, `nostr-bbs-relay-worker`. No schema change.
   - It names a thing by an `e`, `E`, `q`, `a` or `A` tag, holding an event id or an address, or by a board's address in a
     `board` tag. The author in an address may be in capitals; its last part is compared exactly. At most eight things may

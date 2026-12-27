@@ -23,6 +23,16 @@ pub enum ToastVariant {
     Info,
 }
 
+/// What a member reads when their profile was not saved, for the relay's
+/// `message`. A banned or muted member reads only that.
+pub fn profile_refusal(message: &str) -> (String, ToastVariant) {
+    if nostr_bbs_core::is_banned_or_muted_refusal(message) {
+        ("Your change was not saved.".into(), ToastVariant::Info)
+    } else {
+        (format!("Profile not saved: {message}"), ToastVariant::Error)
+    }
+}
+
 /// A single toast notification item.
 #[derive(Clone, Debug)]
 pub struct Toast {
@@ -106,4 +116,19 @@ pub fn use_toasts() -> ToastStore {
 /// Retrieve the global toast store if it has been provided.
 pub fn try_use_toasts() -> Option<ToastStore> {
     use_context::<ToastStore>()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_banned_member_reads_only_that_nothing_was_saved() {
+        let (text, variant) = profile_refusal(nostr_bbs_core::BANNED_OR_MUTED_REFUSAL);
+        assert_eq!(text, "Your change was not saved.");
+        assert_eq!(variant, ToastVariant::Info);
+        let (text, variant) = profile_refusal("blocked: pubkey not whitelisted");
+        assert!(text.ends_with("blocked: pubkey not whitelisted"));
+        assert_eq!(variant, ToastVariant::Error);
+    }
 }
