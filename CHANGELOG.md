@@ -7,6 +7,16 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 
 ## [Unreleased]
 
+- **The owner of a pod puts right an access rule that cannot be read or is missing**, `nostr-bbs-pod-worker`. No schema change.
+  - A stored rule that is broken, too large or refused by the parser lets nobody in. The pod's owner, by the key the pod is
+    named for, may put a rule that can be read over it, at a folder, a file or the pod's root, and may delete one that is not
+    the root's.
+  - Where a pod has no rule at its root, or only one that cannot be read in the older key-value store, the owner may put one
+    there. An older rule that can be read stays in force.
+  - The rule at a pod's root is not deleted, by anybody: `405`. Another is put over it.
+  - Nobody else may do any of this, and until then every read and every other write is refused, the owner's too.
+  - A rule that can be read stands, also one that leaves the owner out. The new rule must leave the owner in control, as always.
+  - A repair goes over what it was let through for. If that has changed meanwhile the answer is `409`.
 - **Another account's stored key is removed from a device only after a question**, `nostr-bbs-client-core` (both clients). No
   relay or schema change.
   - Signing in with an extension, a passkey or a key, creating an account, a sign-in code and the installed app's own key all
