@@ -5599,15 +5599,15 @@ checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 
 [[package]]
 name = "stratum-animation"
-version = "0.1.0-alpha.30"
+version = "0.1.0-alpha.31"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "95f55653afcd8a8ad188cdee42154934913472eeda015991d312e2d1c232b354"
+checksum = "c6f374f266c3eb3b02aaff301012e525265284d1dbc83013a7c948080cde30e9"
 
 [[package]]
 name = "stratum-node-core"
-version = "0.1.0-alpha.30"
+version = "0.1.0-alpha.31"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e63962353e6db69355c33b1f441b55e273ee3e758cd6b72c21c68fce0423f864"
+checksum = "6c8c2718a92734cdc970b7013adbac7f1234ae6187bbdcf562d8bed0c146a164"
 dependencies = [
  "base64 0.23.1",
  "bech32 0.12.0",
