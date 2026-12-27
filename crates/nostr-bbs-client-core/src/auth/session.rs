@@ -191,8 +191,8 @@ pub(super) enum SlotAction {
     Write,
     /// Remove any key stored here.
     Remove,
-    /// Remove a key stored here unless it is the key being signed in.
-    RemoveIfOtherKey,
+    /// Leave what is stored here.
+    Keep,
 }
 
 /// What [`save_privkey_session`] does to localStorage and sessionStorage.
@@ -208,14 +208,12 @@ pub(super) struct PrivkeyPlan {
 /// remember-me flag.
 ///
 /// [`KeyPersistence::RememberFlag`], or the member's choice, writes one area and empties the other, so
-/// a stale copy never lingers. [`KeyPersistence::MemoryOnly`] writes nothing
-/// whatever the flag, and removes only stored copies of a *different* key:
-/// session restore installs whatever key is stored under the stored
-/// session's pubkey, so a leftover copy of another account would sign as
-/// that account. A copy of the same key is the member's own earlier choice
-/// and is kept.
+/// a stale copy never lingers. [`KeyPersistence::MemoryOnly`] touches nothing
+/// whatever the flag: a copy of the same key is the member's own earlier
+/// choice. Another account's key never gets this far: it went before the
+/// sign-in, when the member agreed (`super::replace`).
 pub(super) fn privkey_plan(persistence: KeyPersistence, remember: bool) -> PrivkeyPlan {
-    use SlotAction::{Remove, RemoveIfOtherKey, Write};
+    use SlotAction::{Keep, Remove, Write};
     match (persistence, remember) {
         (KeyPersistence::RememberFlag, true) | (KeyPersistence::Choose(true), _) => PrivkeyPlan {
             local: Write,
@@ -226,8 +224,8 @@ pub(super) fn privkey_plan(persistence: KeyPersistence, remember: bool) -> Privk
             session: Write,
         },
         (KeyPersistence::MemoryOnly, _) => PrivkeyPlan {
-            local: RemoveIfOtherKey,
-            session: RemoveIfOtherKey,
+            local: Keep,
+            session: Keep,
         },
     }
 }
@@ -258,22 +256,22 @@ pub(super) fn restored_keypair(
     Some(nostr_bbs_core::keys::Keypair { secret, public })
 }
 
-/// What a restore does with the keys it finds beside the stored session.
+/// What a restore makes of the keys it finds beside the stored session. It
+/// removes none: another account's stays, and is used for nobody, until a
+/// sign-in asks about it (`super::replace`).
 pub(super) enum StoredKey {
-    /// Sign in with this key: it is the session's own. `drop_kept`: the key
-    /// in localStorage is another account's and must go.
+    /// Sign in with this key: it is the session's own.
     Use {
         secret: zeroize::Zeroizing<Vec<u8>>,
         keypair: nostr_bbs_core::keys::Keypair,
-        drop_kept: bool,
     },
     /// No key is stored.
     Absent,
     /// Only this window's own key (sessionStorage) is there, and it is another
-    /// account's: drop it and leave the shared session alone.
-    DropWindowKey,
-    /// The key in localStorage is another account's: clear the session.
-    Refuse,
+    /// account's: the shared session is not signed in here.
+    OtherInWindow,
+    /// The key in localStorage is another account's: the session ends.
+    Other,
 }
 
 impl StoredKey {
@@ -281,10 +279,10 @@ impl StoredKey {
     /// stored key was another account's.
     pub(super) fn notice(&self) -> Option<&'static str> {
         match self {
-            Self::Refuse => Some(
-                "You have been signed out here: the key saved on this device belongs to a different account from the one that was signed in. Your account and posts are not affected. Sign in again with your recovery key, sign-in sheet or passkey.",
+            Self::Other => Some(
+                "You have been signed out here: the key saved on this device belongs to a different account from the one that was signed in. That key has been left as it is. Your account and posts are not affected. Sign in again with your recovery key, sign-in sheet or passkey.",
             ),
-            Self::DropWindowKey => Some(
+            Self::OtherInWindow => Some(
                 "Another account has signed in from another window of this browser, so this window has been signed out. Sign in again to use your account here.",
             ),
             Self::Use { .. } | Self::Absent => None,
@@ -315,22 +313,31 @@ pub(super) fn judge_stored_keys(
     let window_present = window.is_some();
     for secret in [kept, window].into_iter().flatten() {
         if let Some(keypair) = restored_keypair(&secret, pubkey) {
-            return StoredKey::Use {
-                secret,
-                keypair,
-                drop_kept: kept_is_other,
-            };
+            return StoredKey::Use { secret, keypair };
         }
     }
     match (kept_is_other, window_present) {
-        (true, _) => StoredKey::Refuse,
-        (false, true) => StoredKey::DropWindowKey,
+        (true, _) => StoredKey::Other,
+        (false, true) => StoredKey::OtherInWindow,
         (false, false) => StoredKey::Absent,
+    }
+}
+
+/// Make `stored` this browser's session and then, given a `key` (its hex, and
+/// where it is to be kept), store that. In this order: a write that fails, or a
+/// browser that dies in between, leaves an account without its key, which asks
+/// for a sign-in, and never a key beside another account's session.
+pub(super) fn store_sign_in(stored: &StoredSession, key: Option<(&str, KeyPersistence)>) {
+    save_session(stored);
+    if let (Some((hex, persistence)), Some(account)) = (key, &stored.public_key) {
+        save_privkey_session(hex, account, persistence);
     }
 }
 
 /// Store (or deliberately not store) the private key `hex` of `pubkey`
 /// according to `persistence` and the remember-me flag; see [`privkey_plan`].
+/// It is written only while the browser's session is that account's, and
+/// another account's key is neither overwritten nor removed.
 ///
 /// See `SESSION_PRIVKEY_KEY` for the audit note: passkey-derived keys MUST
 /// NOT be persisted via this path; they re-derive from PRF on every login.
@@ -340,18 +347,21 @@ pub(super) fn save_privkey_session(hex: &str, pubkey: &str, persistence: KeyPers
     }
     let plan = privkey_plan(persistence, remember_me());
     for (area, action) in [(Area::Local, plan.local), (Area::Session, plan.session)] {
+        let anothers = area
+            .get(SESSION_PRIVKEY_KEY)
+            .map(zeroize::Zeroizing::new)
+            .is_some_and(|stored| is_other_key(&stored, pubkey));
         match action {
-            SlotAction::Write => area.set(SESSION_PRIVKEY_KEY, hex),
-            SlotAction::Remove => area.remove(SESSION_PRIVKEY_KEY),
-            SlotAction::RemoveIfOtherKey => {
-                let stale = area
-                    .get(SESSION_PRIVKEY_KEY)
-                    .map(zeroize::Zeroizing::new)
-                    .is_some_and(|stored| is_other_key(&stored, pubkey));
-                if stale {
-                    area.remove(SESSION_PRIVKEY_KEY);
+            SlotAction::Write => {
+                let may = !anothers && super::may_store_for(pubkey);
+                if !may || !area.set(SESSION_PRIVKEY_KEY, hex) {
+                    crate::utils::host::warn(
+                        "[auth] the browser refused to store this sign-in; it lasts until the page is closed",
+                    );
                 }
             }
+            SlotAction::Remove if !anothers => area.remove(SESSION_PRIVKEY_KEY),
+            SlotAction::Remove | SlotAction::Keep => {}
         }
     }
 }
@@ -386,21 +396,26 @@ fn account_of(secret_hex: &str) -> Option<String> {
     nostr_bbs_core::keys::pubkey_hex(&secret).ok()
 }
 
-/// Remove the key in this window's own storage unless it is `account`'s. The
-/// window outlives an account that another window signs out or replaces.
-pub(super) fn drop_window_key_unless(account: Option<&str>) {
-    let window = Area::Session
-        .get(SESSION_PRIVKEY_KEY)
-        .map(zeroize::Zeroizing::new);
-    if window.is_some_and(|key| account.is_none_or(|account| is_other_key(&key, account))) {
-        Area::Session.remove(SESSION_PRIVKEY_KEY);
+/// Remove the stored keys whose account (`None`: it cannot be told) `goes`.
+fn remove_keys(goes: impl Fn(Option<&str>) -> bool) {
+    for area in [Area::Local, Area::Session] {
+        let key = area.get(SESSION_PRIVKEY_KEY).map(zeroize::Zeroizing::new);
+        if key.is_some_and(|hex| goes(account_of(&hex).as_deref())) {
+            area.remove(SESSION_PRIVKEY_KEY);
+        }
     }
 }
 
-/// Clear privkey from both storage areas. Called on explicit logout.
-pub(super) fn clear_privkey_session() {
-    Area::Local.remove(SESSION_PRIVKEY_KEY);
-    Area::Session.remove(SESSION_PRIVKEY_KEY);
+/// `account` signs out: remove its key, and nobody else's. One whose account
+/// cannot be told counts as somebody else's.
+pub(super) fn forget_key_of(account: &str) {
+    remove_keys(|of| of.is_some_and(|of| super::same(of, account)));
+}
+
+/// `account` takes the browser over, and the member has agreed to what goes:
+/// remove every key but its own.
+pub(super) fn forget_keys_but(account: &str) {
+    remove_keys(|of| !of.is_some_and(|of| super::same(of, account)));
 }
 
 // -- Session persistence helpers ----------------------------------------------
@@ -464,14 +479,9 @@ impl AuthStore {
         let Some(stored) = stored_session() else {
             // Nothing stored, or nothing readable.
             remove_session();
-            drop_window_key_unless(None);
             self.state.update(|s| s.is_ready = true);
             return;
         };
-        if !stored.is_local_key {
-            // A local-key session judges the stored keys itself, below.
-            drop_window_key_unless(stored.public_key.as_deref());
-        }
         if stored.is_passkey {
             if let Some(ref pubkey) = stored.public_key {
                 self.state.set(AuthState {
@@ -563,11 +573,7 @@ impl AuthStore {
                     StoredKey::Use {
                         mut secret,
                         keypair,
-                        drop_kept,
                     } => {
-                        if drop_kept {
-                            Area::Local.remove(SESSION_PRIVKEY_KEY);
-                        }
                         // Register a Signer for downstream features
                         // (pod, search, NIP-98). Without this, the signer
                         // was None after restore for local-key users and
@@ -594,11 +600,10 @@ impl AuthStore {
                         });
                         return;
                     }
-                    StoredKey::Refuse => {
+                    StoredKey::Other => {
                         crate::utils::host::warn(
                             "[auth] stored key does not match the stored session; signed out",
                         );
-                        clear_privkey_session();
                         remove_session();
                         self.state.set(AuthState {
                             is_ready: true,
@@ -606,12 +611,9 @@ impl AuthStore {
                         });
                         return;
                     }
-                    StoredKey::DropWindowKey => {
-                        crate::utils::host::warn(
-                            "[auth] this window's key is another account's; dropped it",
-                        );
-                        Area::Session.remove(SESSION_PRIVKEY_KEY);
-                    }
+                    StoredKey::OtherInWindow => crate::utils::host::warn(
+                        "[auth] this window's key is another account's; not used",
+                    ),
                     StoredKey::Absent => {}
                 }
 
@@ -833,8 +835,8 @@ mod tests {
     #[test]
     fn memory_only_never_writes_whatever_the_flag() {
         let plan = PrivkeyPlan {
-            local: SlotAction::RemoveIfOtherKey,
-            session: SlotAction::RemoveIfOtherKey,
+            local: SlotAction::Keep,
+            session: SlotAction::Keep,
         };
         assert_eq!(privkey_plan(KeyPersistence::MemoryOnly, true), plan);
         assert_eq!(privkey_plan(KeyPersistence::MemoryOnly, false), plan);
@@ -897,7 +899,7 @@ mod tests {
         // is in window 2 alone. Window 1 reloads.
         let ((a, _), (_, b_pk)) = (key(1), key(2));
         let verdict = judge_stored_keys(None, Some(&a), &b_pk);
-        assert!(matches!(verdict, StoredKey::DropWindowKey));
+        assert!(matches!(verdict, StoredKey::OtherInWindow));
         assert!(verdict.notice().unwrap().contains("another window"));
     }
 
@@ -905,25 +907,24 @@ mod tests {
     fn the_key_that_is_the_session_s_own_is_used_wherever_it_is() {
         let ((a, a_pk), (b, _)) = (key(1), key(2));
         let used = |kept, window| match judge_stored_keys(kept, window, &a_pk) {
-            StoredKey::Use {
-                keypair, drop_kept, ..
-            } => Some((keypair.public.to_hex() == a_pk, drop_kept)),
-            _ => None,
+            StoredKey::Use { keypair, .. } => keypair.public.to_hex() == a_pk,
+            _ => false,
         };
-        assert_eq!(used(Some(&a), None), Some((true, false)));
-        assert_eq!(used(None, Some(&a)), Some((true, false)));
-        assert_eq!(used(Some(&a), Some(&b)), Some((true, false)));
-        assert_eq!(used(Some(&b), Some(&a)), Some((true, true)));
-        assert_eq!(used(Some("not hex"), Some(&a)), Some((true, false)));
+        assert!(used(Some(&a), None) && used(None, Some(&a)));
+        assert!(used(Some(&a), Some(&b)) && used(Some(&b), Some(&a)));
+        assert!(used(Some("not hex"), Some(&a)));
+        assert!(!used(Some(&b), None) && !used(None, Some(&b)));
     }
 
     #[test]
-    fn a_kept_key_of_another_account_still_clears_the_session() {
+    fn a_kept_key_of_another_account_ends_the_session() {
         let ((a, _), (_, b_pk)) = (key(1), key(2));
         for window in [None, Some(a.as_str())] {
             let verdict = judge_stored_keys(Some(&a), window, &b_pk);
-            assert!(verdict.notice().unwrap().contains("Sign in again"));
-            assert!(matches!(verdict, StoredKey::Refuse));
+            let said = verdict.notice().unwrap();
+            assert!(said.contains("Sign in again") && said.contains("left as it is"));
+            assert!(!said.contains("npub"), "it names nobody");
+            assert!(matches!(verdict, StoredKey::Other));
         }
         let none = judge_stored_keys(None, None, &b_pk);
         assert!(matches!(none, StoredKey::Absent) && none.notice().is_none());
@@ -936,8 +937,8 @@ mod tests {
         let auth = AuthStore::new();
         let notice = auth.signed_out_notice();
         assert_eq!(notice.get_untracked(), None);
-        auth.signed_out_why.set(StoredKey::Refuse.notice());
-        assert_eq!(notice.get_untracked(), StoredKey::Refuse.notice());
+        auth.signed_out_why.set(StoredKey::Other.notice());
+        assert_eq!(notice.get_untracked(), StoredKey::Other.notice());
         auth.state.update(|s| s.is_authenticated = true);
         assert_eq!(notice.get_untracked(), None);
     }

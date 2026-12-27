@@ -174,8 +174,18 @@ pub async fn forget_app_key(account: &str) -> Result<(), BakeError> {
 /// leaves the app booting one-shot with no key to adopt.
 pub(crate) async fn unbake() -> Result<(), BakeError> {
     // Remove the boot trigger first (best-effort, sync).
-    LocalStorage::delete(BOOTPROFILE_KEY);
+    Area::Local.remove(BOOTPROFILE_KEY);
+    #[cfg(not(target_arch = "wasm32"))]
+    return {
+        for_tests::forget();
+        Ok(())
+    };
+    #[cfg(target_arch = "wasm32")]
+    delete_record().await
+}
 
+#[cfg(target_arch = "wasm32")]
+async fn delete_record() -> Result<(), BakeError> {
     let db = open_baked_db().await.map_err(js_err)?;
     let tx = db
         .transaction_with_str_and_mode(BAKED_STORE, IdbTransactionMode::Readwrite)
@@ -233,10 +243,16 @@ pub fn baked_pubkey() -> Option<String> {
     boot_profile().and_then(|p| p.pubkey)
 }
 
-/// How the browser's session ends, for the installed app's key.
+/// Whether the installed app does not say whose it is ([`name_account`]).
+pub(crate) fn is_unnamed() -> bool {
+    boot_profile().is_some_and(|p| p.pubkey.is_none())
+}
+
+/// How the browser's session ends, for the keys stored here.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Ending<'a> {
-    /// `account` signs out. The app of another account is left alone.
+    /// `account` signs out. The app of another account is left alone, and so
+    /// is one that does not say whose it is.
     SignOut(Option<&'a str>),
     /// This account takes the browser over, and the member has agreed to what
     /// goes.
@@ -247,13 +263,14 @@ pub(crate) enum Ending<'a> {
 /// ends, at once: a tab closed before the key itself is gone must not boot into
 /// the account. Returns whether the key is to be removed too ([`unbake`]).
 pub(crate) fn forget_for(ending: Ending) -> bool {
-    let named = baked_pubkey();
     let stays = match ending {
-        Ending::SignOut(me) => {
-            named.is_some_and(|of| !me.is_some_and(|me| of.eq_ignore_ascii_case(me)))
-        }
+        // Without a boot profile nothing opens the record: a delete that was
+        // cut short is finished.
+        Ending::SignOut(me) => boot_profile().is_some_and(
+            |p| !matches!((p.pubkey, me), (Some(of), Some(me)) if of.eq_ignore_ascii_case(me)),
+        ),
         Ending::TakenBy(next) => {
-            boot_profile().is_none() || named.is_some_and(|of| of.eq_ignore_ascii_case(next))
+            boot_profile().is_none_or(|p| p.pubkey.is_some_and(|of| of.eq_ignore_ascii_case(next)))
         }
     };
     if !stays {
@@ -283,6 +300,9 @@ pub(crate) mod for_tests {
     }
     pub(super) fn secret() -> Option<zeroize::Zeroizing<[u8; 32]>> {
         RECORD.with(Cell::get).map(zeroize::Zeroizing::new)
+    }
+    pub(super) fn forget() {
+        RECORD.with(|r| r.set(None));
     }
     /// Make `secret` the stored key.
     #[cfg(test)]

@@ -28,10 +28,7 @@ pub use self::replace::{
     REMOVE as REMOVE_QUESTION,
 };
 use self::replace::{clear_the_way, Agreed};
-use self::session::{
-    clear_privkey_session, drop_window_key_unless, kept_for, save_privkey_session, save_session,
-    update_session, StoredSession,
-};
+use self::session::{kept_for, save_privkey_session, store_sign_in, update_session, StoredSession};
 use crate::base::base_href;
 use crate::utils::bake::Ending;
 use crate::utils::host;
@@ -487,7 +484,6 @@ impl AuthStore {
         self.make_way_for(&pubkey, &agreed)?;
         self.privkey
             .set_value(Some(keypair.secret.as_bytes().to_vec()));
-        save_privkey_session(&privkey_hex, &pubkey, persistence);
 
         // Mirror login_with_local_key's signer registration so downstream
         // NIP-98 features (pod browser, search, relay AUTH) work the moment
@@ -508,13 +504,14 @@ impl AuthStore {
             }
         }
 
-        self.open_session(StoredSession {
+        let stored = StoredSession {
             public_key: Some(pubkey),
             is_local_key: true,
             nickname: Some(display_name.to_string()),
             profile_is_own: true,
             ..StoredSession::default()
-        });
+        };
+        self.open_session(stored, Some((&privkey_hex, persistence)));
 
         Ok(privkey_hex)
     }
@@ -622,7 +619,6 @@ impl AuthStore {
         self.ask_and_make_way_for(&pubkey, Agreed::default())
             .await?;
         self.privkey.set_value(Some(key_bytes.to_vec()));
-        save_privkey_session(&privkey_hex, &pubkey, persistence);
 
         // Register a Signer so anything that calls `auth.get_signer()` works
         // (pod browser, search, anything that needs NIP-98). Without this, the
@@ -635,12 +631,13 @@ impl AuthStore {
         self.signer.set_value(Some(SendWrapper::new(signer)));
 
         let kept = kept_for(&pubkey);
-        self.open_session(StoredSession {
+        let stored = StoredSession {
             public_key: Some(pubkey),
             is_local_key: true,
             nsec_backed_up: true,
             ..StoredSession::from(kept)
-        });
+        };
+        self.open_session(stored, Some((&privkey_hex, persistence)));
         Ok(())
     }
 
@@ -680,9 +677,10 @@ impl AuthStore {
         }
     }
 
-    /// Sign the page in with `stored`, and keep it as the browser's session.
-    fn open_session(&self, stored: StoredSession) {
-        save_session(&stored);
+    /// Sign the page in with `stored`, and keep it as the browser's session,
+    /// with its `key` where one is to be stored.
+    fn open_session(&self, stored: StoredSession, key: Option<(&str, KeyPersistence)>) {
+        store_sign_in(&stored, key);
         let account = stored.public_key.clone();
         self.state.set(stored.into());
         // A recovery key, an extension or a passkey says who the member is,
@@ -823,12 +821,15 @@ impl AuthStore {
         let signer: Rc<dyn Signer> = Rc::new(nip07::Nip07Signer::from_pubkey(pubkey.clone()));
         self.signer.set_value(Some(SendWrapper::new(signer)));
         let kept = kept_for(&pubkey);
-        self.open_session(StoredSession {
-            public_key: Some(pubkey),
-            is_nip07: true,
-            extension_name,
-            ..StoredSession::from(kept)
-        });
+        self.open_session(
+            StoredSession {
+                public_key: Some(pubkey),
+                is_nip07: true,
+                extension_name,
+                ..StoredSession::from(kept)
+            },
+            None,
+        );
         Ok(())
     }
 
@@ -894,13 +895,13 @@ impl AuthStore {
             key.to_string()
         });
         let store_next = move || {
-            save_privkey_session(&secret, &pubkey, KeyPersistence::RememberFlag);
-            save_session(&StoredSession {
-                public_key: Some(pubkey.clone()),
+            let stored = StoredSession {
+                public_key: Some(pubkey),
                 is_local_key: true,
                 nsec_backed_up: true,
                 ..StoredSession::default()
-            });
+            };
+            store_sign_in(&stored, Some((&secret, KeyPersistence::RememberFlag)));
         };
         self.end_session(dest, Some((next, Box::new(store_next))));
         Ok(())
@@ -1045,7 +1046,7 @@ impl AuthStore {
     /// Clear everything of the signed-in account, persistent and in memory;
     /// when switching to `next`, whatever account the browser's session is.
     /// Otherwise a session that another window has since stored for somebody
-    /// else stays, and only what this window alone holds goes.
+    /// else stays. A log-out removes this account's own key and nobody else's.
     /// Returns a slot filled once the installed-app key's async delete ends.
     fn clear_session(&self, next: Option<&str>) -> Rc<crate::relay::OneShot<()>> {
         let me = self.state.get_untracked().pubkey;
@@ -1066,14 +1067,16 @@ impl AuthStore {
         self.web_id.set(None);
         self.state.set(AuthState::default());
         if others {
-            drop_window_key_unless(stored.as_deref());
+            if let Some(me) = &me {
+                session::forget_key_of(me);
+            }
             let done = crate::relay::OneShot::new();
             done.fill(());
             return done;
         }
         forget_session(match next {
             Some(next) => Ending::TakenBy(next),
-            None => Ending::SignOut(me.as_deref()),
+            None => Ending::SignOut(me.as_deref().or(stored.as_deref())),
         })
     }
 
@@ -1089,13 +1092,16 @@ impl AuthStore {
         self.hold_passkey(&result.privkey_bytes);
         self.pod_url.set(result.pod_url.clone());
         self.web_id.set(result.web_id.clone());
-        self.open_session(StoredSession {
-            public_key: Some(result.pubkey.clone()),
-            is_passkey: true,
-            nickname: Some(display_name.to_string()),
-            profile_is_own: true,
-            ..StoredSession::default()
-        });
+        self.open_session(
+            StoredSession {
+                public_key: Some(result.pubkey.clone()),
+                is_passkey: true,
+                nickname: Some(display_name.to_string()),
+                profile_is_own: true,
+                ..StoredSession::default()
+            },
+            None,
+        );
         Ok(())
     }
 
@@ -1106,11 +1112,14 @@ impl AuthStore {
         // Passkey auth returns web_id but not pod_url.
         self.web_id.set(result.web_id.clone());
         let kept = kept_for(&result.pubkey);
-        self.open_session(StoredSession {
-            public_key: Some(result.pubkey.clone()),
-            is_passkey: true,
-            ..StoredSession::from(kept)
-        });
+        self.open_session(
+            StoredSession {
+                public_key: Some(result.pubkey.clone()),
+                is_passkey: true,
+                ..StoredSession::from(kept)
+            },
+            None,
+        );
         Ok(())
     }
 
@@ -1135,26 +1144,47 @@ fn forget_lists(account: &str) {
     crate::utils::resume::clear_for_logout(Some(account));
 }
 
-/// End the browser's session, whoever's it is: the session, the stored key, the
-/// push registration and, as `ending` says, the installed-app key.
+/// End the browser's session, whoever's it is: the push registration, the
+/// session and, as `ending` says, the stored keys. The keys go before the
+/// session does: a browser that dies in between keeps no key of the account.
 /// Returns a slot filled once the installed-app key's async delete ends.
 fn forget_session(ending: Ending) -> Rc<crate::relay::OneShot<()>> {
     // ADR-2023: this device must stop waking for the account that signs out.
     crate::utils::push::teardown_on_logout();
-    session::remove_session();
-    clear_privkey_session();
+    let leaving = match ending {
+        Ending::SignOut(account) => {
+            if let Some(account) = account {
+                session::forget_key_of(account);
+            }
+            account.map(str::to_string)
+        }
+        Ending::TakenBy(next) => {
+            session::forget_keys_but(next);
+            None
+        }
+    };
     // Signing out also forgets the installed-app bake: otherwise the next
     // `?pwa=1` launch would silently adopt this account again (a shared
     // phone would open someone else's account).
+    let goes = crate::utils::bake::forget_for(ending);
+    session::remove_session();
     let done: Rc<crate::relay::OneShot<()>> = crate::relay::OneShot::new();
-    if !crate::utils::bake::forget_for(ending) {
+    // An app that does not say whose it is stays, unless its key turns out to
+    // be the leaving account's.
+    let ask_the_key = !goes && leaving.is_some() && crate::utils::bake::is_unnamed();
+    if !goes && !ask_the_key {
         done.fill(());
         return done;
     }
     let fill = done.clone();
     host::spawn_local(async move {
-        if let Err(e) = crate::utils::bake::unbake().await {
-            host::warn(&format!("[logout] unbake failed: {e}"));
+        if ask_the_key {
+            crate::utils::bake::name_account().await;
+        }
+        if goes || crate::utils::bake::forget_for(Ending::SignOut(leaving.as_deref())) {
+            if let Err(e) = crate::utils::bake::unbake().await {
+                host::warn(&format!("[logout] unbake failed: {e}"));
+            }
         }
         fill.fill(());
     });
@@ -1284,7 +1314,7 @@ pub(crate) fn may_store_for(account: &str) -> bool {
 /// Make a session of `account` the browser's, as another window would.
 #[cfg(test)]
 pub(crate) fn store_session_for_tests(account: &str) {
-    save_session(&StoredSession {
+    session::save_session(&StoredSession {
         public_key: Some(account.to_string()),
         ..StoredSession::default()
     });
@@ -1488,7 +1518,7 @@ mod tests {
 
     /// A page opened while `account`'s passkey session is locked.
     fn locked(account: &str) -> AuthStore {
-        save_session(&StoredSession {
+        session::save_session(&StoredSession {
             public_key: Some(account.to_string()),
             is_passkey: true,
             nickname: Some("Ann".into()),
@@ -1545,7 +1575,7 @@ mod tests {
                 assert!(!crate::utils::push::active_on_device(), "{how}");
                 assert_eq!(Area::Local.get(&list), None, "{how}");
             }
-            clear_privkey_session();
+            session::forget_keys_but("");
             let auth = locked(&ann);
             let made = now(auth.register_with_generated_key("Bea")).unwrap();
             assert_ne!(made, member(1).0);

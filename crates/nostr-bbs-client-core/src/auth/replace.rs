@@ -5,7 +5,9 @@
 //! record ([`crate::utils::bake`]). There is room for one account. Signing
 //! another one in, making a new account, and storing an installed app's key all
 //! remove what was there, and that may be the only copy of the key. So none of
-//! them does it before the member has said so.
+//! them does it before the member has said so. Nothing else removes it: a
+//! log-out removes the key of the account that logs out, and a page load none.
+//! Until then it is used for nobody but its own account.
 //!
 //! [`clear_the_way`] asks, [`Agreed`] is the answer, and
 //! `AuthStore::make_way_for` refuses to remove the key of any account that the
@@ -168,12 +170,12 @@ pub(super) async fn may_open_app(account: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::auth::session::{save_privkey_session, save_session, StoredSession};
+    use crate::auth::session::{save_session, StoredSession};
     use crate::auth::{AppOpened, AuthStore, KeyPersistence, PriorIdentity};
     use crate::boot_profile::{BootProfile, BOOTPROFILE_KEY};
     use crate::utils::bake::for_tests::store as store_app_record;
     use crate::utils::host::virtual_time;
-    use crate::utils::web_storage::{everything, Area};
+    use crate::utils::web_storage::{everything, refuse_writes_at, Area};
     use std::future::Future;
     use std::pin::Pin;
 
@@ -291,9 +293,15 @@ mod tests {
         ("app", || install_app(Some(1), Some(1))),
         ("app without a name", || install_app(Some(1), None)),
         ("app that cannot be read", || install_app(None, None)),
-        ("browser", || Area::Local.set(KEY, &hexed(1))),
-        ("window", || Area::Session.set(KEY, &hexed(1))),
-        ("not a key", || Area::Local.set(KEY, "zz")),
+        ("browser", || {
+            Area::Local.set(KEY, &hexed(1));
+        }),
+        ("window", || {
+            Area::Session.set(KEY, &hexed(1));
+        }),
+        ("not a key", || {
+            Area::Local.set(KEY, "zz");
+        }),
     ];
 
     /// Member 1 used this browser last, and is locked.
@@ -312,13 +320,14 @@ mod tests {
             for (how, sign_in) in WAYS {
                 for (place, put) in PLACES {
                     for locked in [false, true] {
-                        // A window's key does not outlive the page load.
                         empty_device();
                         if locked {
                             lock_member_1();
                         }
-                        let auth = page();
                         put();
+                        let before = everything();
+                        let auth = page();
+                        assert_eq!(everything(), before, "a page load removes nothing");
                         check(&format!("{how}, {place}, locked: {locked}"), sign_in, auth);
                     }
                 }
@@ -562,38 +571,186 @@ mod tests {
         });
     }
 
+    fn session_of(n: u8, how: &str) -> StoredSession {
+        StoredSession {
+            public_key: Some(account(n)),
+            is_passkey: how == "passkey",
+            is_nip07: how == "extension",
+            is_local_key: how == "key",
+            ..StoredSession::default()
+        }
+    }
+
+    /// Member 2 is on the page, signed in `how`, and the browser's session is
+    /// theirs. An extension's restore looks for it in the page: signed in here.
+    fn member_2_in(how: &str) -> AuthStore {
+        save_session(&session_of(2, how));
+        if how == "key" {
+            Area::Local.set(KEY, &hexed(2));
+        }
+        let auth = if how == "extension" {
+            AuthStore::new()
+        } else {
+            page()
+        };
+        auth.state.update(|s| {
+            s.pubkey = Some(account(2));
+            s.is_authenticated = true;
+        });
+        auth
+    }
+
     #[test]
-    fn a_window_keeps_no_key_of_an_account_that_is_not_the_browser_s() {
+    fn a_page_load_removes_nobody_s_key_and_uses_only_the_session_s_own() {
         Owner::new().with(|| {
-            let session = |n: u8, passkey: bool, nip07: bool| StoredSession {
-                public_key: Some(account(n)),
-                is_passkey: passkey,
-                is_nip07: nip07,
-                is_local_key: !passkey && !nip07,
-                ..StoredSession::default()
-            };
-            // Another window has replaced the account, or signed it out.
-            for (passkey, nip07) in [(true, false), (false, true), (false, false)] {
-                empty_device();
-                Area::Session.set(KEY, &hexed(1));
-                save_session(&session(2, passkey, nip07));
-                if nip07 {
-                    // Restoring this one looks for the extension in the page.
-                    crate::auth::session::drop_window_key_unless(Some(&account(2)));
-                } else {
-                    page();
+            // Every place, under every session but an extension's, and none.
+            for how in ["", "passkey", "key"] {
+                for (area, key) in [
+                    (Area::Local, hexed(1)),
+                    (Area::Session, hexed(1)),
+                    (Area::Local, "zz".to_string()),
+                ] {
+                    let case = format!("{how} {area:?} {key}");
+                    empty_device();
+                    area.set(KEY, &key);
+                    if !how.is_empty() {
+                        save_session(&session_of(2, how));
+                    }
+                    for load in 0..2 {
+                        let auth = page();
+                        assert_eq!(area.get(KEY), Some(key.clone()), "{case}");
+                        assert!(auth.get_signer().is_none(), "{case}");
+                        assert!(auth.get_privkey_bytes().is_none(), "{case}");
+                        let now = auth.state.get_untracked();
+                        assert!(!now.is_authenticated && now.is_ready, "{case}");
+                        assert_ne!(now.pubkey, Some(account(1)), "it says whose: {case}");
+                        // Only another account's key in localStorage ends the
+                        // session, and the page says so once.
+                        let ends = how == "key" && area == Area::Local && key != "zz";
+                        let stays = !how.is_empty() && !ends;
+                        let left = crate::auth::persisted_session_pubkey();
+                        assert_eq!(left, stays.then(|| account(2)), "{case}");
+                        let said = auth.signed_out_notice().get_untracked();
+                        let window = how == "key" && area == Area::Session;
+                        assert_eq!(said.is_some(), window || (ends && load == 0), "{case}");
+                    }
+                    // The next sign-in asks.
+                    let _done = WAYS[0].1(page());
+                    assert_eq!(asked(), Some(REMOVE), "{case}");
+                    reply(false);
+                    assert_eq!(area.get(KEY), Some(key), "{case}");
                 }
-                assert_eq!(Area::Session.get(KEY), None, "{passkey} {nip07}");
             }
-            empty_device();
-            Area::Session.set(KEY, &hexed(1));
-            page();
-            assert_eq!(Area::Session.get(KEY), None);
-            // Its own stays.
-            save_session(&session(1, false, false));
-            Area::Session.set(KEY, &hexed(1));
-            assert!(page().state.get_untracked().is_authenticated);
-            assert_eq!(Area::Session.get(KEY), Some(hexed(1)));
+        });
+    }
+
+    #[test]
+    fn beside_the_session_s_own_key_another_s_stays() {
+        Owner::new().with(|| {
+            for (own, other) in [(Area::Local, Area::Session), (Area::Session, Area::Local)] {
+                empty_device();
+                save_session(&session_of(2, "key"));
+                own.set(KEY, &hexed(2));
+                other.set(KEY, &hexed(1));
+                let auth = page();
+                let now = auth.state.get_untracked();
+                assert_eq!((now.is_authenticated, now.pubkey), (true, Some(account(2))));
+                let signer = auth.get_signer().unwrap();
+                assert_eq!(signer.public_key(), account(2));
+                assert_eq!(other.get(KEY), Some(hexed(1)));
+                // Choosing where the own key is kept does not touch it either.
+                for stay in [true, false] {
+                    auth.set_remember_me(stay);
+                    assert_eq!(other.get(KEY), Some(hexed(1)), "{own:?} {stay}");
+                }
+                let _ = auth.clear_session(None);
+                assert_eq!((own.get(KEY), other.get(KEY)), (None, Some(hexed(1))));
+            }
+        });
+    }
+
+    #[test]
+    fn a_log_out_removes_the_own_key_and_nobody_else_s() {
+        Owner::new().with(|| {
+            for how in ["extension", "passkey", "key"] {
+                for (place, put) in PLACES {
+                    let case = format!("{how}, {place}");
+                    empty_device();
+                    let auth = member_2_in(how);
+                    if how == "key" && ["browser", "not a key"].contains(&place) {
+                        continue; // that is where the own key is
+                    }
+                    put();
+                    let stored = Area::Local.get(KEY).filter(|_| how != "key");
+                    let stored = (stored, Area::Session.get(KEY));
+                    let app = bake::boot_profile().is_some();
+                    let _ = auth.clear_session(None);
+                    virtual_time::advance(10);
+                    let left = (Area::Local.get(KEY), Area::Session.get(KEY));
+                    assert_eq!(left, stored, "{case}");
+                    assert_eq!(bake::boot_profile().is_some(), app, "{case}");
+                    assert_eq!(holders_but(Some(&account(2))).len(), 1, "{case}");
+                    assert_eq!(crate::auth::persisted_session_pubkey(), None, "{case}");
+                    let _done = WAYS[2].1(page());
+                    assert_eq!(asked(), Some(REMOVE), "{case}");
+                    reply(false);
+                }
+                // The own key goes from both places.
+                empty_device();
+                let auth = member_2_in(how);
+                Area::Local.set(KEY, &hexed(2).to_uppercase());
+                Area::Session.set(KEY, &hexed(2));
+                let _ = auth.clear_session(None);
+                virtual_time::advance(10);
+                assert!(holders_but(None).is_empty(), "{how}");
+            }
+        });
+    }
+
+    #[test]
+    fn a_log_out_takes_an_app_that_turns_out_to_be_the_own_one() {
+        Owner::new().with(|| {
+            for (of, stays) in [(Some(2), false), (Some(1), true), (None, true)] {
+                empty_device();
+                let auth = member_2_in("passkey");
+                install_app(of, None);
+                let done = auth.clear_session(None);
+                virtual_time::advance(10);
+                assert_eq!(bake::boot_profile().is_some(), stays, "{of:?}");
+                if stays {
+                    let mut wait = Box::pin(done.wait());
+                    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+                    assert!(wait.as_mut().poll(&mut cx).is_ready(), "the page goes on");
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn a_write_that_fails_leaves_no_key_beside_another_session() {
+        Owner::new().with(|| {
+            for refused in ["nostr_bbs_keys", KEY] {
+                for stay in [true, false] {
+                    empty_device();
+                    lock_member_1();
+                    let auth = page();
+                    refuse_writes_at(Some(refused));
+                    let choice = KeyPersistence::Choose(stay);
+                    let done = start(async move {
+                        auth.login_with_local_key_scoped(&hexed(2), choice).await
+                    });
+                    refuse_writes_at(None);
+                    // They are in until the page closes, and no key is left.
+                    assert_eq!(*done.borrow(), Some(Ok(())));
+                    assert!(auth.state.get_untracked().is_authenticated);
+                    assert!(holders_but(None).is_empty(), "{refused} {stay}");
+                    let session = crate::auth::persisted_session_pubkey();
+                    let kept = (refused == KEY).then(|| account(2));
+                    assert_eq!(session, kept, "{refused} {stay}");
+                    let next = page().state.get_untracked();
+                    assert_eq!((next.is_authenticated, next.pubkey), (false, kept));
+                }
+            }
         });
     }
 
@@ -647,12 +804,10 @@ mod tests {
                 empty_device();
                 assert_eq!(prior(2), PriorIdentity::None);
                 put();
-                // The page load removes a window's key that nobody uses.
-                let left = place != "window";
-                assert_eq!(prior(2) == PriorIdentity::Other, left, "{place}");
+                assert_eq!(prior(2), PriorIdentity::Other, "{place}");
             }
             empty_device();
-            save_privkey_session(&hexed(2), &account(2), KeyPersistence::RememberFlag);
+            Area::Local.set(KEY, &hexed(2));
             assert_eq!(prior(2), PriorIdentity::Same);
         });
     }
