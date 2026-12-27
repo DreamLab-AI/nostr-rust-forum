@@ -1224,7 +1224,8 @@ async fn sanctioned_admins(base: &str, admin: &Identity, other: &Identity) {
         // Nor do they read what is written about members.
         let notes = format!("/api/admin/notes/{two}");
         for route in [notes.as_str(), "/api/admin/audit-log", "/api/reports"] {
-            let url = format!("{base}{route}");
+            sent.set(sent.get() + 1);
+            let url = format!("{base}{route}?n={}", sent.get());
             let refused = http.get_signed(admin, &url).await.unwrap();
             assert_eq!(refused.status, 403, "{route}");
             assert_eq!(refused.body["error"], why, "{route}");
