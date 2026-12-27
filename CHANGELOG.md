@@ -7,25 +7,33 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 
 ## [Unreleased]
 
-- **The search model library no longer brings a `zip` with known flaws**, `nostr-bbs-sealed-search`. `candle-core` and
-  `candle-nn` move from 0.9.2 to 0.11.1, and `zip` from 7.4.0 to 9.10.1. No affected function was ever called. The eight
-  audit exceptions are gone. Existing search indexes and the published model file stay valid: the browser's query vectors
-  are the same bits, and the order of results did not change (`docs/runbooks/sealed-search-incremental.md`).
-  Building the index builder now needs Rust 1.94; everything that ships still builds with 1.89.
-- **`stratum-node-core` and `stratum-animation` 0.1.0-alpha.31** (were alpha.30, which is yanked for `stratum-animation`).
-  Their source is unchanged.
-- **`solid-pod-rs` 0.5.0-alpha.30** (was alpha.27; still a caret requirement). The earlier versions are yanked from crates.io.
-  The pod worker reads access rules with it, and refuses a rule that names the parser's reserved placeholder host however it
-  is written. Nothing else the kit uses from the crate changes.
-- **A suspended or silenced admin changes nothing**, `nostr-bbs-relay-worker`, `nostr-bbs-auth-worker`, `nostr-bbs-core`,
+## [1.0.0-beta.29] — 2026-12-27
+
+`nostr-bbs-core`, `-config`, `-mesh` and `-rate-limit` are published at this version. `-core` and `-rate-limit` each gain a
+module, `admin_standing`, and none of the four changes or removes a public item. The four move together, to keep one version.
+
+**Before deploying**
+
+- Deploy the relay, auth and pod workers of this version together: they share the rule on an admin's standing.
+- Check that the relay's three lookup indexes exist (section 4 of
+  `docs/runbooks/applying-pending-relay-schema-changes.md`).
+
+**Changes**
+
+- **`candle-core` and `candle-nn` 0.11.1, and `zip` 9.10.1**, `nostr-bbs-sealed-search`. Existing search indexes and the
+  published model file stay valid (`docs/runbooks/sealed-search-incremental.md`). Building the index builder needs Rust 1.94;
+  everything that ships builds with 1.89.
+- **`stratum-node-core` and `stratum-animation` 0.1.0-alpha.31**.
+- **`solid-pod-rs` 0.5.0-alpha.30**, still a caret requirement.
+- **What a suspended or silenced admin cannot do**, `nostr-bbs-relay-worker`, `nostr-bbs-auth-worker`, `nostr-bbs-core`,
   `nostr-bbs-rate-limit`. No schema change.
-  - On the relay, every request of theirs that writes is refused, as their events are: who is a member or an admin, groups,
+  - On the relay, their requests to change these are refused, as their events are: who is a member or an admin, groups,
     suspending and silencing, notes, zone keys, topics, and what is shown.
   - The one exception: when no other admin is in good standing, an admin can lift their own suspension or silence. The admins
     of `ADMIN_PUBKEYS` count as admins here. So a relay always has an admin who can act.
-  - The admin routes of `nostr-bbs-auth-worker` that write follow the same rule: admins, members, moderation, registrations,
-    groups, welcome, web of trust, governance and epoch keys. On a route that is open to others too, such an admin has only
-    the rights everyone has. Lifting a state is done on the relay.
+  - These admin routes of `nostr-bbs-auth-worker` follow the same rule when they write: admins, members, moderation,
+    registrations, groups, welcome, web of trust, governance and epoch keys. On a route that is open to others too, such an
+    admin has only the rights everyone has. Lifting a state is done on the relay.
   - A key registered as a device key cannot be made an admin. One that is both answers for its owner, whether or not
     `DEVICE_KEYS_ENABLED` is on, `ADMIN_PUBKEYS` included.
   - A device key answers for its owner's suspension, silence, ban or mute after it is revoked too, and keeps a suspension or
@@ -38,12 +46,13 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
   `nostr-bbs-relay-worker`, `nostr-bbs-auth-worker`, `nostr-bbs-core`, `nostr-bbs-rate-limit`. No schema change.
   - A suspended or silenced admin sets no pod's storage limit, provisions or tears down no pod of another's, settles no
     payment reservations and deletes no file of another's in a zone. Their own pod stays theirs.
-  - Notes on a member, the audit log, moderation actions, reports and registrations are read by an admin in good standing.
+  - Notes on a member, the audit log, moderation actions, the lists of reports and registrations are read by an admin in
+    good standing.
   - An admin's device key needs an owner who is a member, or an admin of `ADMIN_PUBKEYS`: without one it is no admin in
     good standing, and is refused as a suspended admin is.
   - An admin entry that is not a key in lower-case hex signs in nowhere and is not counted as an admin in good standing.
     If the only other admin has lost their key, the operator lists a new key in `ADMIN_PUBKEYS`.
-  - When it cannot be looked up whether somebody is an admin, the answer is `503`, to try again, and not "not an admin".
+  - When it cannot be looked up whether somebody is an admin, the answer is `503`, to try again.
   - In a pod's zone media, a revoked device key answers for its owner's suspension, and a device key that cannot be looked
     up is `503`.
 - **Kanban: nobody decides on their own request with a device key**, revoked or not, `nostr-bbs-relay-worker`.
@@ -62,8 +71,7 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
   quote with the link under it. With a mouse, hold the post's Link button until "Copy text and link" shows and let go; moving
   off the button first copies nothing. Holding the space bar on the focused button does the same. Topic rows and the BBS are
   unchanged.
-- **Every swipe on a post or topic row works, not only the first**, `nostr-bbs-forum-client`. After one swipe the card lost
-  its `touch-action`, so the browser took later sideways swipes on it for itself and cancelled them.
+- **A post or topic row can be swiped any number of times**, `nostr-bbs-forum-client`.
 
 ## [1.0.0-beta.28] — 2026-12-27
 
