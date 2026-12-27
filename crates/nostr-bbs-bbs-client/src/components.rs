@@ -351,7 +351,7 @@ pub fn SignOutDialog() -> impl IntoView {
 }
 
 /// The question before another account's stored key is removed from this device.
-/// Mounted once, for every way to sign in. Escape cancels.
+/// Mounted once, for every way to sign in. Escape and a click outside cancel.
 #[component]
 pub fn ReplaceDialog() -> impl IntoView {
     use nostr_bbs_client_core::auth::{answer_question, use_question, CANCEL, CONTINUE};
@@ -367,11 +367,13 @@ pub fn ReplaceDialog() -> impl IntoView {
     view! {
         <Show when=move || question.with(Option::is_some)>
             <div
+                tabindex="-1"
                 class="bbs-overlay"
                 role="dialog"
                 aria-modal="true"
                 aria-label=move || question.get().map(|q| q.title)
                 data-testid="replace-dialog"
+                on:click=move |_| answer_question(false)
                 on:keydown=move |ev| {
                     ev.stop_propagation();
                     if ev.key() == "Escape" {
@@ -379,7 +381,7 @@ pub fn ReplaceDialog() -> impl IntoView {
                     }
                 }
             >
-                <div class="bbs-modal">
+                <div class="bbs-modal" on:click=|ev| ev.stop_propagation()>
                     <div class="bbs-modal-body tui-stack" style="padding:1rem">
                         {move || question.get().map(|q| view! {
                             <strong>{q.title}</strong>

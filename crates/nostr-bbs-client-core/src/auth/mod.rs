@@ -895,7 +895,7 @@ impl AuthStore {
     /// Everything persistent of the account is cleared **at once**, before this
     /// returns: its stored keys and remembered session, its installed-app boot
     /// profile, the push registration, its lists and topic subscriptions.
-    /// Another account's stored key stays (see [`replace`]).
+    /// Another account's stored key stays.
     /// The installed-app key in IndexedDB is deleted asynchronously; the load
     /// waits for that delete (at most [`UNBAKE_WAIT_MS`]), and neither client
     /// adopts a baked key without the boot profile, so a tab closed or

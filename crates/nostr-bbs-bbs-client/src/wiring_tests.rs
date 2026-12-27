@@ -275,6 +275,10 @@ fn the_question_before_a_key_is_removed_is_on_every_page() {
     let view = code(include_str!("components.rs"));
     let dialog = view.split_once("fn ReplaceDialog()").unwrap().1;
     assert!(dialog.contains("if ev.key() == \"Escape\" { answer_question(false); }"));
+    // A click outside cancels, and one inside leaves the focus where Escape works.
+    assert!(dialog.contains("<div tabindex=\"-1\" class=\"bbs-overlay\""));
+    assert!(dialog.contains("on:click=move |_| answer_question(false) on:keydown="));
+    assert!(dialog.contains("class=\"bbs-modal\" on:click=|ev| ev.stop_propagation()"));
     let (cancel, go_on) = dialog.split_once("{CANCEL}").unwrap();
     assert!(cancel.contains("node_ref=first"), "it has the focus");
     assert!(cancel.contains("on:click=move |_| answer_question(false)"));
