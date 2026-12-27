@@ -13,7 +13,7 @@ use nostr_bbs_client_core::stores::mute::use_mute_store;
 use nostr_bbs_client_core::stores::profile_cache::try_use_profile_cache;
 use nostr_bbs_client_core::toast::{use_toasts, ToastVariant};
 use nostr_bbs_client_core::utils::{set_timeout_once, shorten_pubkey};
-use nostr_bbs_core::event::UnsignedEvent;
+use nostr_bbs_core::event::{NostrEvent, UnsignedEvent};
 use serde_json::{Map, Value};
 
 use crate::components::{CopyKeyBtn, EmptyCard, WebIdRow};
@@ -159,7 +159,7 @@ pub fn ProfileView(pubkey: String) -> impl IntoView {
             let on_event = {
                 let newest = newest.clone();
                 let author = pubkey.clone();
-                Rc::new(move |ev: nostr_bbs_core::NostrEvent| {
+                Rc::new(move |ev: NostrEvent| {
                     if !current()
                         || ev.kind != 0
                         || ev.pubkey != author
@@ -168,17 +168,12 @@ pub fn ProfileView(pubkey: String) -> impl IntoView {
                         return;
                     }
                     newest.set(Some(ev.created_at));
-                    let next = match parse_kind0(&ev.content) {
-                        Some(obj) => {
-                            let (name, about) = form_values(&obj);
-                            let _ = edit_name.try_set(name);
-                            let _ = edit_about.try_set(about);
-                            ProfileBase::Loaded(obj, (&ev).into())
-                        }
-                        None => ProfileBase::Unreadable(
-                            "your current profile on the relay is not valid JSON".into(),
-                        ),
-                    };
+                    let next = ProfileBase::of(&ev);
+                    if let ProfileBase::Loaded(obj, _) = &next {
+                        let (name, about) = form_values(obj);
+                        let _ = edit_name.try_set(name);
+                        let _ = edit_about.try_set(about);
+                    }
                     let _ = base.try_set(next);
                 })
             };
@@ -475,6 +470,14 @@ enum ProfileBase {
 }
 
 impl ProfileBase {
+    /// What `event`, the member's kind-0, says.
+    fn of(event: &NostrEvent) -> Self {
+        match parse_kind0(&event.content) {
+            Some(obj) => Self::Loaded(obj, event.into()),
+            None => Self::Unreadable("your current profile on the relay is not valid JSON".into()),
+        }
+    }
+
     /// Whether a save may proceed: only from a known starting point.
     fn may_save(&self) -> bool {
         matches!(self, ProfileBase::Loaded(..) | ProfileBase::NotFound)
@@ -537,7 +540,6 @@ fn edited_event(author: &str, from: ProfileBase, display_name: &str, about: &str
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nostr_bbs_core::NostrEvent;
 
     fn obj(json: &str) -> Map<String, Value> {
         parse_kind0(json).expect("object")
@@ -606,7 +608,7 @@ mod tests {
             content: r#"{"name":"old","lud16":"a@b"}"#.into(),
             sig: String::new(),
         };
-        let from = ProfileBase::Loaded(obj(&held.content), (&held).into());
+        let from = ProfileBase::of(&held);
         let event = edited_event("me", from, "Mem", "");
         assert_eq!((event.kind, event.pubkey.as_str()), (0, "me"));
         assert_eq!(event.tags, held.tags);
