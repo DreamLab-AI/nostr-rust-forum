@@ -997,8 +997,8 @@ pub(crate) fn plan_supersession(
 /// device's own signature is verified UNCHANGED upstream — this only rebinds
 /// *who is treated as the principal* for access, never the event's pubkey/sig.
 ///
-/// `device_owner` is the already-resolved `device_owner(pubkey)` D1 lookup
-/// (`Some(owner)` for a non-revoked device row, `None` otherwise). `enabled` is
+/// `device_owner` is what [`trust::device_link`] found (`Some(owner)` for a
+/// non-revoked device row, `None` otherwise). `enabled` is
 /// `DEVICE_KEYS_ENABLED == "true"`.
 ///
 /// Gate-off (`enabled == false`) ⇒ identity passthrough: returns `pubkey`
@@ -7347,15 +7347,15 @@ mod write_gate_tests {
 // ADR-099: revocable device-key access resolution tests
 // ---------------------------------------------------------------------------
 //
-// The async `device_owner` / `effective_pubkey` / `is_whitelisted` methods need
+// The async `device_link` / `effective_pubkey` / `is_whitelisted` methods need
 // a `worker::Env` / D1 and cannot run in isolation. These tests pin the PURE
 // decision the handler feeds those lookups into:
 //   - `effective_principal` resolves the principal access derives from (the
 //     device→owner mapping, gated). This is the exact function the async
-//     `effective_pubkey` calls after resolving `device_owner(pubkey)` from D1.
+//     `effective_pubkey` calls after resolving `device_link(pubkey)` from D1.
 //   - `access_admitted` replays the write-gate boolean the handler computes:
 //     `is_whitelisted(effective_principal(author, owner, enabled))`.
-// The D1 `device_owner` query (missing-table → None) and the env gate read are
+// The D1 `device_link` query (missing-table → None) and the env gate read are
 // exercised by integration tests against a real D1; here we pin the resolution
 // and the access boundary those feed.
 #[cfg(test)]
@@ -7409,9 +7409,8 @@ mod device_key_tests {
 
     #[test]
     fn revoked_or_unknown_device_resolves_to_self() {
-        // `device_owner` returns `None` for a revoked row (the query filters
-        // `revoked = 0`) AND for an unknown pubkey AND for a missing table
-        // (fail-safe). All three reach here as `None` ⇒ identity passthrough.
+        // A revoked row (`effective_pubkey` drops it), an unknown pubkey and a
+        // missing table all reach here as `None` ⇒ identity passthrough.
         assert_eq!(effective_principal(&dev(), None, true), dev());
     }
 
