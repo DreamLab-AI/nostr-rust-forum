@@ -242,3 +242,21 @@ pub async fn require_nip98_admin(
 
     Ok(token.pubkey)
 }
+
+/// [`require_nip98_admin`], for a request that changes what others see: a
+/// suspended or silenced admin is refused, as for every event of theirs
+/// (`relay_do::sanctions`).
+pub async fn require_nip98_active_admin(
+    auth_header: Option<&str>,
+    request_url: &str,
+    method: &str,
+    body: Option<&[u8]>,
+    env: &Env,
+) -> Result<String, (serde_json::Value, u16)> {
+    let admin = require_nip98_admin(auth_header, request_url, method, body, env).await?;
+    let standing = crate::trust::check_suspension(&admin, env).await;
+    match crate::relay_do::sanctions::suspension_refusal(&[standing]) {
+        Some(reason) => Err((serde_json::json!({ "error": reason }), 403)),
+        None => Ok(admin),
+    }
+}

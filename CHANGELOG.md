@@ -7,6 +7,21 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 
 ## [Unreleased]
 
+- **A sanction holds for a member's keys and connection, and a banned or muted member publishes only their own lists and
+  settings**, `nostr-bbs-relay-worker`, `nostr-bbs-core`, clients. No schema change.
+  - A suspension, silence, ban or mute holds for the event's author, the owner of a device key, and whoever is signed in on the
+    connection, whoever signed the event. A sanctioned member can still read and sign in.
+  - Suspended or silenced: every event is refused, an admin's too. Such an admin also cannot merge or title topics, delete
+    posts, resolve reports, move a section to another zone, remove members, link keys or reset the database. They can still
+    lift a suspension or silence.
+  - A device key answers for its owner from the moment it is registered.
+  - Banned or muted: they can still save their contacts (kind 3), relay lists (10002), message relays (10050) and application
+    data (30078), and use remote signing (24133). Every other kind is refused, profiles (0) and private messages (1059)
+    included, and so is any kind the relay does not know. Admins are exempt.
+  - A ban and a mute allow the same. A ban ends when it is lifted; a mute also ends at its end time, if it has one.
+  - The refusal of a banned or muted member is final: "blocked: a banned or muted member cannot publish this". When the relay
+    could not look a ban up, the refusal says "try again" instead.
+  - The clients do not send a profile refused for a ban or mute again, and say only that a change was not saved.
 - **New cards and events get random names**, `nostr-bbs-bbs-client`. The BBS client makes them with the shared builders, as the
   forum client does. Cards and events stored earlier keep their names and work as before. A new event also carries the tag
   `t` = `calendar-event`, as the forum client's events do.
