@@ -74,8 +74,8 @@ The pod Worker now consumes Solid's `classify_policy_read` contract for every R2
 ## Note, 2026-12-27: the owner puts right a rule that cannot be read or is missing
 
 A stored rule that is broken, too large or refused by the parser still denies everybody, and so does a pod without any rule. One
-way out is open, a local extension that neither the Solid Protocol nor Web Access Control describes, to the pod's owner alone: the key the pod is named for, proven by the request's signature and by nothing a
-stored rule says. Every other request, a `GET` of the rule included, stays refused until a rule that can be read is there.
+way out is open, to the pod's owner alone: the key the pod is named for, proven by the request's signature and by nothing a
+stored rule says. It is a local extension: neither the Solid Protocol nor Web Access Control describes it. Every other request, a `GET` of the rule included, stays refused until a rule that can be read is there.
 
 - **Over a rule that cannot be read** the owner may `PUT` one, and may `DELETE` it anywhere but at the root.
 - **At a root without a rule** the owner may `PUT` one, if the pod holds anything. A key without a pod is provisioned.
@@ -90,8 +90,8 @@ stored rule says. Every other request, a `GET` of the rule included, stays refus
   repair one that cannot be read.
 - **What cannot be read** is what the shared resolver calls invalid, and text in which it finds nothing granted to anybody and
   which is neither JSON that its parser accepts nor Turtle that a strict parser accepts, such as good JSON behind a byte-order
-  mark. Broken text of which a rule is in force all the same stands: an operator repairs it. A Turtle rule can
-  be read. So can `{}`, and Turtle without a rule: they let nobody in.
+  mark. Broken text of which a rule is in force all the same stands: an operator repairs it. A Turtle rule can be
+  read. So can `{}`, and Turtle without a rule: they let nobody in.
 - **The new rule** meets the conditions of any other: JSON-LD within the cap, with `Control` for the owner.
 - **Races.** The new rule is written only over the version that was judged, or only if there still is none; otherwise the answer
   is `409`. R2 has no conditional delete. Whatever a request can have stored meanwhile leaves the owner in control, so the owner
