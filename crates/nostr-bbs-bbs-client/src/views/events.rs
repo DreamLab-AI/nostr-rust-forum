@@ -12,7 +12,9 @@ use nostr_bbs_client_core::auth::use_auth;
 use nostr_bbs_client_core::relay::{not_done, unless_kept, Filter, RelayConnection};
 use nostr_bbs_client_core::stores::zone_access::use_zone_access;
 use nostr_bbs_client_core::toast::{use_toasts, ToastVariant};
-use nostr_bbs_core::calendar::{KIND_CALENDAR_EVENT, KIND_CALENDAR_RSVP};
+use nostr_bbs_core::calendar::{
+    create_calendar_event_signer, KIND_CALENDAR_EVENT, KIND_CALENDAR_RSVP,
+};
 use nostr_bbs_core::event::{NostrEvent, UnsignedEvent};
 
 use crate::components::{AuthorChip, EmptyCard, MarkdownBody};
@@ -195,28 +197,22 @@ pub fn EventsView() -> impl IntoView {
                 .unwrap_or(24);
             let start = now + hrs * 3600;
             let end = start + 3600;
-            let d = format!("evt-{now}");
-            let mut tags = vec![
-                vec!["d".into(), d],
-                vec!["title".into(), title],
-                vec!["start".into(), start.to_string()],
-                vec!["end".into(), end.to_string()],
-            ];
             let loc = new_loc.get_untracked().trim().to_string();
-            if !loc.is_empty() {
-                tags.push(vec!["location".into(), loc]);
-            }
-            let unsigned = UnsignedEvent {
-                pubkey: signer.public_key().to_string(),
-                created_at: now,
-                kind: KIND_CALENDAR_EVENT,
-                tags,
-                content: new_desc.get_untracked().trim().to_string(),
-            };
+            let desc = new_desc.get_untracked().trim().to_string();
             let relay = relay.clone();
             publishing.set(true);
             wasm_bindgen_futures::spawn_local(async move {
-                match signer.sign_event(unsigned).await {
+                let loc = (!loc.is_empty()).then_some(loc.as_str());
+                let made = create_calendar_event_signer(
+                    signer.as_ref(),
+                    &title,
+                    start,
+                    Some(end),
+                    loc,
+                    Some(&desc),
+                    None,
+                );
+                match made.await {
                     // The form keeps what was typed until the relay has it.
                     Ok(signed) => match relay.publish_and_wait(&signed).await {
                         Ok(()) => {
@@ -469,5 +465,61 @@ mod tests {
             .collect();
         held.sort_unstable();
         assert_eq!(held, [("a", 7), ("b", 9)]);
+    }
+
+    /// Two events made in one second are two events, beside one named the
+    /// earlier way, which is still read and replaced under its name.
+    #[test]
+    fn new_events_get_random_names_and_earlier_names_stay() {
+        let make = || {
+            nostr_bbs_core::calendar::create_calendar_event(
+                &[7; 32],
+                "T",
+                1_900_000_000,
+                Some(1_900_003_600),
+                None,
+                Some(""),
+                None,
+            )
+            .unwrap()
+        };
+        let mut earlier = make();
+        for tag in &mut earlier.tags {
+            if tag[0] == "d" {
+                tag[1] = "evt-1766400000".into();
+            }
+        }
+        let mut edited = earlier.clone();
+        edited.created_at += 1;
+
+        let mut events = HashMap::new();
+        for event in [make(), make(), earlier, edited] {
+            keep_latest(&mut events, parse_event(&event).unwrap());
+        }
+        assert_eq!(events.len(), 3);
+        let mut random = 0;
+        for event in events.values() {
+            assert_eq!((event.title.as_str(), event.start), ("T", 1_900_000_000));
+            if event.d_tag != "evt-1766400000" {
+                assert_eq!(event.d_tag.len(), 32);
+                assert!(event.d_tag.bytes().all(|b| b.is_ascii_hexdigit()));
+                random += 1;
+            }
+        }
+        assert_eq!(random, 2);
+    }
+
+    /// The pages leave the names to the shared builders. An answer to an event is
+    /// named after it, so there is one for each person.
+    #[test]
+    fn the_pages_name_nothing_themselves() {
+        for (page, named) in [
+            (include_str!("events.rs"), 1),
+            (include_str!("kanban.rs"), 0),
+        ] {
+            let page = &page[..page.find("#[cfg(test)]").unwrap()];
+            assert_eq!(page.matches(r#"vec!["d".into()"#).count(), named);
+            assert!(!page.contains("Math::random"));
+        }
     }
 }
