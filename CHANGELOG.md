@@ -11,7 +11,7 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
   `candle-nn` move from 0.9.2 to 0.11.1, and `zip` from 7.4.0 to 9.10.1. No affected function was ever called. The eight
   audit exceptions are gone. Existing search indexes and the published model file stay valid: the browser's query vectors
   are the same bits, and the order of results did not change (`docs/runbooks/sealed-search-incremental.md`).
-  Building the index builder or the search worker now needs Rust 1.94; everything else still builds with 1.89.
+  Building the index builder now needs Rust 1.94; everything that ships still builds with 1.89.
 - **`solid-pod-rs` 0.5.0-alpha.30** (was alpha.27; still a caret requirement). The earlier versions are yanked from crates.io.
   The pod worker reads access rules with it, and refuses a rule that names the parser's reserved placeholder host however it
   is written. Nothing else the kit uses from the crate changes.

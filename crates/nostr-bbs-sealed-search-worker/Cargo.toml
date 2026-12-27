@@ -6,7 +6,9 @@ edition = "2021"
 description = "Dedicated Web Worker: on-device query embedding and sealed index search"
 license = "AGPL-3.0-only"
 repository = "https://github.com/DreamLab-AI/nostr-rust-forum"
-rust-version = "1.94"
+# For `wasm32`, the only target it ships for. A native build with the search
+# model needs 1.94 on x86-64 (`candle-core` 0.11.1).
+rust-version = "1.89"
 
 [[bin]]
 name = "nostr-bbs-sealed-search-worker"
