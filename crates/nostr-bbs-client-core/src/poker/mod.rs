@@ -1095,6 +1095,8 @@ mod tests {
         );
         // the scalar is sidestr:dreamlab's house seat, never another chain's
         assert_eq!(housed.citizen_for(chain::TXBT4_CHAIN_ID, None), None);
+        // nor the testnet5 chain, which has no house seat
+        assert_eq!(housed.citizen_for(chain::TBTC5_CHAIN_ID, None), None);
         assert_eq!(
             PokerConfig::from_json(r#"{"citizen_pubkey":"nope"}"#)
                 .citizen_for(chain::CHAIN_ID, None),

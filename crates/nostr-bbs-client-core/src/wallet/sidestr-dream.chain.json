@@ -1,0 +1,29 @@
+{
+ "id": "sidestr:dream",
+ "name": "dream",
+ "parent": "tbtc5",
+ "comment": "DreamLab's DREAM play-token chain beside Bitcoin testnet5 (BIP95), replacing sidestr:dreamlab. Level 1, one signer. Coins carry no value.",
+ "challenge": "5120d67d8a3bee60335c4d857a059c6920ebc6bae20b9ab42acb4502cae19ba5ef5f",
+ "powLimit": "7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+ "addressPrefix": "dream",
+ "magic": "a814e95c",
+ "pegConfirmations": 6,
+ "refundBlocks": 10000,
+ "pegoutBlocks": 144,
+ "pegoutMin": 10000,
+ "minFeeRate": 1,
+ "genesisTime": 1798317022,
+ "pegs": [],
+ "signer": "d67d8a3bee60335c4d857a059c6920ebc6bae20b9ab42acb4502cae19ba5ef5f",
+ "genesisHash": "1efd9f4299f2ac10f40f489c669fec00a35d68903ae58309f53d14cff8bc4328",
+ "depth": 0,
+ "containment": {
+  "parent": "tbtc5",
+  "currencyPin": "tbtc5",
+  "cashOut": false,
+  "pegConfirmations": 6,
+  "refundBlocks": 10000,
+  "protocolProfile": "sidestr/0.0.5"
+ },
+ "containmentDigest": "sha256:d0a325905710f6f75efbc77eb27d0e2cc367aaf1a39c1a3c057d54defdd7ae0a"
+}

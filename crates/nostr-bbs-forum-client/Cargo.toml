@@ -211,12 +211,12 @@ uuid = { version = "1", features = ["js"] }
 # without its CLI builds for wasm32, so the browser validates the chain and
 # signs spends with the same code an agent runs. secp256k1's C builds with
 # clang for wasm32 (the CI runners carry it).
-sidestr-agent = { version = "0.6", default-features = false }
-sidestr-core = "0.4.2"
+sidestr-agent = { version = "0.6.1", default-features = false }
+sidestr-core = "0.4.4"
 # The BLAKE2b header family (Knots v2 headers), for sidestr:dreamlab-txbt4:
 # already compiled in through sidestr-agent, named here to replay with it.
 sidestr-header = "0.3.1"
-sidestr-wallet = "0.5.3"
+sidestr-wallet = "0.5.4"
 sidestr-nostr = "0.6"
 # `secp-lowmemory`: libsecp256k1 with small precomputed tables. Signing a
 # tip is one Schnorr signature and a replay verifies a few hundred, so the

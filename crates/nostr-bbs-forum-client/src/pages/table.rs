@@ -2222,7 +2222,7 @@ fn ChainTable(table: AssetTable) -> impl IntoView {
                                 <p class="text-sm text-amber-300">"Waiting for "<Name pubkey=w.opponent.clone() />" to accept your challenge…"</p>
                             })}
                             {move || (balance.get().is_some_and(|(d, _)| d < chosen_buyin.get())).then(|| view! {
-                                <p class="text-xs text-amber-300">"This table's buy-in is "{chosen_buyin.get()}" "{unit}"; ask the faucet from your wallet."</p>
+                                <p class="text-xs text-amber-300">{short_of_buy_in_text(chosen_buyin.get(), unit, profile.faucet)}</p>
                             })}
                         </Show>
                         <Show when=move || in_play.get()>
@@ -2277,6 +2277,18 @@ fn ChainTable(table: AssetTable) -> impl IntoView {
         </div>
     }
     .into_any()
+}
+
+/// What a member who holds less than a table's buy-in reads. The faucet is
+/// named only where the table's chain has one.
+fn short_of_buy_in_text(buy_in: u64, unit: &str, faucet: bool) -> String {
+    if faucet {
+        format!("This table's buy-in is {buy_in} {unit}; ask the faucet from your wallet.")
+    } else {
+        format!(
+            "This table's buy-in is {buy_in} {unit}; a member who holds {unit} can send you some."
+        )
+    }
 }
 
 /// The display names for a live hand's two seats: "You" and the opponent
@@ -2363,6 +2375,18 @@ mod tests {
                 citizen: "aa".repeat(32),
             })
             .collect()
+    }
+
+    #[test]
+    fn the_faucet_is_advised_at_a_table_only_where_the_chain_has_one() {
+        assert_eq!(
+            short_of_buy_in_text(200, "DREAM", true),
+            "This table's buy-in is 200 DREAM; ask the faucet from your wallet."
+        );
+        assert_eq!(
+            short_of_buy_in_text(200, "DREAM", false),
+            "This table's buy-in is 200 DREAM; a member who holds DREAM can send you some."
+        );
     }
 
     /// A scheduled game's link opens its chain's table; anything else opens

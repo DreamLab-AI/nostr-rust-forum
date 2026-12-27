@@ -9,7 +9,9 @@
 //! The deployment lists its chains in `window.__ENV__.SIDESTR_CHAINS`, a JSON
 //! array (a string or an already-parsed array) of
 //! `{ "id", "mirror"?, "asset_id"?, "ticker"?, "label"?, "icon"?, "citizen_pubkey"?, "relays"? }`,
-//! in the order the wallet offers them. An entry naming a chain that is not
+//! in the order the wallet offers them. Whether a chain has a faucet is the
+//! pin's to say ([`chain::Pin::faucet`]), not config's, and so is whether
+//! the public explorer can show it ([`chain::Pin::explorer`]). An entry naming a chain that is not
 //! pinned is ignored with a warning, as is any field that does not read
 //! (a mirror that is not `https://`, an asset id that is not 64 hex digits);
 //! the pin's default stands in for the field. Absent (or naming no pinned
@@ -36,9 +38,9 @@ pub struct ChainProfile {
     pin: &'static Pin,
     /// The chain id (the pin's).
     pub id: &'static str,
-    /// The parent alias (`tbtc4`, `txbt4`; the pin's).
+    /// The parent alias (`tbtc4`, `txbt4`, `tbtc5`; the pin's).
     pub parent: &'static str,
-    /// The parent in words (`testnet4`, `BLAKE2b testnet4`).
+    /// The parent in words (`testnet4`, `BLAKE2b testnet4`, `testnet5`).
     pub parent_name: &'static str,
     /// The genesis the chain seals (the pin's).
     pub genesis_hash: &'static str,
@@ -54,6 +56,12 @@ pub struct ChainProfile {
     /// An image for the asset (`https://`), drawn instead of the pin's
     /// built-in mark ([`chain::Mark`]).
     pub icon_url: Option<String>,
+    /// Whether the chain has an operator faucet (the pin's; config cannot
+    /// set it). Where it is `false` no page offers or mentions one.
+    pub faucet: bool,
+    /// Whether the public explorer can show the chain (the pin's; config
+    /// cannot set it). Where it is `false` no page links to the explorer.
+    pub explorer: bool,
     /// The relays transactions and faucet requests go to.
     pub relays: Vec<String>,
     /// The house seat of this chain's poker table, when the entry names one
@@ -76,6 +84,8 @@ impl ChainProfile {
             asset_id: pin.asset_id.map(str::to_string),
             ticker: pin.ticker.to_string(),
             icon_url: None,
+            faucet: pin.faucet,
+            explorer: pin.explorer,
             relays: default_relays(),
             citizen_pubkey: None,
         }
@@ -360,6 +370,9 @@ mod tests {
             assert_eq!((p.ticker.as_str(), p.label.as_str()), ("DREAM", "DREAM"));
             assert_eq!(p.mirror, chain::DEFAULT_MIRROR);
             assert_eq!(p.relays.len(), 5);
+            assert_eq!(p.id, "sidestr:dreamlab");
+            assert!(p.faucet);
+            assert!(p.explorer);
         }
     }
 
@@ -390,6 +403,70 @@ mod tests {
         assert_eq!(list[0].relays, vec!["wss://a.example", "wss://b.example"]);
         assert_eq!(list[1].mirror, chain::TXBT4_DEFAULT_MIRROR);
         assert_eq!(list[1].relays.len(), 5);
+    }
+
+    /// A deployment that names `sidestr:dream` gets it from the pin: its
+    /// mirror, label, ticker and asset id, and no faucet.
+    #[test]
+    fn the_testnet5_dream_chain_is_offered_when_named() {
+        let (list, warnings) = resolve(Some(r#"[{"id":"sidestr:dream"}]"#), Legacy::default());
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(list, vec![ChainProfile::from_pin(&chain::DREAM_TBTC5)]);
+        let p = &list[0];
+        assert_eq!(p.id, "sidestr:dream");
+        assert_eq!((p.parent, p.parent_name), ("tbtc5", "testnet5"));
+        assert_eq!(p.genesis_hash, chain::TBTC5_GENESIS_HASH);
+        assert_eq!(p.mirror, chain::TBTC5_DEFAULT_MIRROR);
+        assert_eq!((p.ticker.as_str(), p.label.as_str()), ("DREAM", "DREAM"));
+        assert_eq!(p.asset_id.as_deref(), Some(chain::TBTC5_DREAM_ASSET_ID));
+        assert_eq!(p.asset().unwrap().to_string(), chain::TBTC5_DREAM_ASSET_ID);
+        assert!(!p.faucet);
+        assert!(!p.explorer);
+        assert_eq!(p.citizen_pubkey, None);
+        assert_eq!(p.relays.len(), 5);
+        assert_eq!(p.pin(), &chain::DREAM_TBTC5);
+        assert_eq!(p.anchor(), "sidestr-dream");
+        // the single-chain keys were written for sidestr:dreamlab and do not
+        // steer this chain; its own entry does
+        let legacy = Legacy {
+            mirror: Some("https://old.example/dl"),
+            relays: Some("wss://old.example"),
+        };
+        let (list, _) = resolve(Some(r#"[{"id":"sidestr:dream"}]"#), legacy);
+        assert_eq!(list[0].mirror, chain::TBTC5_DEFAULT_MIRROR);
+        assert_eq!(list[0].relays.len(), 5);
+        let (list, warnings) = resolve(
+            Some(
+                r#"[{"id":"sidestr:dream","mirror":"https://m.example/dream/","faucet":true,"explorer":true}]"#,
+            ),
+            Legacy::default(),
+        );
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(list[0].mirror, "https://m.example/dream");
+        assert!(!list[0].faucet, "config cannot invent a faucet");
+        assert!(!list[0].explorer, "nor an explorer that shows the chain");
+        // beside the older chains, each keeps what its pin says
+        let (list, _) = resolve(
+            Some(
+                r#"[{"id":"sidestr:dream"},{"id":"sidestr:dreamlab-txbt4"},{"id":"sidestr:dreamlab"}]"#,
+            ),
+            Legacy::default(),
+        );
+        assert_eq!(
+            list.iter()
+                .map(|p| (p.id, p.faucet, p.explorer))
+                .collect::<Vec<_>>(),
+            [
+                ("sidestr:dream", false, false),
+                ("sidestr:dreamlab-txbt4", true, true),
+                ("sidestr:dreamlab", true, true)
+            ]
+        );
+        assert_eq!(
+            list[2].asset_id.as_deref(),
+            Some(chain::DREAM_ASSET_ID),
+            "the old chain keeps the old issue"
+        );
     }
 
     #[test]

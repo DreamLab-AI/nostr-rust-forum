@@ -3,18 +3,25 @@
 //! snapshot, and what the UI reads from a snapshot (balances, a member's
 //! activity, the asset tipped on each post).
 //!
-//! **The locks (ADR-2015, ADR-2021).** The wallet knows exactly two chains,
-//! both sealed documents compiled in ([`PINS`]):
+//! **The locks (ADR-2015, ADR-2021, ADR-2054).** The wallet knows exactly
+//! three chains, each a sealed document compiled in ([`PINS`]):
 //!
 //! - [`DREAMLAB`], `sidestr:dreamlab` beside Bitcoin testnet4
-//!   (`parent: tbtc4`), whose asset DREAM was issued at [`DREAM_ASSET_ID`];
+//!   (`parent: tbtc4`), where DREAM was first issued, at [`DREAM_ASSET_ID`]
+//!   (supply 1,000,000). DREAM has since been issued again on
+//!   [`DREAM_TBTC5`]; this lock is kept so that a deployment can go back to
+//!   the old chain by config alone;
 //! - [`DREAMLAB_TXBT4`], `sidestr:dreamlab-txbt4` beside BLAKE2b testnet4
 //!   (`parent: txbt4`), whose blocks carry Knots' v2 header and whose asset
-//!   (BLAKES7) has no compiled-in id: the deployment names it once issued.
+//!   (BLAKES7) has no compiled-in id: the deployment names it once issued;
+//! - [`DREAM_TBTC5`], `sidestr:dream` beside Bitcoin testnet5
+//!   (`parent: tbtc5`), where DREAM is issued at [`TBTC5_DREAM_ASSET_ID`]
+//!   (supply 1,000,000,000). It has no operator faucet ([`Pin::faucet`]),
+//!   and the public explorer does not show it ([`Pin::explorer`]).
 //!
-//! Runtime config can switch the wallet on, choose which of the two chains
+//! Runtime config can switch the wallet on, choose which of the three chains
 //! it offers, and point each at another mirror, other relays or another asset
-//! id ([`super::profile`]); it cannot point it at a third chain, and a
+//! id ([`super::profile`]); it cannot point it at a fourth chain, and a
 //! document that differs from its pin in id, parent or genesis is refused
 //! ([`check_document`]). A mirror is never trusted: every block it serves is
 //! validated against the pinned document under the header family its parent
@@ -65,6 +72,24 @@ pub const TXBT4_GENESIS_HASH: &str =
 pub const TXBT4_DEFAULT_MIRROR: &str =
     "https://raw.githubusercontent.com/DreamLab-AI/sidestr-dreamlab-txbt4/main";
 
+/// The sealed chain document of `sidestr:dream`, byte for byte as its mirror
+/// serves it (`chain.json`).
+pub const TBTC5_CHAIN_JSON: &str = include_str!("sidestr-dream.chain.json");
+/// The third chain's id. Not [`CHAIN_ID`], which stays `sidestr:dreamlab`.
+pub const TBTC5_CHAIN_ID: &str = "sidestr:dream";
+/// Its parent: Bitcoin testnet5 (BIP 95). The wallet refuses any other.
+pub const TBTC5_PARENT: &str = "tbtc5";
+/// The genesis its document seals.
+pub const TBTC5_GENESIS_HASH: &str =
+    "1efd9f4299f2ac10f40f489c669fec00a35d68903ae58309f53d14cff8bc4328";
+/// DREAM on `sidestr:dream`: issued at block 304, supply 1,000,000,000, no
+/// decimals. Not [`DREAM_ASSET_ID`], the issue on `sidestr:dreamlab`.
+pub const TBTC5_DREAM_ASSET_ID: &str =
+    "8580a27d0e0cd962f36cd0a86c2393ff4765596c6ba959eccb047960337aa97c";
+/// Its default mirror: its own GitHub repository.
+pub const TBTC5_DEFAULT_MIRROR: &str =
+    "https://raw.githubusercontent.com/DreamLab-AI/sidestr-dream/main";
+
 /// The relays the producers and the faucets follow (siding's five defaults).
 pub const DEFAULT_RELAYS: [&str; 5] = [
     "wss://nos.lol",
@@ -112,6 +137,15 @@ pub struct Pin {
     pub mirror: &'static str,
     /// The asset's built-in mark.
     pub mark: Mark,
+    /// Whether an operator faucet answers starter-pack requests (kind 23501)
+    /// for this chain. Where it is `false` the wallet offers no faucet and
+    /// publishes no request ([`faucet_refusal`]).
+    pub faucet: bool,
+    /// Whether the public explorer at `sidestr.com/explorer` can show this
+    /// chain. It knows a fixed table of parents; for a chain beside a parent
+    /// that is not in it the explorer loads the mirror and then reports an
+    /// unknown parent, so the wallet links to it only where this is `true`.
+    pub explorer: bool,
 }
 
 /// `sidestr:dreamlab`, DREAM.
@@ -127,6 +161,8 @@ pub const DREAMLAB: Pin = Pin {
     asset_id: Some(DREAM_ASSET_ID),
     mirror: DEFAULT_MIRROR,
     mark: Mark::Spark,
+    faucet: true,
+    explorer: true,
 };
 
 /// `sidestr:dreamlab-txbt4`, BLAKES7 (id named at runtime once issued).
@@ -142,10 +178,33 @@ pub const DREAMLAB_TXBT4: Pin = Pin {
     asset_id: None,
     mirror: TXBT4_DEFAULT_MIRROR,
     mark: Mark::Facet,
+    faucet: true,
+    explorer: true,
 };
 
-/// Every chain the wallet will touch.
-pub const PINS: [&Pin; 2] = [&DREAMLAB, &DREAMLAB_TXBT4];
+/// `sidestr:dream`, DREAM as issued beside testnet5. No faucet answers for
+/// this chain, it has no poker house seat, and the public explorer cannot
+/// show it yet.
+pub const DREAM_TBTC5: Pin = Pin {
+    id: TBTC5_CHAIN_ID,
+    parent: TBTC5_PARENT,
+    parent_name: "testnet5",
+    genesis_hash: TBTC5_GENESIS_HASH,
+    address_prefix: "dream",
+    json: TBTC5_CHAIN_JSON,
+    label: DREAM,
+    ticker: DREAM,
+    asset_id: Some(TBTC5_DREAM_ASSET_ID),
+    mirror: TBTC5_DEFAULT_MIRROR,
+    mark: Mark::Spark,
+    faucet: false,
+    // the explorer's parent table has no testnet5: set this once it does
+    explorer: false,
+};
+
+/// Every chain the wallet will touch. New chains are appended, so a chain
+/// keeps its place.
+pub const PINS: [&Pin; 3] = [&DREAMLAB, &DREAMLAB_TXBT4, &DREAM_TBTC5];
 
 /// The pin of a chain id, if it is one of [`PINS`].
 pub fn pin(id: &str) -> Option<&'static Pin> {
@@ -180,8 +239,19 @@ impl Pin {
     }
 }
 
+/// Why a faucet request must not be published for `pin`'s chain, in words a
+/// member can read; `None` when the chain has a faucet.
+pub fn faucet_refusal(pin: &Pin, ticker: &str) -> Option<String> {
+    (!pin.faucet).then(|| {
+        format!(
+            "{} has no faucet. A member who holds {ticker} can send you some.",
+            pin.id
+        )
+    })
+}
+
 /// The script a Nostr key's coins pay: `OP_1 <x-only key>`. The same on
-/// every sidestr chain, so one key is one wallet on both.
+/// every sidestr chain, so one key is one wallet on all of them.
 pub fn script_of(pubkey_hex: &str) -> Option<ScriptBuf> {
     let pk = pubkey_hex.trim().to_ascii_lowercase();
     if !is_hex64(&pk) {
@@ -202,8 +272,8 @@ pub fn pubkey_of_script(script: &Script) -> Option<String> {
 }
 
 /// The validated chain state, under whichever header family the chain's
-/// parent hands down: stock headers beside testnet4, Knots' 164-byte v2
-/// headers beside BLAKE2b testnet4.
+/// parent hands down: stock headers beside testnet4 and testnet5, Knots'
+/// 164-byte v2 headers beside BLAKE2b testnet4.
 pub enum ChainState {
     /// A chain beside a stock parent.
     Stock(State),
@@ -631,7 +701,7 @@ pub fn destination_script(pin: &Pin, text: &str) -> Result<ScriptBuf, String> {
         .map_err(|e| e.to_string())
 }
 
-/// A Nostr key's address on `pin`'s chain (`drm1…`, `drt1…`).
+/// A Nostr key's address on `pin`'s chain (`drm1…`, `drt1…`, `dream1…`).
 pub fn address_of(pin: &Pin, pubkey_hex: &str) -> Option<String> {
     let pk = sidestr_agent::parse_pubkey(pubkey_hex).ok()?;
     sidestr_agent::identity(&pk, pin.address_prefix).map(|i| i.address)
@@ -773,6 +843,10 @@ mod tests {
         DREAM_ASSET_ID.parse().unwrap()
     }
 
+    fn dream5() -> Txid {
+        TBTC5_DREAM_ASSET_ID.parse().unwrap()
+    }
+
     fn dreamlab_snap() -> Snapshot {
         replay(
             &DREAMLAB,
@@ -801,10 +875,83 @@ mod tests {
             DREAMLAB_TXBT4.document().unwrap().family().unwrap(),
             Family::Blake2b
         );
+        assert_eq!(
+            DREAM_TBTC5.document().unwrap().family().unwrap(),
+            Family::Stock
+        );
         assert_eq!(dream().to_string(), DREAM_ASSET_ID);
         assert_eq!(DREAMLAB.asset_id, Some(DREAM_ASSET_ID));
         assert_eq!(DREAMLAB_TXBT4.asset_id, None, "BLAKES7 is named at runtime");
+        assert_eq!(dream5().to_string(), TBTC5_DREAM_ASSET_ID);
+        assert_eq!(DREAM_TBTC5.asset_id, Some(TBTC5_DREAM_ASSET_ID));
+        assert_ne!(TBTC5_DREAM_ASSET_ID, DREAM_ASSET_ID);
         assert_eq!(super::pin("sidestr:other"), None);
+    }
+
+    /// The three locks in the order they were added: a chain keeps its
+    /// place, and the names that meant `sidestr:dreamlab` still do.
+    #[test]
+    fn the_locks_are_three_and_the_first_two_kept_their_places() {
+        assert_eq!(
+            PINS.map(|p| p.id),
+            [
+                "sidestr:dreamlab",
+                "sidestr:dreamlab-txbt4",
+                "sidestr:dream"
+            ]
+        );
+        assert_eq!(PINS[0], &DREAMLAB);
+        assert_eq!(PINS[1], &DREAMLAB_TXBT4);
+        assert_eq!(PINS[2], &DREAM_TBTC5);
+        assert_eq!(CHAIN_ID, "sidestr:dreamlab");
+        assert_eq!((DREAMLAB.id, DREAMLAB.parent), (CHAIN_ID, "tbtc4"));
+        assert_eq!(super::pin("sidestr:dream"), Some(&DREAM_TBTC5));
+        assert_eq!(
+            (DREAM_TBTC5.parent, DREAM_TBTC5.parent_name),
+            ("tbtc5", "testnet5")
+        );
+        assert_eq!(
+            (DREAM_TBTC5.label, DREAM_TBTC5.ticker, DREAM_TBTC5.mark),
+            ("DREAM", "DREAM", Mark::Spark)
+        );
+        assert_eq!(DREAM_TBTC5.mirror, TBTC5_DEFAULT_MIRROR);
+    }
+
+    /// The two older chains have an operator faucet; `sidestr:dream` has
+    /// none, and a request for it is refused in words before it is built.
+    #[test]
+    fn only_the_two_older_chains_have_a_faucet() {
+        assert_eq!(PINS.map(|p| p.faucet), [true, true, false]);
+        // nor can the public explorer show the testnet5 chain
+        assert_eq!(PINS.map(|p| p.explorer), [true, true, false]);
+        assert_eq!(faucet_refusal(&DREAMLAB, "DREAM"), None);
+        assert_eq!(faucet_refusal(&DREAMLAB_TXBT4, "BLAKES7"), None);
+        assert_eq!(
+            faucet_refusal(&DREAM_TBTC5, "DREAM").as_deref(),
+            Some("sidestr:dream has no faucet. A member who holds DREAM can send you some.")
+        );
+    }
+
+    /// The `sidestr:dream` document passes for its own lock only, and with
+    /// its genesis or parent changed it passes for none.
+    #[test]
+    fn a_dream_document_that_is_not_the_pinned_one_is_refused() {
+        assert_eq!(
+            check_document(&DREAM_TBTC5, TBTC5_CHAIN_JSON).unwrap().id,
+            TBTC5_CHAIN_ID
+        );
+        for other in [&DREAMLAB, &DREAMLAB_TXBT4] {
+            assert!(check_document(other, TBTC5_CHAIN_JSON).is_err());
+            assert!(check_document(&DREAM_TBTC5, other.json).is_err());
+        }
+        let wrong_genesis = TBTC5_CHAIN_JSON.replace(TBTC5_GENESIS_HASH, &"00".repeat(32));
+        assert_ne!(wrong_genesis, TBTC5_CHAIN_JSON);
+        let e = check_document(&DREAM_TBTC5, &wrong_genesis).unwrap_err();
+        assert!(e.contains("genesis"), "{e}");
+        // the parent alias, wherever the document writes it
+        let wrong_parent = TBTC5_CHAIN_JSON.replace("tbtc5", "tbtc4");
+        assert_ne!(wrong_parent, TBTC5_CHAIN_JSON);
+        assert!(check_document(&DREAM_TBTC5, &wrong_parent).is_err());
     }
 
     /// The txbt4 document with any one locked field changed is refused.
@@ -834,6 +981,7 @@ mod tests {
         assert_eq!(pubkey_of_script(&s).as_deref(), Some(PK));
         assert!(script_of("nope").is_none());
         assert!(address_of(&DREAMLAB, PK).unwrap().starts_with("drm1p"));
+        assert!(address_of(&DREAM_TBTC5, PK).unwrap().starts_with("dream1p"));
         assert_eq!(
             destination_script(&DREAMLAB, &format!("did:nostr:{PK}")).unwrap(),
             s
@@ -844,18 +992,23 @@ mod tests {
         );
     }
 
-    /// One key, one script, two addresses: each chain writes its own prefix,
-    /// and either address pays the same script on either chain.
+    /// One key, one script, an address per chain: each chain writes its own
+    /// prefix, and any of the addresses pays the same script on any chain.
     #[test]
     fn one_key_has_an_address_on_each_chain_and_one_script() {
         let s = script_of(PK).unwrap();
         let drm = address_of(&DREAMLAB, PK).unwrap();
         let drt = address_of(&DREAMLAB_TXBT4, PK).unwrap();
+        let dream = address_of(&DREAM_TBTC5, PK).unwrap();
         assert!(drt.starts_with("drt1p"), "{drt}");
+        assert!(dream.starts_with("dream1p"), "{dream}");
         assert_ne!(drm, drt);
+        assert_ne!(drm, dream);
+        assert_ne!(drt, dream);
         for pin in PINS {
             assert_eq!(destination_script(pin, &drm).unwrap(), s);
             assert_eq!(destination_script(pin, &drt).unwrap(), s);
+            assert_eq!(destination_script(pin, &dream).unwrap(), s);
         }
         let npub = sidestr_agent::npub(&sidestr_agent::parse_pubkey(PK).unwrap());
         assert_eq!(destination_script(&DREAMLAB_TXBT4, &npub).unwrap(), s);
@@ -937,6 +1090,70 @@ mod tests {
         .is_err());
     }
 
+    /// `sidestr:dream` as its producer served it, to about block 320: stock
+    /// headers beside testnet5, DREAM issued at block 304 and the whole
+    /// supply moved off the issuing key at block 306.
+    #[test]
+    fn the_dream_chain_replays_with_the_whole_supply_at_one_key() {
+        const ISSUER: &str = "74df2c935a11337e3043da21638fec5e4c41d28e7a1de97a4a9dc4afa0b58b67";
+        const HOLDER: &str = "bfcf20d472f0fb143b23cb5be3fa0a040d42176b71f73ca272f6912b1d62a452";
+        let dat = include_bytes!("testdata/dream-blocks.dat");
+        let snap = replay(&DREAM_TBTC5, Some(dream5()), dat, None).unwrap();
+        assert!(matches!(snap.state, ChainState::Stock(_)));
+        assert_eq!(snap.state.document().id, TBTC5_CHAIN_ID);
+        assert!(snap.height() >= 306, "{}", snap.height());
+        let issued = snap.issued().unwrap();
+        assert_eq!(
+            (issued.ticker.as_str(), issued.supply, issued.height),
+            ("DREAM", 1_000_000_000, 304)
+        );
+        assert!(snap.txs.iter().all(|t| t.broken.is_none()));
+        let issuer = script_of(ISSUER).unwrap();
+        let holder = script_of(HOLDER).unwrap();
+        assert_eq!(snap.balances(&holder, &[]).asset, 1_000_000_000);
+        assert_eq!(snap.balances(&issuer, &[]).asset, 0);
+        // the issue paid the issuing key, and the move two blocks later
+        // took all of it to the holder
+        let issue = snap
+            .txs
+            .iter()
+            .find(|t| t.txid == TBTC5_DREAM_ASSET_ID)
+            .unwrap();
+        assert_eq!(issue.height, 304);
+        assert_eq!(issue.movement(&issuer.to_hex_string()).asset, 1_000_000_000);
+        let moved = snap
+            .history(&holder.to_hex_string())
+            .into_iter()
+            .find(|t| t.movement(&holder.to_hex_string()).asset == 1_000_000_000)
+            .unwrap();
+        assert_eq!(moved.height, 306);
+        assert_eq!(
+            moved.movement(&issuer.to_hex_string()).asset,
+            -1_000_000_000
+        );
+        // the old chain's asset id names nothing here
+        let old = replay(&DREAM_TBTC5, Some(dream()), dat, None).unwrap();
+        assert!(old.issued().is_none());
+        assert_eq!(old.balances(&holder, &[]).asset, 0);
+        // these blocks fail the other locks, and theirs fail this one
+        assert!(replay(&DREAMLAB, Some(dream()), dat, None).is_err());
+        assert!(replay(&DREAMLAB_TXBT4, None, dat, None).is_err());
+        assert!(replay(
+            &DREAM_TBTC5,
+            Some(dream5()),
+            include_bytes!("testdata/blocks.dat"),
+            None
+        )
+        .is_err());
+        assert!(replay(
+            &DREAM_TBTC5,
+            Some(dream5()),
+            include_bytes!("testdata/txbt4-blocks.dat"),
+            None
+        )
+        .is_err());
+    }
+
     #[test]
     fn a_pack_of_an_asset_the_chain_lacks_is_refused() {
         let snap = replay(
@@ -968,7 +1185,9 @@ mod tests {
         use bitcoin::{Transaction, Witness};
         use sidestr_core::block::secp;
         use sidestr_core::sighash::{key_path_sighash, SighashRules};
+        use sidestr_wallet::asset::{build_transfer, sort_coins, TransferRequest};
         use sidestr_wallet::external::{accept_signed, unsigned_hex, ExternalSigner};
+        use sidestr_wallet::spend::{build_spend, SpendRequest};
         use sidestr_wallet::SpendSigner;
 
         fn snap() -> Snapshot {
@@ -1055,6 +1274,240 @@ mod tests {
                 signed.vsize, spend.vsize,
                 "the placeholder sized it exactly"
             );
+        }
+
+        /// The signature rules under the `sidestr:dream` document, for a
+        /// sats-only pack from two invented coins of the test key: signed
+        /// under the sighash rules its testnet5 parent hands down it is
+        /// accepted against the pinned document; unsigned, or signed by
+        /// another key, it is refused. It moves no DREAM: the tests on the
+        /// holder's real coins below do that, unsigned.
+        #[test]
+        fn a_signed_sats_pack_verifies_under_the_testnet5_document() {
+            let s = replay(
+                &DREAM_TBTC5,
+                TBTC5_DREAM_ASSET_ID.parse().ok(),
+                include_bytes!("testdata/dream-blocks.dat"),
+                None,
+            )
+            .unwrap();
+            let ext = ExternalSigner::new(kp().x_only_public_key().0);
+            let spend = build_provision(&s, &coins(), &ext, &them(), 0, 2_000, DREAM)
+                .unwrap_or_else(|_| panic!("the pack builds"));
+            let doc = DREAM_TBTC5.document().unwrap();
+            let prevouts = prevouts_for(&spend.tx, &coins(), &ext.script()).unwrap();
+            // still unsigned: refused
+            assert!(accept_signed(&spend, &unsigned_hex(&spend.tx), &prevouts, &doc).is_err());
+            let answer = serialize_hex(&sign(&spend.tx, &prevouts, &kp()));
+            let signed = accept_signed(&spend, &answer, &prevouts, &doc).unwrap();
+            assert_eq!(signed.txid, spend.txid);
+            let other =
+                Keypair::from_secret_key(secp(), &SecretKey::from_slice(&[0x43; 32]).unwrap());
+            let forged = serialize_hex(&sign(&spend.tx, &prevouts, &other));
+            assert!(accept_signed(&spend, &forged, &prevouts, &doc).is_err());
+        }
+
+        /// The key that holds all of DREAM on `sidestr:dream` at the
+        /// fixture's tip, on two coins: a 330-sat carrier with the whole
+        /// supply, and one plain coin of 48,950 sats.
+        const HOLDER: &str = "bfcf20d472f0fb143b23cb5be3fa0a040d42176b71f73ca272f6912b1d62a452";
+        const SUPPLY: u64 = 1_000_000_000;
+
+        fn dream5() -> Txid {
+            TBTC5_DREAM_ASSET_ID.parse().unwrap()
+        }
+        fn dream5_snap() -> Snapshot {
+            replay(
+                &DREAM_TBTC5,
+                Some(dream5()),
+                include_bytes!("testdata/dream-blocks.dat"),
+                None,
+            )
+            .unwrap()
+        }
+        /// The holder as a browser signer sees it (public key only), its
+        /// coins, and the one that carries DREAM.
+        fn holder(s: &Snapshot) -> (ExternalSigner, Vec<Coin>, OutPoint) {
+            let ext = ExternalSigner::new(sidestr_agent::parse_pubkey(HOLDER).unwrap());
+            let coins = s.coins(&ext.script(), &[]);
+            let sorted = sort_coins(&coins, &s.assets, Some(&dream5()));
+            assert_eq!(sorted.carriers.len(), 1, "the whole supply is on one coin");
+            assert_eq!(sorted.carriers[0].1, SUPPLY);
+            assert_eq!(sorted.plain.iter().map(|c| c.value).sum::<u64>(), 48_950);
+            (ext, coins, sorted.carriers[0].0.outpoint)
+        }
+        /// What each output of `tx` would carry of DREAM once mined on top
+        /// of the fixture, under the assets rule; `None` if the rule reads
+        /// the transaction as broken.
+        fn dream_carried_out(s: &Snapshot, tx: &Transaction) -> Option<Vec<u64>> {
+            let mut view = s.assets.clone();
+            let outcome = view
+                .apply_transactions(std::slice::from_ref(tx), s.height() + 1)
+                .pop()
+                .unwrap();
+            if outcome.error.is_some() {
+                return None;
+            }
+            assert_eq!(
+                outcome.carried_in.get(&dream5()).copied().unwrap_or(0),
+                SUPPLY
+            );
+            Some(
+                (0..tx.output.len() as u32)
+                    .map(|v| {
+                        outcome
+                            .carried_out
+                            .get(&v)
+                            .and_then(|c| c.get(&dream5()))
+                            .copied()
+                            .unwrap_or(0)
+                    })
+                    .collect(),
+            )
+        }
+        fn dream_transfer(
+            s: &Snapshot,
+            ext: &ExternalSigner,
+            coins: &[Coin],
+            amount: u64,
+        ) -> sidestr_wallet::Result<sidestr_wallet::asset::Transfer> {
+            build_transfer(
+                &TransferRequest {
+                    chain: s.state.document(),
+                    coins,
+                    view: &s.assets,
+                    tip_height: s.height(),
+                    asset: dream5(),
+                    to: &them().to_hex_string(),
+                    amount,
+                    memos: &[],
+                    fee: None,
+                },
+                ext,
+                &sidestr_wallet::Permissive,
+            )
+        }
+
+        /// A DREAM transfer on `sidestr:dream`, built as the wallet builds
+        /// one (`build_transfer`, from the holder's public key): the
+        /// recipient's carrier and the change carry the whole supply
+        /// between them, and no unit is lost or made.
+        #[test]
+        fn a_dream_transfer_on_the_testnet5_chain_conserves_the_supply() {
+            let s = dream5_snap();
+            let (ext, coins, carrier) = holder(&s);
+            let t = dream_transfer(&s, &ext, &coins, 250).unwrap();
+            assert_eq!(t.asset_change, SUPPLY - 250);
+            assert!(t
+                .spend
+                .tx
+                .input
+                .iter()
+                .any(|i| i.previous_output == carrier));
+            assert_eq!(t.spend.tx.output[0].script_pubkey, them());
+            let out = dream_carried_out(&s, &t.spend.tx).expect("the rule holds");
+            assert_eq!((out[0], out[1]), (250, SUPPLY - 250));
+            assert_eq!(out.iter().sum::<u64>(), SUPPLY);
+            assert_eq!(t.spend.tx.output[1].script_pubkey, ext.script());
+            // the whole supply in one transfer leaves no change to carry
+            let all = dream_transfer(&s, &ext, &coins, SUPPLY).unwrap();
+            assert_eq!(all.asset_change, 0);
+            let out = dream_carried_out(&s, &all.spend.tx).expect("the rule holds");
+            assert_eq!((out[0], out.iter().sum::<u64>()), (SUPPLY, SUPPLY));
+        }
+
+        /// One unit more than exists is refused, in the words the wallet
+        /// shows a member.
+        #[test]
+        fn more_dream_than_the_supply_is_refused_on_the_testnet5_chain() {
+            let s = dream5_snap();
+            let (ext, coins, _) = holder(&s);
+            let e = dream_transfer(&s, &ext, &coins, SUPPLY + 1).unwrap_err();
+            assert!(
+                matches!(&e, sidestr_wallet::Error::Asset(m) if m.starts_with("holds ")),
+                "{e}"
+            );
+            assert!(dream_transfer(&s, &ext, &coins, 0).is_err());
+        }
+
+        /// A plain sats send, built as the wallet builds one (`build_spend`
+        /// over the coins that carry nothing), never spends the coin that
+        /// carries DREAM: it uses the plain coin, and when that is not
+        /// enough it fails, though the carrier's 330 sats would have
+        /// covered the gap.
+        #[test]
+        fn a_sats_send_never_spends_the_dream_carrier_on_the_testnet5_chain() {
+            let s = dream5_snap();
+            let (ext, coins, carrier) = holder(&s);
+            let plain = sort_coins(&coins, &s.assets, None).plain;
+            assert!(plain.iter().all(|c| c.outpoint != carrier));
+            let send = |amount: u64| {
+                build_spend(
+                    &SpendRequest {
+                        chain: s.state.document(),
+                        coins: &plain,
+                        tip_height: s.height(),
+                        to: &them().to_hex_string(),
+                        amount,
+                        fee: None,
+                    },
+                    &ext,
+                    &sidestr_wallet::Permissive,
+                )
+            };
+            let spend = send(1_000).unwrap();
+            assert!(spend.tx.input.iter().all(|i| i.previous_output != carrier));
+            assert_eq!(
+                dream_carried_out_untouched(&s, &spend.tx),
+                Some(SUPPLY),
+                "the carrier still holds the supply"
+            );
+            // 48,950 plain; 49,000 is within reach only with the carrier
+            assert!(matches!(
+                send(49_000).unwrap_err(),
+                sidestr_wallet::Error::Insufficient { .. }
+                    | sidestr_wallet::Error::InsufficientForFee { .. }
+            ));
+        }
+        /// What the holder's carrier still carries after `tx` is applied
+        /// (`None` once it is spent).
+        fn dream_carried_out_untouched(s: &Snapshot, tx: &Transaction) -> Option<u64> {
+            let (_, _, carrier) = holder(s);
+            let mut view = s.assets.clone();
+            view.apply_transactions(std::slice::from_ref(tx), s.height() + 1);
+            if tx.input.iter().any(|i| i.previous_output == carrier) {
+                return None;
+            }
+            view.carried(&carrier)
+                .and_then(|c| c.get(&dream5()))
+                .copied()
+        }
+
+        /// A starter pack of 100 DREAM and 2,000 sats from the holder (who
+        /// has plain sats in the fixture to pay for it): the DREAM is
+        /// conserved across the recipient's carrier and the change, and
+        /// the sats ride on a third output that carries nothing.
+        #[test]
+        fn a_dream_pack_on_the_testnet5_chain_conserves_the_supply() {
+            let s = dream5_snap();
+            let (ext, coins, carrier) = holder(&s);
+            let spend = build_provision(&s, &coins, &ext, &them(), 100, 2_000, DREAM)
+                .unwrap_or_else(|_| panic!("the holder's pack builds"));
+            assert!(spend.tx.input.iter().any(|i| i.previous_output == carrier));
+            let out = dream_carried_out(&s, &spend.tx).expect("the rule holds");
+            assert_eq!((out[0], out[1], out[2]), (100, SUPPLY - 100, 0));
+            assert_eq!(out.iter().sum::<u64>(), SUPPLY);
+            assert_eq!(spend.tx.output[0].script_pubkey, them());
+            assert_eq!(spend.tx.output[1].script_pubkey, ext.script());
+            assert_eq!(spend.tx.output[2].script_pubkey, them());
+            assert_eq!(spend.tx.output[2].value.to_sat(), 2_000);
+            // unsigned, as built from a public key
+            let bare: Transaction = deserialize_hex(&unsigned_hex(&spend.tx)).unwrap();
+            assert!(bare.input.iter().all(|i| i.witness.is_empty()));
+            assert_eq!(bare.compute_txid(), spend.txid);
+            // more DREAM than exists is refused before anything is built
+            let e = build_provision(&s, &coins, &ext, &them(), SUPPLY + 1, 0, DREAM).unwrap_err();
+            assert!(matches!(e, ProvisionError::Plain(m) if m.contains("Not enough DREAM")));
         }
 
         #[test]

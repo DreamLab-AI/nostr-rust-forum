@@ -33,6 +33,9 @@ asked for the wallet and the poker table to work on both chains at once.
    producer serves it — in `PINS`. `sidestr:dreamlab`'s pin and constants are unchanged.
    `check_document` refuses any document whose id, parent or genesis differs from its pin. Runtime
    config chooses which pinned chains are offered and how each is reached; it cannot add a chain.
+   *Amended 2026-12-26 by [ADR-2054](ADR-2054-dream-moves-to-sidestr-dream-beside-testnet5-as-a-third-pinned-chain.md):
+   `PINS` holds a third chain, `sidestr:dream` beside `tbtc5` (stock headers), appended so the two
+   pins above keep their places and constants. The house seat's crate still pins these two only.*
 2. **The replay follows the parent's header family.** The client and the house seat replay through
    `StateOf<F>` for `F: HeaderFamily`, dispatched by the document's parent: sidestr-core's `Stock`
    beside `tbtc4`, sidestr-header's `Blake2bV2` beside `txbt4` (already compiled in through
@@ -55,6 +58,9 @@ asked for the wallet and the poker table to work on both chains at once.
    signing go through the chosen chain's store with that chain's id, document, relays and address
    prefix (tips excepted: D8). One key is one script on both chains; each chain writes its own address (`drm1…`,
    `drt1…`), and an address under either prefix pays that script (sidestr-wallet's rule).
+   *Amended 2026-12-26 by [ADR-2054](ADR-2054-dream-moves-to-sidestr-dream-beside-testnet5-as-a-third-pinned-chain.md):
+   a faucet request is offered and published only for a chain whose pin has a faucet
+   (`Pin::faucet`); the third chain has none, and writes its addresses as `dream1…`.*
 5. **One asset table per chain with an asset and a house seat.** `[poker] citizens = { "<chain id>"
    = "<hex>" }` names each house seat; the scalar `citizen_pubkey` still works and means
    `sidestr:dreamlab` (if both name it they must agree). `POKER_CONFIG` carries `citizens` (the
