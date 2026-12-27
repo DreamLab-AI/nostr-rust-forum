@@ -23,9 +23,7 @@ together, to keep one version.
   settings**, `nostr-bbs-relay-worker`, `nostr-bbs-core`, clients. No schema change.
   - A suspension, silence, ban or mute holds for the event's author, the owner of a device key, and whoever is signed in on the
     connection, whoever signed the event. A sanctioned member can still read and sign in.
-  - Suspended or silenced: every event is refused, an admin's too. Such an admin also cannot merge or title topics, delete
-    posts, resolve reports, move a section to another zone, remove members, link keys or reset the database. They can still
-    lift a suspension or silence.
+  - Suspended or silenced: every event is refused, an admin's too.
   - A device key answers for its owner from the moment it is registered.
   - Banned or muted: they can still save their contacts (kind 3), relay lists (10002), message relays (10050) and application
     data (30078), and use remote signing (24133). Every other kind is refused, profiles (0) and private messages (1059)
