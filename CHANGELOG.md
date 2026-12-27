@@ -7,6 +7,13 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 
 ## [Unreleased]
 
+- **Copy a post's text together with its link**, `nostr-bbs-forum-client`. On a touch screen, swiping right on a post still
+  copies its link. Swiping further, past a stretch where the card resists the finger, copies the post's text as a Markdown
+  quote with the link under it. With a mouse, hold the post's Link button until "Copy text and link" shows and let go; moving
+  off the button first copies nothing. Holding the space bar on the focused button does the same. Topic rows and the BBS are
+  unchanged.
+- **Every swipe on a post or topic row works, not only the first**, `nostr-bbs-forum-client`. After one swipe the card lost
+  its `touch-action`, so the browser took later sideways swipes on it for itself and cancelled them.
 - **The relay socket always belongs to the account on the page**, `nostr-bbs-client-core` (both clients) and the forum's
   `/connect` page. No relay or schema change.
   - Switching account signs the first account out, its stored zone keys settled as at any sign-out, and opens a fresh page

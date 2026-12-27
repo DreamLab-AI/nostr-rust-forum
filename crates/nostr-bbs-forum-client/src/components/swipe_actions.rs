@@ -1,6 +1,8 @@
 //! Swipe actions on a post card or topic row, for touch screens: swipe
 //! right to copy a link to it, swipe left to subscribe to (or unsubscribe
-//! from) its topic.
+//! from) its topic. A post card has a second step to the right: swiped further,
+//! past a stretch where the card resists the finger ([`card_offset`]), it
+//! copies the post's text and link together ([`post_block`]).
 //!
 //! The axis lock, the release threshold and the screen-edge zone are
 //! client-core's row-swipe rules ([`SwipeTracker`]), shared with the topic
@@ -21,8 +23,9 @@
 //! swipes, and the subscribe side can be switched off (no member signed
 //! in). [`attach_swipe_actions`] binds it to an element.
 //!
-//! Both actions stay reachable without swiping: each post has a "Link"
-//! button and the topic has a subscribe button.
+//! Every action stays reachable without swiping: each post has a "Link"
+//! button (held down with the mouse or the space bar, it copies the text too)
+//! and the topic has a subscribe button.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -34,6 +37,7 @@ use wasm_bindgen::JsCast;
 use crate::stores::subs_panel::swipe_label;
 use crate::utils::swipe::{
     lock_decision, Lock, PointerKind, RowSwipeState, SwipeDir, SwipeEnd, SwipeMove, SwipeTracker,
+    COMMIT_FRACTION,
 };
 
 /// How far above 1 the visual viewport's scale must be for the reader to
@@ -100,23 +104,63 @@ pub(crate) fn claim(press: &Press, dx: f64, dy: f64) -> Claim {
 pub(crate) enum SwipeAction {
     /// Swipe right: copy a link to the post or topic.
     CopyLink,
+    /// Swipe right past the resistance (post cards only): copy the post's
+    /// text and its link as one block.
+    CopyPost,
     /// Swipe left: subscribe to the topic, or unsubscribe.
     ToggleSubscription,
 }
 
-/// The action a swipe in direction `dir` (the way the finger moved) does.
-pub(crate) fn action_for(dir: SwipeDir) -> SwipeAction {
+/// Fraction of the card's width the finger must travel right for the second
+/// step ([`SwipeAction::CopyPost`]). The first commits at
+/// [`COMMIT_FRACTION`]; between the two the card resists.
+pub(crate) const SECOND_FRACTION: f64 = 0.55;
+
+/// How far a resisting card moves per pixel of finger travel.
+const RESISTANCE: f64 = 0.35;
+
+/// How far the card moves per pixel once the resistance gives, until it is
+/// back under the finger.
+const CATCH_UP: f64 = 3.0;
+
+/// Whether finger travel `dx` on a card `width` wide reaches the second step.
+pub(crate) fn past_second(dx: f64, width: f64) -> bool {
+    width > 0.0 && dx >= width * SECOND_FRACTION
+}
+
+/// Where a card `width` wide with two steps to the right sits for finger
+/// travel `dx`: under the finger up to the first step, lagging behind it
+/// (resistance) up to the second, then quickly back under it.
+pub(crate) fn card_offset(dx: f64, width: f64) -> f64 {
+    let first = width * COMMIT_FRACTION;
+    let second = width * SECOND_FRACTION;
+    if width <= 0.0 || dx <= first {
+        dx
+    } else if dx < second {
+        first + (dx - first) * RESISTANCE
+    } else {
+        let held = first + (second - first) * RESISTANCE;
+        (held + (dx - second) * CATCH_UP).min(dx)
+    }
+}
+
+/// The action a swipe in direction `dir` (the way the finger moved) does;
+/// `second` is whether it went on to the second step.
+pub(crate) fn action_for(dir: SwipeDir, second: bool) -> SwipeAction {
     match dir {
+        SwipeDir::Right if second => SwipeAction::CopyPost,
         SwipeDir::Right => SwipeAction::CopyLink,
         SwipeDir::Left => SwipeAction::ToggleSubscription,
     }
 }
 
 /// The hint revealed under a card moving in direction `dir`: what releasing
-/// it will do. `subscribed` is whether the reader follows the topic now.
-pub(crate) fn hint_label(dir: SwipeDir, subscribed: bool) -> &'static str {
-    match action_for(dir) {
+/// it will do. `second` is whether it is past the second step, `subscribed`
+/// whether the reader follows the topic now.
+pub(crate) fn hint_label(dir: SwipeDir, second: bool, subscribed: bool) -> &'static str {
+    match action_for(dir, second) {
         SwipeAction::CopyLink => "Copy link",
+        SwipeAction::CopyPost => "Copy text and link",
         SwipeAction::ToggleSubscription => swipe_label(subscribed),
     }
 }
@@ -135,8 +179,8 @@ pub(crate) enum StartTarget {
 pub(crate) enum GestureStep {
     /// Not a swipe, or not decided yet: leave the event alone.
     None,
-    /// The card follows the finger: offset it by this many CSS pixels and
-    /// prevent the page's default for the event.
+    /// The card follows the finger, which has travelled this many CSS pixels:
+    /// move it and prevent the page's default for the event.
     Track(f64),
     /// Released past the threshold: run this action, once, and spring back.
     Fire(SwipeAction),
@@ -152,9 +196,21 @@ pub(crate) struct SwipeGesture {
     left_enabled: bool,
     /// The press under way and where it landed, until the card claims it.
     pending: Option<(Press, f64, f64)>,
+    /// Whether the right side has a second step.
+    two_step: bool,
+    /// The finger's horizontal travel at the last tracked move.
+    travel: f64,
 }
 
 impl SwipeGesture {
+    /// A gesture for a card whose right side has a second step if `two_step`.
+    pub fn new(two_step: bool) -> Self {
+        Self {
+            two_step,
+            ..Self::default()
+        }
+    }
+
     /// Pointer `id` went down at `(x, y)` on a screen `viewport_width`
     /// wide ([`Press`] says what else is known). `subscribe` is whether the
     /// left swipe has anything to do (a member is signed in). Returns
@@ -179,6 +235,7 @@ impl SwipeGesture {
         if tracked {
             self.left_enabled = subscribe;
             self.pending = Some((press, x, y));
+            self.travel = 0.0;
         }
         tracked
     }
@@ -205,6 +262,7 @@ impl SwipeGesture {
         }
         match self.tracker.move_to(id, x, y) {
             SwipeMove::Claim { dx } | SwipeMove::Drag { dx } => {
+                self.travel = dx;
                 // With nothing to do on the left, the card does not go that way.
                 GestureStep::Track(if self.left_enabled { dx } else { dx.max(0.0) })
             }
@@ -216,7 +274,10 @@ impl SwipeGesture {
     pub fn end(&mut self, id: i32, card_width: f64) -> GestureStep {
         match self.tracker.up(id, card_width) {
             SwipeEnd::Commit(SwipeDir::Left) if !self.left_enabled => GestureStep::Cancel,
-            SwipeEnd::Commit(dir) => GestureStep::Fire(action_for(dir)),
+            SwipeEnd::Commit(dir) => {
+                let second = self.two_step && past_second(self.travel, card_width);
+                GestureStep::Fire(action_for(dir, second))
+            }
             SwipeEnd::SpringBack => GestureStep::Cancel,
             SwipeEnd::None => GestureStep::None,
         }
@@ -352,26 +413,24 @@ pub(crate) struct SwipeActionsGuard {
     _listeners: Vec<EventListener>,
 }
 
-/// The `touch-action` a swipeable card carries: vertical panning and pinch
-/// zoom stay the browser's, horizontal travel is the card's to claim.
-pub(crate) const CARD_TOUCH_ACTION: &str = "pan-y pinch-zoom";
-
-/// Bind the swipe actions to `card` (a [`SwipeSurface`]), driving `state`
+/// Bind the swipe actions to `card` (a [`SwipeSurface`], styled with
+/// [`frame_style`]), driving `state`
 /// (the card's offset) and calling `on_fire` once per committed swipe.
 /// `subscribe` says, at each press, whether the left swipe has anything to
-/// do. The click that ends a claimed swipe is swallowed, so a card that is
+/// do. With `second`, the right side has a second step and the signal says
+/// whether the card is past it. The click that ends a claimed swipe is swallowed, so a card that is
 /// a link does not follow it.
 pub(crate) fn attach_swipe_actions(
     card: &web_sys::HtmlElement,
     surface: SwipeSurface,
     state: RowSwipeState,
+    second: Option<RwSignal<bool>>,
     subscribe: impl Fn() -> bool + 'static,
     on_fire: impl Fn(SwipeAction) + 'static,
 ) -> SwipeActionsGuard {
     ensure_zoom_watch();
-    let _ = card.style().set_property("touch-action", CARD_TOUCH_ACTION);
     let _ = card.set_attribute(SWIPE_ATTR, "");
-    let gesture = Rc::new(RefCell::new(SwipeGesture::default()));
+    let gesture = Rc::new(RefCell::new(SwipeGesture::new(second.is_some())));
     let swallow_click = Rc::new(Cell::new(false));
     let on_fire = Rc::new(on_fire);
     let settle = move || {
@@ -420,6 +479,9 @@ pub(crate) fn attach_swipe_actions(
                 .start(press, pe.pointer_id(), point(pe), width, subscribe())
             {
                 state.settling.set(false);
+                if let Some(second) = second {
+                    second.set(false);
+                }
             }
         })
     };
@@ -443,9 +505,19 @@ pub(crate) fn attach_swipe_actions(
                     e.prevent_default();
                     // Under reduced motion the card does not follow the
                     // finger; the action still fires on release.
-                    if !state.reduced_motion {
-                        state.offset.set(dx);
+                    if state.reduced_motion {
+                        return;
                     }
+                    let Some(second) = second else {
+                        state.offset.set(dx);
+                        return;
+                    };
+                    let width = card.get_bounding_client_rect().width();
+                    let past = past_second(dx, width);
+                    if second.get_untracked() != past {
+                        second.set(past);
+                    }
+                    state.offset.set(card_offset(dx, width));
                 }
             },
         )
@@ -508,10 +580,12 @@ pub(crate) fn attach_swipe_actions(
 
 /// Attach the swipe actions to the element behind `frame` once it is
 /// mounted; detached with the owner. Returns the state the card renders its
-/// offset from. `subscribe` is read at each press.
+/// offset from. `second` gives the right side its second step (see
+/// [`attach_swipe_actions`]). `subscribe` is read at each press.
 pub(crate) fn use_swipe_actions(
     frame: NodeRef<leptos::html::Div>,
     surface: SwipeSurface,
+    second: Option<RwSignal<bool>>,
     subscribe: impl Fn() -> bool + Clone + 'static,
     on_fire: impl Fn(SwipeAction) + Clone + 'static,
 ) -> RowSwipeState {
@@ -525,7 +599,14 @@ pub(crate) fn use_swipe_actions(
             return;
         }
         let el: web_sys::HtmlElement = el.unchecked_into();
-        let g = attach_swipe_actions(&el, surface, state, subscribe.clone(), on_fire.clone());
+        let g = attach_swipe_actions(
+            &el,
+            surface,
+            state,
+            second,
+            subscribe.clone(),
+            on_fire.clone(),
+        );
         guard.set_value(Some(g));
     });
     state
@@ -537,6 +618,9 @@ pub(crate) fn use_swipe_actions(
 pub fn SwipeHint(
     /// The card's swipe state.
     state: RowSwipeState,
+    /// Whether the card is past the second step to the right.
+    #[prop(into)]
+    second: Signal<bool>,
     /// Whether the reader follows the topic now (for the left label).
     #[prop(into)]
     subscribed: Signal<bool>,
@@ -547,12 +631,15 @@ pub fn SwipeHint(
                 SwipeDir::Right => "justify-start",
                 SwipeDir::Left => "justify-end",
             };
+            // The second step shows a stronger strip as well as its own words.
+            let past = second.get();
+            let strip = if past { "bg-amber-500/40" } else { "bg-amber-500/20" };
             view! {
                 <div
-                    class=format!("absolute inset-0 rounded-lg bg-amber-500/20 flex items-center {side} px-5 text-amber-200 text-sm font-medium pointer-events-none")
+                    class=format!("absolute inset-0 rounded-lg {strip} flex items-center {side} px-5 text-amber-200 text-sm font-medium pointer-events-none")
                     aria-hidden="true"
                 >
-                    {hint_label(dir, subscribed.get())}
+                    {hint_label(dir, past, subscribed.get())}
                 </div>
             }
         })
@@ -568,15 +655,18 @@ pub(crate) fn moving(state: RowSwipeState) -> bool {
     state.offset.get() != 0.0 || state.settling.get()
 }
 
-/// Inline style for a swipeable card's frame: while the card is moving,
-/// clip it sideways so it never widens the page (`clip` makes no scroll box
+/// Inline style for a swipeable card's frame. Vertical panning and pinch zoom
+/// stay the browser's and horizontal travel is the card's to claim; this has
+/// to be here in every state, as setting `style` replaces whatever else set
+/// `touch-action` on the element, and without it the browser takes the
+/// swipe. While the card is moving, clip it sideways so it never widens the page (`clip` makes no scroll box
 /// and changes no layout). At rest nothing is clipped, so popovers and the
 /// focus outline are drawn as before.
 pub(crate) fn frame_style(moving: bool) -> &'static str {
     if moving {
-        "overflow-x: clip;"
+        "touch-action: pan-y pinch-zoom; overflow-x: clip;"
     } else {
-        ""
+        "touch-action: pan-y pinch-zoom;"
     }
 }
 
@@ -591,15 +681,48 @@ pub(crate) fn card_style(state: RowSwipeState) -> String {
     }
 }
 
-/// Copy the absolute URL of `href` (a path from the site's root, base
-/// included) and confirm with "Link copied", or say the browser refused.
-pub(crate) fn copy_link(href: &str, toasts: crate::components::toast::ToastStore) {
+/// The absolute URL of `href` (a path from the site's root, base included).
+fn absolute_url(href: &str) -> String {
     let origin = web_sys::window()
         .and_then(|w| w.location().origin().ok())
         .unwrap_or_default();
+    format!("{origin}{href}")
+}
+
+/// Copy the absolute URL of `href` (a path from the site's root, base
+/// included) and confirm with "Link copied", or say the browser refused.
+pub(crate) fn copy_link(href: &str, toasts: crate::components::toast::ToastStore) {
     crate::utils::clipboard::copy_with_toast(
-        &format!("{origin}{href}"),
+        &absolute_url(href),
         "Link copied",
+        crate::components::toast::ToastVariant::Success,
+        toasts,
+    );
+}
+
+/// A post as a block to paste elsewhere: its text as a Markdown quote, a
+/// blank line, then its link. A post with no text is just the link.
+pub(crate) fn post_block(text: &str, url: &str) -> String {
+    let text = text.trim();
+    if text.is_empty() {
+        return url.to_string();
+    }
+    let mut block = String::with_capacity(text.len() + url.len() + 16);
+    for line in text.lines() {
+        block.push_str(format!("> {line}").trim_end());
+        block.push('\n');
+    }
+    block.push('\n');
+    block.push_str(url);
+    block
+}
+
+/// Copy `text` and the absolute URL of `href` as one [`post_block`], and
+/// confirm or say the browser refused.
+pub(crate) fn copy_post(text: &str, href: &str, toasts: crate::components::toast::ToastStore) {
+    crate::utils::clipboard::copy_with_toast(
+        &post_block(text, &absolute_url(href)),
+        "Text and link copied",
         crate::components::toast::ToastVariant::Success,
         toasts,
     );
@@ -730,6 +853,105 @@ mod tests {
             "a second release fires nothing"
         );
         assert_eq!(g.cancel(1), GestureStep::None);
+    }
+
+    /// Release a rightward drag of `dx` on a card with or without a second step.
+    fn release_at(two_step: bool, dx: f64) -> GestureStep {
+        let mut g = SwipeGesture::new(two_step);
+        assert!(g.start(finger(), 1, (30.0, 300.0), W, true));
+        g.moved(1, (30.0 + dx, 300.0), 1.0);
+        g.end(1, CARD)
+    }
+
+    #[test]
+    fn a_longer_right_swipe_on_a_post_copies_its_text_too() {
+        let first = CARD * COMMIT_FRACTION;
+        let second = CARD * SECOND_FRACTION;
+        assert_eq!(release_at(true, first - 1.0), GestureStep::Cancel);
+        for dx in [first + 1.0, second - 1.0] {
+            assert_eq!(
+                release_at(true, dx),
+                GestureStep::Fire(SwipeAction::CopyLink)
+            );
+        }
+        assert_eq!(
+            release_at(true, second + 1.0),
+            GestureStep::Fire(SwipeAction::CopyPost)
+        );
+        assert_eq!(
+            release_at(false, second + 100.0),
+            GestureStep::Fire(SwipeAction::CopyLink),
+            "a topic row has one step"
+        );
+    }
+
+    #[test]
+    fn dragging_back_leaves_the_second_step_and_left_has_none() {
+        let mut g = SwipeGesture::new(true);
+        assert!(g.start(finger(), 1, (30.0, 300.0), W, true));
+        g.moved(1, (330.0, 300.0), 1.0);
+        g.moved(1, (180.0, 300.0), 1.0);
+        assert_eq!(g.end(1, CARD), GestureStep::Fire(SwipeAction::CopyLink));
+
+        assert!(g.start(finger(), 1, (370.0, 300.0), W, true));
+        g.moved(1, (40.0, 300.0), 1.0);
+        assert_eq!(
+            g.end(1, CARD),
+            GestureStep::Fire(SwipeAction::ToggleSubscription)
+        );
+    }
+
+    #[test]
+    fn the_card_resists_between_the_steps_then_catches_up() {
+        let first = CARD * COMMIT_FRACTION;
+        let second = CARD * SECOND_FRACTION;
+        assert_eq!(card_offset(-200.0, CARD), -200.0, "never to the left");
+        assert_eq!(card_offset(first, CARD), first, "free up to the first");
+        let held = card_offset(second - 0.01, CARD);
+        assert!(held > first && held < second - 40.0, "lags: {held}");
+        assert!(
+            (card_offset(second, CARD) - held).abs() < 0.1,
+            "no jump where it gives"
+        );
+        assert_eq!(card_offset(300.0, CARD), 300.0, "back under the finger");
+        let mut last = 0.0;
+        for dx in 1..=360 {
+            let at = card_offset(f64::from(dx), CARD);
+            assert!(at > last, "always moves with the finger, at {dx}");
+            last = at;
+        }
+    }
+
+    #[test]
+    fn the_frame_keeps_its_touch_action_in_every_state() {
+        for moving in [false, true] {
+            let style = frame_style(moving);
+            assert!(
+                style.contains("touch-action: pan-y pinch-zoom;"),
+                "moving = {moving}: {style}"
+            );
+        }
+        assert!(!frame_style(false).contains("overflow"), "no clip at rest");
+    }
+
+    #[test]
+    fn the_hint_names_each_step() {
+        assert_eq!(hint_label(SwipeDir::Right, false, false), "Copy link");
+        assert_eq!(
+            hint_label(SwipeDir::Right, true, false),
+            "Copy text and link"
+        );
+        assert_eq!(hint_label(SwipeDir::Left, false, true), "Unsubscribe");
+    }
+
+    #[test]
+    fn a_post_block_quotes_the_text_above_the_link() {
+        let url = "https://forum.example/a/b/c?focus=ff";
+        assert_eq!(
+            post_block("Hello\r\n\n> quoted\nbye\n\n", url),
+            format!("> Hello\n>\n> > quoted\n> bye\n\n{url}")
+        );
+        assert_eq!(post_block(" \n", url), url, "no text: just the link");
     }
 
     #[test]
