@@ -16,6 +16,13 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
   - A card on a board that is not stored, or that its author may not read, is refused as "referenced event unknown", as a
     comment on that board is. So is an agent intent, approval request or calendar event about one. When the author may read
     the board, a wrong zone tag is refused as before.
+- **Copy a post's text together with its link**, `nostr-bbs-forum-client`. On a touch screen, swiping right on a post still
+  copies its link. Swiping further, past a stretch where the card resists the finger, copies the post's text as a Markdown
+  quote with the link under it. With a mouse, hold the post's Link button until "Copy text and link" shows and let go; moving
+  off the button first copies nothing. Holding the space bar on the focused button does the same. Topic rows and the BBS are
+  unchanged.
+- **Every swipe on a post or topic row works, not only the first**, `nostr-bbs-forum-client`. After one swipe the card lost
+  its `touch-action`, so the browser took later sideways swipes on it for itself and cancelled them.
 
 ## [1.0.0-beta.28] — 2026-12-27
 
