@@ -277,6 +277,7 @@ fn a_profile_is_read_before_it_is_changed() {
             .unwrap()
     );
     let settings = code(include_str!("pages/settings.rs"));
+    assert!(settings.contains("current.try_update(|c| c.saved(&base, &saved));"));
     let load = between(
         &settings,
         "let sub_id = relay.subscribe_with_receipt(",
