@@ -223,8 +223,8 @@ registered inbox key judged by its owner's membership (only with `RECIPIENT_KEYS
 otherwise the recipient itself must be a whitelisted member. With both flags off, as the
 templates ship, that is ingress or whitelist. A suspension, silence,
 ban or mute holds for an event's author, a device key's owner and whoever is signed in on the
-connection, for every kind, gift-wraps included; a banned or muted member may still publish
-only their own lists and settings (`relay_do/sanctions.rs`).
+connection; a banned or muted member may still publish only their own lists and settings
+(`relay_do/sanctions.rs`).
 
 ## Known divergences & open items
 

@@ -81,7 +81,7 @@ Proposed:
    kind 14 rumors to the epoch pubkey with `h`, `epoch`, `invited_at`, `invitation_proof`. Relay:
    admin-maintained recipient-only set of current epoch pubkeys, never the author whitelist or
    environment config; a cohort read rule so no member authenticates as the epoch key; explicit
-   note that kind 1059 is outside the ban gate (since 2026-12-27 it is inside: ADR-2005, note of that date). Core: a rumor parse path that keeps the signature,
+   note that kind 1059 is outside the ban gate. Core: a rumor parse path that keeps the signature,
    a recorded departure from NIP-59. The group identity pubkey is never an author; a bare kind
    1014 from any whitelisted author is refused.
 9. **Not adopted.** Iris sender-key groups for the board. Reconsider for the agent mesh only.
