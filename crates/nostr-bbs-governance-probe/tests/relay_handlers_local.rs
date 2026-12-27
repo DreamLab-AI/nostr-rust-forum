@@ -264,7 +264,7 @@ async fn events(url: &str, admin: &Identity, member: &Identity) {
     }
 
     // Nor does a suspended or silenced admin change what others see by a request
-    // that is no event. They can lift their own state.
+    // that is no event. This is the only admin, so they can lift their own state.
     let channel = "c5".repeat(32);
     for (path, on, off, why) in [
         (
@@ -1152,11 +1152,85 @@ async fn routes(base: &str, admin: &Identity, member: &Identity) {
         assert_eq!(known, already, "{}", answer.body);
     }
 
+    sanctioned_admins(base, admin, member).await;
+
     // Last: the member is gone, and a second delete says so.
     let gone = json!({ "pubkey": member.pubkey() });
     let path = "/api/admin/user/delete";
     assert_eq!(post(path, gone.clone()).await.status, 200);
     assert_eq!(post(path, gone).await.status, 404);
+}
+
+/// With a second admin, one who is suspended or silenced is refused every request
+/// that writes, the lifting of their own state too, until no admin is in good
+/// standing. `other` is an admin only meanwhile.
+async fn sanctioned_admins(base: &str, admin: &Identity, other: &Identity) {
+    let http = Http::new().unwrap();
+    // As in `routes`: no two requests carry the same token.
+    let sent = std::cell::Cell::new(0);
+    let post = |who: &'static str, path: &'static str, mut body: Value| {
+        let http = &http;
+        sent.set(sent.get() + 1);
+        body["n"] = json!(format!("s{}", sent.get()));
+        let signer = if who == "admin" { admin } else { other };
+        async move {
+            let url = format!("{base}{path}");
+            let answer = http.post_signed(signer, &url, &body).await.unwrap();
+            (answer.status, answer.body["error"].clone())
+        }
+    };
+    let (one, two) = (admin.pubkey(), other.pubkey());
+    let flag = |key: &str, on: bool| json!({ "pubkey": key, "is_admin": on });
+    let set = "/api/whitelist/set-admin";
+    assert_eq!(post("admin", set, flag(two, true)).await.0, 200);
+
+    let suspend = |key: &str, on: bool| {
+        let duration = if on { "1d" } else { "clear" };
+        json!({ "pubkey": key, "duration": duration })
+    };
+    let silence = |key: &str, on: bool| json!({ "pubkey": key, "silenced": on });
+    let (suspending, silencing) = ("/api/admin/suspend", "/api/admin/silence");
+    for (path, state, why) in [
+        (
+            suspending,
+            &suspend as &dyn Fn(&str, bool) -> Value,
+            "blocked: account suspended",
+        ),
+        (silencing, &silence, "blocked: account silenced (read-only)"),
+    ] {
+        assert_eq!(post("other", path, state(one, true)).await.0, 200);
+        let stranger = "0e".repeat(32);
+        for (route, body) in [
+            (suspending, suspend(two, true)),
+            (suspending, suspend(one, false)),
+            (silencing, silence(two, true)),
+            (silencing, silence(one, false)),
+            (set, flag(two, false)),
+            (set, flag(&stranger, true)),
+            ("/api/whitelist/add", json!({ "pubkey": stranger })),
+            (
+                "/api/whitelist/update-cohorts",
+                json!({ "pubkey": two, "remove": ["plain"] }),
+            ),
+            ("/api/admin/notes", json!({ "pubkey": two, "notes": "n" })),
+            ("/api/admin/user/delete", json!({ "pubkey": two })),
+            ("/api/admin/profiles/backfill", json!({})),
+            ("/api/admin/zone-rotation/dismiss", json!({})),
+            ("/api/admin/zone-rotation/record", json!({})),
+        ] {
+            let refused = post("admin", route, body.clone()).await;
+            assert_eq!(refused, (403, json!(why)), "{route} {body}");
+        }
+        // Both now: each lifts their own state, and not the other's.
+        assert_eq!(post("other", path, state(two, true)).await.0, 200);
+        assert_eq!(post("admin", path, state(two, false)).await.0, 403);
+        assert_eq!(post("other", path, state(one, false)).await.0, 403);
+        assert_eq!(post("other", path, state(two, false)).await.0, 200);
+        // One is in good standing again, so the other waits for them.
+        assert_eq!(post("admin", path, state(one, false)).await.0, 403);
+        assert_eq!(post("other", path, state(one, false)).await.0, 200);
+    }
+    assert_eq!(post("admin", set, flag(two, false)).await.0, 200);
 }
 
 /// A member's card straight into an approval column, and a deletion that would

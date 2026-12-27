@@ -498,6 +498,26 @@ pub async fn handle_delete_user(mut req: Request, env: &Env) -> Result<Response>
     json_response(env, &reply, 200)
 }
 
+/// The member whose suspension a request with this body lifts, if it does.
+fn suspension_lifted(body: &[u8]) -> Option<String> {
+    let body: SuspendBody = serde_json::from_slice(body).ok()?;
+    let lifts = matches!(
+        body.duration.as_deref().map(str::trim),
+        None | Some("" | "clear")
+    );
+    let member = body.pubkey.filter(|key| lifts && valid_pubkey(key))?;
+    Some(member.to_ascii_lowercase())
+}
+
+/// The member whose silence a request with this body lifts, if it does.
+fn silence_lifted(body: &[u8]) -> Option<String> {
+    let body: SilenceBody = serde_json::from_slice(body).ok()?;
+    let member = body
+        .pubkey
+        .filter(|key| !body.silenced && valid_pubkey(key))?;
+    Some(member.to_ascii_lowercase())
+}
+
 // ---------------------------------------------------------------------------
 // POST /api/admin/suspend
 // ---------------------------------------------------------------------------
@@ -510,11 +530,12 @@ pub async fn handle_suspend(mut req: Request, env: &Env) -> Result<Response> {
     let auth_header = req.headers().get("Authorization").ok().flatten();
     let body_bytes = req.bytes().await?;
 
-    let admin_pubkey = match auth::require_nip98_admin(
+    let admin_pubkey = match auth::require_nip98_active_admin_or_own(
         auth_header.as_deref(),
         &request_url,
         "POST",
         Some(&body_bytes),
+        suspension_lifted(&body_bytes).as_deref(),
         env,
     )
     .await
@@ -587,11 +608,12 @@ pub async fn handle_silence(mut req: Request, env: &Env) -> Result<Response> {
     let auth_header = req.headers().get("Authorization").ok().flatten();
     let body_bytes = req.bytes().await?;
 
-    let admin_pubkey = match auth::require_nip98_admin(
+    let admin_pubkey = match auth::require_nip98_active_admin_or_own(
         auth_header.as_deref(),
         &request_url,
         "POST",
         Some(&body_bytes),
+        silence_lifted(&body_bytes).as_deref(),
         env,
     )
     .await
@@ -687,7 +709,7 @@ pub async fn handle_notes_set(mut req: Request, env: &Env) -> Result<Response> {
     let auth_header = req.headers().get("Authorization").ok().flatten();
     let body_bytes = req.bytes().await?;
 
-    let admin_pubkey = match auth::require_nip98_admin(
+    let admin_pubkey = match auth::require_nip98_active_admin(
         auth_header.as_deref(),
         &request_url,
         "POST",
@@ -1106,6 +1128,24 @@ mod tests {
         assert!(!valid_pubkey(&"a".repeat(65)));
         assert!(!valid_pubkey(&format!("g{}", "a".repeat(63))));
         assert!(!valid_pubkey(""));
+    }
+
+    #[test]
+    fn only_a_request_that_lifts_names_whom_it_lifts() {
+        let (low, up) = ("ab".repeat(32), "AB".repeat(32));
+        let body = |rest: &str| format!(r#"{{"pubkey":"{up}"{rest}}}"#).into_bytes();
+        for rest in ["", r#","duration":"""#, r#","duration":" clear ""#] {
+            assert_eq!(suspension_lifted(&body(rest)), Some(low.clone()), "{rest}");
+        }
+        for rest in [r#","duration":"1d""#, r#","duration":"x""#, ","] {
+            assert_eq!(suspension_lifted(&body(rest)), None, "{rest}");
+        }
+        for rest in ["", r#","silenced":false"#] {
+            assert_eq!(silence_lifted(&body(rest)), Some(low.clone()), "{rest}");
+        }
+        assert_eq!(silence_lifted(&body(r#","silenced":true"#)), None);
+        assert_eq!(suspension_lifted(br#"{"pubkey":"x"}"#), None);
+        assert_eq!(silence_lifted(b"{}"), None);
     }
 
     #[test]

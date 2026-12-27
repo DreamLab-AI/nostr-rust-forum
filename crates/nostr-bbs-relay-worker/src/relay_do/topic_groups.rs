@@ -1,9 +1,7 @@
 //! Reversible section-local topic groups. The relay owns the index, never
 //! modifies a signed post and never needs a zone key.
-use super::nip_handlers::sanction_subjects;
-use super::sanctions::suspension_refusal;
 use super::{section_stats as stats, writes_closed, NostrRelayDO};
-use crate::{auth, trust, zone_config::ZoneConfig};
+use crate::{admin_standing::admin_refusal, auth, zone_config::ZoneConfig};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -98,12 +96,7 @@ impl NostrRelayDO {
             return Err("restricted: administrator required");
         }
         // A title and a merge are read by all, as a post is.
-        let owner = self.effective_pubkey(author).await;
-        let mut standings = Vec::new();
-        for key in sanction_subjects(author, &owner) {
-            standings.push(trust::check_suspension(key, &self.env).await);
-        }
-        if let Some(refusal) = suspension_refusal(&standings) {
+        if let Some(refusal) = admin_refusal(author, None, &self.env).await {
             return Err(refusal);
         }
         let mut state = self.groups_for(channel).await?;

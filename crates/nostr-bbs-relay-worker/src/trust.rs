@@ -592,29 +592,90 @@ impl SuspensionRow {
     }
 }
 
+/// A lookup that a sanction hangs on could not be made. Callers refuse, and say
+/// that it can be tried again: "no row" must never be inferred from an error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LookupFailed;
+
 /// Check if a pubkey is currently suspended or silenced.
 ///
 /// Returns `(suspended, silenced)`:
 /// - `suspended`: the relay should reject all events from this pubkey.
 /// - `silenced`: the relay should reject write events but allow reads.
 ///
-/// The write path holds both to an event's author and its sender
-/// (`relay_do::sanctions`).
-pub async fn check_suspension(pubkey: &str, env: &Env) -> (bool, bool) {
-    let db = match env.d1("DB") {
-        Ok(db) => db,
-        Err(_) => return (false, false),
-    };
-
-    let now = auth::js_now_secs();
+/// A key without a row is neither. The write path holds both to an event's author
+/// and its sender (`relay_do::sanctions`).
+pub(crate) async fn check_suspension(
+    pubkey: &str,
+    env: &Env,
+) -> Result<(bool, bool), LookupFailed> {
+    let db = env.d1("DB").map_err(|_| LookupFailed)?;
     let stmt = db.prepare(SUSPENSION_SQL);
-    match stmt.bind(&[JsValue::from_str(pubkey)]) {
-        Ok(s) => match s.first::<SuspensionRow>(None).await {
-            Ok(Some(row)) => row.standing(now),
-            _ => (false, false),
-        },
-        Err(_) => (false, false),
+    let stmt = stmt.bind(&[JsValue::from_str(pubkey)]);
+    let row = stmt.map_err(|_| LookupFailed)?;
+    let row = row.first::<SuspensionRow>(None).await;
+    let row = row.map_err(|_| LookupFailed)?;
+    Ok(row.map_or((false, false), |row| row.standing(auth::js_now_secs())))
+}
+
+// ---------------------------------------------------------------------------
+// Device keys (ADR-099)
+// ---------------------------------------------------------------------------
+
+const DEVICE_OWNER_SQL: &str =
+    "SELECT owner_pubkey FROM device_keys WHERE device_pubkey = ?1 AND revoked = 0 LIMIT 1";
+/// One row when there is a table of device keys. The auth worker makes it when the
+/// first key is registered.
+const DEVICE_TABLE_SQL: &str =
+    "SELECT name AS owner_pubkey FROM sqlite_master WHERE type = 'table' AND name = 'device_keys'";
+
+#[derive(Deserialize)]
+struct OwnerRow {
+    owner_pubkey: String,
+}
+
+/// The owner of a registered device key that is not revoked. Where there is no
+/// table of device keys yet, no key is one.
+pub(crate) async fn device_owner(pubkey: &str, env: &Env) -> Result<Option<String>, LookupFailed> {
+    let db = env.d1("DB").map_err(|_| LookupFailed)?;
+    let found = match db
+        .prepare(DEVICE_OWNER_SQL)
+        .bind(&[JsValue::from_str(pubkey)])
+    {
+        Ok(stmt) => stmt.first::<OwnerRow>(None).await,
+        Err(e) => Err(e),
+    };
+    match found {
+        Ok(row) => Ok(row.map(|row| row.owner_pubkey)),
+        Err(_) => {
+            let table = db.prepare(DEVICE_TABLE_SQL).first::<OwnerRow>(None).await;
+            no_owner_without_a_table(table.map(|row| row.is_some()).map_err(|_| LookupFailed))
+        }
     }
+}
+
+/// What a failed lookup of an owner says, given whether there `is_table` at all.
+fn no_owner_without_a_table(
+    is_table: Result<bool, LookupFailed>,
+) -> Result<Option<String>, LookupFailed> {
+    match is_table {
+        Ok(false) => Ok(None),
+        Ok(true) | Err(LookupFailed) => Err(LookupFailed),
+    }
+}
+
+/// [`device_owner`], where this deployment honours device keys.
+pub(crate) async fn device_owner_if_enabled(
+    pubkey: &str,
+    env: &Env,
+) -> Result<Option<String>, LookupFailed> {
+    use crate::relay_do::nip_handlers::device_keys_enabled_var;
+    use nostr_bbs_core::feature_gate::DEVICE_KEYS_ENABLED_VAR;
+    let raw = nostr_bbs_core::switches::worker_var(env.as_ref(), DEVICE_KEYS_ENABLED_VAR);
+    if !device_keys_enabled_var(raw.as_deref()) {
+        return Ok(None);
+    }
+    device_owner(pubkey, env).await
 }
 
 // ---------------------------------------------------------------------------
@@ -751,6 +812,32 @@ pub async fn has_zone_write_access(pubkey: &str, zone: &str, env: &Env) -> bool 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A lookup that fails is no "no owner", but for a relay on which no device
+    /// key was ever registered.
+    #[test]
+    fn a_failed_owner_lookup_is_not_no_owner() {
+        assert_eq!(no_owner_without_a_table(Ok(false)), Ok(None));
+        assert_eq!(no_owner_without_a_table(Ok(true)), Err(LookupFailed));
+        assert_eq!(
+            no_owner_without_a_table(Err(LookupFailed)),
+            Err(LookupFailed)
+        );
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        let tables = || {
+            let mut found = db.prepare(DEVICE_TABLE_SQL).unwrap();
+            let found = found.query_map([], |_| Ok(())).unwrap();
+            found.count()
+        };
+        assert_eq!(tables(), 0);
+        assert!(db.prepare(DEVICE_OWNER_SQL).is_err());
+        db.execute_batch(
+            "CREATE TABLE device_keys (device_pubkey TEXT, owner_pubkey TEXT, revoked INTEGER)",
+        )
+        .unwrap();
+        assert_eq!(tables(), 1);
+        db.prepare(DEVICE_OWNER_SQL).unwrap();
+    }
 
     #[test]
     fn trust_level_from_i32_roundtrip() {
