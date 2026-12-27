@@ -5446,9 +5446,9 @@ dependencies = [
 
 [[package]]
 name = "solid-pod-rs"
-version = "0.5.0-alpha.27"
+version = "0.5.0-alpha.30"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1a282c4f3961d98a932898a412dd51d9a928f8bce307d9c76c9d24a17e06768f"
+checksum = "dac5f911b5d2af428ae3a87b9a12603af432eb4445f98b09aee3ff91cd5fac9b"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -5458,6 +5458,7 @@ dependencies = [
  "getrandom 0.2.17",
  "getrandom 0.4.3",
  "hex",
+ "ipnet",
  "js-sys",
  "k256",
  "mime_guess",

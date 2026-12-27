@@ -6,6 +6,8 @@ All notable changes to `nostr-bbs-core` are recorded here. Format follows
 
 ## [Unreleased]
 
+- `solid-pod-rs` 0.5.0-alpha.27 to 0.5.0-alpha.30 (caret requirement, optional, feature `did`).
+
 ## [1.0.0-beta.28] — 2026-12-27
 
 Moves in lockstep with `nostr-bbs-config`, `nostr-bbs-mesh` and `nostr-bbs-rate-limit`.
