@@ -8,7 +8,7 @@
 //!
 //! - A suspended or silenced member publishes nothing, of any kind, and an admin
 //!   is not exempt (`trust::check_suspension`, ADR-2014). Nor does such an admin
-//!   change anything by a request that is no event (`crate::admin_standing`).
+//!   change anything by a request that is no event (`nostr_bbs_core::admin_standing`).
 //! - A banned or muted member keeps their own lists and settings. A kind is
 //!   refused unless [`allowed_while_sanctioned`] names it, so a kind this relay
 //!   does not know yet is refused too. Admins are exempt.
@@ -19,6 +19,7 @@
 //! A sanction or an owner that could not be looked up refuses, and the refusal
 //! says that it can be tried again.
 
+use nostr_bbs_core::admin_standing::suspension_refusal;
 use nostr_bbs_core::event::NostrEvent;
 use nostr_bbs_core::BANNED_OR_MUTED_REFUSAL;
 
@@ -37,28 +38,6 @@ use crate::trust::{self, LookupFailed};
 ///   sign in to read.
 pub fn allowed_while_sanctioned(kind: u64) -> bool {
     matches!(kind, 3 | 10002 | 10050 | 22242 | 24133 | 30078)
-}
-
-/// The refusal of anything a suspended member sends.
-const SUSPENDED: &str = "blocked: account suspended";
-/// The refusal of anything a silenced member sends.
-const SILENCED: &str = "blocked: account silenced (read-only)";
-
-/// Why every event is refused to those with these standings, each `(suspended,
-/// silenced)`, if it is. One that could not be looked up refuses as well, but can
-/// be tried again.
-pub(crate) fn suspension_refusal(
-    standings: &[Result<(bool, bool), LookupFailed>],
-) -> Option<&'static str> {
-    if standings.iter().any(|s| matches!(s, Ok((true, _)))) {
-        Some(SUSPENDED)
-    } else if standings.iter().any(|s| matches!(s, Ok((_, true)))) {
-        Some(SILENCED)
-    } else if standings.contains(&Err(LookupFailed)) {
-        Some(nip42::LOOKUP_FAILED_REASON)
-    } else {
-        None
-    }
 }
 
 /// The keys whose standing decides, each once: those the event was signed for

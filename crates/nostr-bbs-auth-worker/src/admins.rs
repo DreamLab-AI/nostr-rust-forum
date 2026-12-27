@@ -16,7 +16,7 @@ use serde_json::json;
 use wasm_bindgen::JsValue;
 use worker::{Env, Response, Result};
 
-use crate::admin::{canonical_url, now_secs, require_admin};
+use crate::admin::{canonical_url, now_secs, require_active_admin, require_admin};
 use crate::http::{error_json, json_response};
 
 // Admin list KV cache key — shared with the get_admin_pubkeys helper.
@@ -171,7 +171,7 @@ pub async fn handle_add(
 ) -> Result<Response> {
     let url = canonical_url(origin, "/api/admins/add");
     if let Err((body, status)) =
-        require_admin(auth_header, &url, "POST", Some(body_bytes), env).await
+        require_active_admin(auth_header, &url, "POST", Some(body_bytes), env).await
     {
         return json_response(env, &body, status);
     }
@@ -235,7 +235,8 @@ pub async fn handle_remove(
     origin: &str,
 ) -> Result<Response> {
     let url = canonical_url(origin, "/api/admins/remove");
-    let caller = match require_admin(auth_header, &url, "POST", Some(body_bytes), env).await {
+    let caller = match require_active_admin(auth_header, &url, "POST", Some(body_bytes), env).await
+    {
         Ok(pk) => pk,
         Err((body, status)) => return json_response(env, &body, status),
     };
@@ -328,7 +329,8 @@ pub async fn handle_delete_member(
     origin: &str,
 ) -> Result<Response> {
     let url = canonical_url(origin, "/api/admins/delete-member");
-    let caller = match require_admin(auth_header, &url, "POST", Some(body_bytes), env).await {
+    let caller = match require_active_admin(auth_header, &url, "POST", Some(body_bytes), env).await
+    {
         Ok(pk) => pk,
         Err((body, status)) => return json_response(env, &body, status),
     };

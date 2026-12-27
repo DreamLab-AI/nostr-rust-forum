@@ -1,5 +1,5 @@
 //! Private admin organisation only. No public aliases or access changes.
-use crate::admin::{canonical_url, require_admin};
+use crate::admin::{canonical_url, require_active_admin};
 use crate::http::{error_json, json_response};
 use nostr_bbs_core::d1_helpers::js_str;
 use serde::Deserialize;
@@ -67,7 +67,7 @@ pub async fn change(
     origin: &str,
 ) -> Result<Response> {
     let url = canonical_url(origin, "/api/admin/user-groups");
-    if let Err((body, status)) = require_admin(header, &url, "POST", Some(body), env).await {
+    if let Err((body, status)) = require_active_admin(header, &url, "POST", Some(body), env).await {
         return json_response(env, &body, status);
     }
     let Some((members, leader, remove)) = serde_json::from_slice::<Change>(body)

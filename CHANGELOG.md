@@ -7,11 +7,16 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 
 ## [Unreleased]
 
-- **A suspended or silenced admin changes nothing on the relay**, `nostr-bbs-relay-worker`. No schema change.
-  - Every request of theirs that writes is refused, as their events are: who is a member or an admin, groups, suspending and
-    silencing, notes, zone keys, topics, and what is shown.
+- **A suspended or silenced admin changes nothing**, `nostr-bbs-relay-worker`, `nostr-bbs-auth-worker`, `nostr-bbs-core`,
+  `nostr-bbs-rate-limit`. No schema change.
+  - On the relay, every request of theirs that writes is refused, as their events are: who is a member or an admin, groups,
+    suspending and silencing, notes, zone keys, topics, and what is shown.
   - The one exception: when no other admin is in good standing, an admin can lift their own suspension or silence. The admins
     of `ADMIN_PUBKEYS` count as admins here. So a relay always has an admin who can act.
+  - The admin routes of `nostr-bbs-auth-worker` that write follow the same rule: admins, members, moderation, registrations,
+    groups, welcome, web of trust, governance and epoch keys. On a route that is open to others too, such an admin has only
+    the rights everyone has. Lifting a state is done on the relay.
+  - The rule is in `nostr-bbs-core` (`admin_standing`), and what it reads in `nostr-bbs-rate-limit` (`admin_standing`).
   - When the relay cannot look up a suspension, a silence or the owner of a device key, it refuses with "try again", as it does
     for a ban. The admin routes then answer `503`.
 - **What names something the relay cannot place is its author's**, `nostr-bbs-relay-worker`. No schema change.

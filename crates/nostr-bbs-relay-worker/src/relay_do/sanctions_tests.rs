@@ -8,6 +8,7 @@ use super::*;
 use crate::schema_replay_tests::deployed;
 use crate::trust::{SuspensionRow, SUSPENSION_SQL};
 use crate::user_admin::{SET_SILENCED_SQL, SET_SUSPENDED_SQL};
+use nostr_bbs_core::admin_standing::{SILENCED, SUSPENDED};
 use rusqlite::{params, Connection};
 
 const NOW: i64 = 1_000;

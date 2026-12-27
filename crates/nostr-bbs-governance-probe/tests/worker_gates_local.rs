@@ -884,3 +884,69 @@ fn a_kanban_case_is_served_to_admins_and_whoever_asked() {
         }
     });
 }
+
+/// The auth worker's admin routes that write, for an admin in the state the script
+/// has set: each is refused with `GATES_REFUSAL`, or by none of that when it is
+/// empty. What an admin reads is served in every state.
+#[test]
+#[ignore = "needs a local auth worker: scripts/tests/worker-gates-local.sh"]
+fn a_sanctioned_admin_writes_nothing() {
+    let base = local("GATES_AUTH");
+    let refusal = std::env::var("GATES_REFUSAL").unwrap();
+    let admin = Identity::from_env("GATES_ADMIN_SK").unwrap();
+    on_one_thread(async {
+        // The worker allows 20 requests a minute from one address.
+        let from = |n: usize| {
+            let mut headers = reqwest::header::HeaderMap::new();
+            let address = format!("198.51.100.{}", n + 1);
+            headers.insert("CF-Connecting-IP", address.parse().unwrap());
+            Http::with_headers(headers).unwrap()
+        };
+        let http = from(100);
+        let url = format!("{base}/api/admins");
+        let read = http.get_signed(&admin, &url).await.unwrap();
+        assert_eq!(read.status, 200);
+        let routes = [
+            "/api/admins/add",
+            "/api/admins/remove",
+            "/api/admins/delete-member",
+            "/api/mod/ban",
+            "/api/mod/reports/x/action",
+            "/api/admin/registrations/dismiss",
+            "/api/admin/user-groups",
+            "/api/welcome/configure",
+            "/api/welcome/set-bot-key",
+            "/api/welcome/test",
+            "/api/wot/set-referente",
+            "/api/wot/refresh",
+            "/api/wot/override/add",
+            "/api/governance/agents/register",
+            "/api/governance/agents/provision",
+            "/api/governance/agents/case-prefix",
+            "/api/governance/agents/revoke",
+            "/api/governance/roles/grant",
+            "/api/governance/roles/revoke",
+        ];
+        for (n, route) in routes.into_iter().enumerate() {
+            let http = from(n);
+            // Not a request any of them carries out.
+            let body = serde_json::json!({ "pubkey": "nobody", "n": refusal });
+            let url = format!("{base}{route}");
+            let answer = http.post_signed(&admin, &url, &body).await.unwrap();
+            if refusal.is_empty() {
+                let said = answer.body["error"].as_str().unwrap_or_default();
+                assert!(!said.starts_with("blocked: "), "{route}: {said}");
+                assert!(!said.starts_with("error: "), "{route}: {said}");
+                assert!(![401, 403].contains(&answer.status), "{route}: {said}");
+            } else {
+                let status = if refusal.starts_with("error: ") {
+                    503
+                } else {
+                    403
+                };
+                assert_eq!(answer.status, status, "{route}: {}", answer.body);
+                assert_eq!(answer.body["error"], refusal.as_str(), "{route}");
+            }
+        }
+    });
+}

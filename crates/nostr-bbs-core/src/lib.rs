@@ -44,6 +44,7 @@ pub mod thread;
 pub mod types;
 
 pub mod admin_shared;
+pub mod admin_standing;
 pub mod cors;
 pub mod d1_helpers;
 #[cfg(feature = "did")]

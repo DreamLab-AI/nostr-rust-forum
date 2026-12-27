@@ -22,7 +22,7 @@ use serde_json::json;
 use wasm_bindgen::JsValue;
 use worker::{Env, Response, Result};
 
-use crate::admin::{canonical_url, now_secs, require_admin};
+use crate::admin::{canonical_url, now_secs, require_active_admin, require_admin};
 use crate::crypto::{decrypt_nsec, encrypt_nsec_hex};
 use crate::http::{error_json, json_response};
 
@@ -179,7 +179,7 @@ pub async fn handle_configure(
 ) -> Result<Response> {
     let url = canonical_url(origin, "/api/welcome/configure");
     if let Err((body, status)) =
-        require_admin(auth_header, &url, "POST", Some(body_bytes), env).await
+        require_active_admin(auth_header, &url, "POST", Some(body_bytes), env).await
     {
         return json_response(env, &body, status);
     }
@@ -246,7 +246,7 @@ pub async fn handle_set_bot_key(
 ) -> Result<Response> {
     let url = canonical_url(origin, "/api/welcome/set-bot-key");
     if let Err((body, status)) =
-        require_admin(auth_header, &url, "POST", Some(body_bytes), env).await
+        require_active_admin(auth_header, &url, "POST", Some(body_bytes), env).await
     {
         return json_response(env, &body, status);
     }
@@ -302,7 +302,8 @@ pub async fn handle_test(
     origin: &str,
 ) -> Result<Response> {
     let url = canonical_url(origin, "/api/welcome/test");
-    let caller = match require_admin(auth_header, &url, "POST", Some(body_bytes), env).await {
+    let caller = match require_active_admin(auth_header, &url, "POST", Some(body_bytes), env).await
+    {
         Ok(pk) => pk,
         Err((body, status)) => return json_response(env, &body, status),
     };

@@ -390,10 +390,13 @@ In source and tested; not deployed, and the fold has not been run. No header fie
 In source and tested; not deployed. No header field changes.
 
 - **A suspended or silenced admin changes nothing on the relay.** Every admin route that writes, and topic groups, refuse them
-  with the reason their events are refused with (`admin_standing.rs`). Admin routes that only read stay open to them.
+  with the reason their events are refused with (`nostr_bbs_core::admin_standing`). Admin routes that only read stay open to them.
 - **One exception, so that a relay is never left without an admin.** An admin lifts their own suspension or silence when no
   other admin is in good standing: neither suspended nor silenced, and for a device key nor is its owner. The admins of
   `ADMIN_PUBKEYS` count. Lifting another's state is no exception, or two sanctioned admins could free each other.
+- **The auth worker asks too.** Its admin routes that write use the same rule and the same reading of the relay's database
+  (`require_active_admin` in its `admin.rs`). On a route that is open to others as well, such an admin has only the rights
+  everyone has. No route there lifts a suspension or silence, so the exception is the relay's alone.
 - **A failed lookup refuses.** When a suspension, a silence or a device key's owner cannot be looked up, a write is refused with
   "try again", as for a ban. A relay on which no device key was ever registered has no table of them, and that is no failure.
   What is read under a failed owner lookup is what the device key itself may read.

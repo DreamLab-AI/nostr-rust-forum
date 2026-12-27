@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Who the pod, search and auth workers let in, against LOCAL workers: that a pod
 # is torn down only by its owner or an admin, that every search route but the
-# status asks for an admin, and whom the auth worker serves a kanban case. Also
+# status asks for an admin, whom the auth worker serves a kanban case, and that a
+# suspended or silenced admin writes nothing there. Also
 # for whom the pod lists a folder and what it says about a file it serves.
 #
 # Runs each with `wrangler dev --local` (workerd and miniflare; local D1, R2 and
@@ -248,4 +249,14 @@ start /health --config "$config"
 log "running the auth test"
 run_test a_kanban_case_is_served_to_admins_and_whoever_asked
 run_test the_auth_worker_reads_a_switch_without_quotes
+standing() { wrangle d1 execute nostr-bbs-relay --command "UPDATE whitelist SET $1 WHERE pubkey = '$admin_pk';"; }
+GATES_REFUSAL="" run_test a_sanctioned_admin_writes_nothing
+standing "suspended_until = 99999999999"
+GATES_REFUSAL="blocked: account suspended" run_test a_sanctioned_admin_writes_nothing
+standing "suspended_until = 1, silenced = 1"
+GATES_REFUSAL="blocked: account silenced (read-only)" run_test a_sanctioned_admin_writes_nothing
+standing "silenced = 0"
+wrangle d1 execute nostr-bbs-relay --command "ALTER TABLE whitelist RENAME COLUMN silenced TO was_silenced;"
+GATES_REFUSAL="error: the relay is busy and could not check membership; try again" \
+  run_test a_sanctioned_admin_writes_nothing
 log "passed"
