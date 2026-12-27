@@ -75,6 +75,14 @@ impl Area {
     }
 }
 
+/// Everything stored, in order, for tests that compare before and after.
+#[cfg(test)]
+pub(crate) fn everything() -> Vec<((Area, String), String)> {
+    let mut all: Vec<_> = AREAS.with(|a| a.borrow().clone().into_iter().collect());
+    all.sort_by_key(|((area, key), _)| (*area == Area::Session, key.clone()));
+    all
+}
+
 impl Area {
     /// The value at `key`, read as JSON (as `gloo::storage` writes it).
     pub fn get_json<T: DeserializeOwned>(self, key: &str) -> Option<T> {

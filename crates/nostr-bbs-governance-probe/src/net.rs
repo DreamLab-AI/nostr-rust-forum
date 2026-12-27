@@ -64,7 +64,8 @@ impl Identity {
         sign_event(unsigned, &sk).map_err(|e| e.to_string())
     }
 
-    fn nip98(&self, url: &str, method: &str, body: Option<&[u8]>) -> Result<String, String> {
+    /// The NIP-98 `Authorization` header for a request.
+    pub fn nip98(&self, url: &str, method: &str, body: Option<&[u8]>) -> Result<String, String> {
         nip98::sign_request_header(&self.secret, url, method, body).map_err(|e| e.to_string())
     }
 }

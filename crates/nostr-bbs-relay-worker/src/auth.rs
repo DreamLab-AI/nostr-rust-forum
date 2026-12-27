@@ -16,9 +16,8 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 
+use nostr_bbs_core::admin_standing::{LookupFailed, LOOKUP_FAILED_REASON};
 use nostr_bbs_core::nip98::{Nip98Error, Nip98Token};
-use serde::Deserialize;
-use wasm_bindgen::JsValue;
 use worker::Env;
 
 /// D1 binding name for the NIP-98 replay store. Points at the shared
@@ -113,8 +112,11 @@ impl AdminCache {
             }
         }
 
-        // Cache miss or expired — query D1.
-        let result = query_is_admin(pubkey, env).await;
+        // Cache miss or expired — query D1. A failed lookup grants nothing and is
+        // not remembered.
+        let Ok(result) = is_admin(pubkey, env).await else {
+            return false;
+        };
 
         // Store result.
         {
@@ -153,11 +155,6 @@ impl AdminCache {
 // D1 admin query (extracted from former `is_admin`)
 // ---------------------------------------------------------------------------
 
-#[derive(Deserialize)]
-struct IsAdminRow {
-    is_admin: i32,
-}
-
 /// Query D1 to check whether a pubkey is an admin via the relay's `whitelist`
 /// table.
 ///
@@ -178,35 +175,10 @@ struct IsAdminRow {
 /// admin (adding one requires being one). The var is read through the canonical
 /// `nostr_bbs_core` helpers so the comma/whitespace/npub-or-hex semantics never
 /// drift from the auth- and search-workers.
-async fn query_is_admin(pubkey: &str, env: &Env) -> bool {
-    // Static admin set (ADMIN_PUBKEYS): deploy-time bootstrap/fallback. Checked
-    // before D1 so a no-seed deployment still authenticates the operator.
-    if let Ok(raw) = env
-        .var(nostr_bbs_core::ADMIN_PUBKEYS_VAR)
-        .map(|v| v.to_string())
-    {
-        if nostr_bbs_core::is_static_admin(pubkey, &raw) {
-            return true;
-        }
-    }
-
-    if let Ok(db) = env.d1("DB") {
-        let stmt = db.prepare("SELECT is_admin FROM whitelist WHERE pubkey = ?1");
-        if let Ok(bound) = stmt.bind(&[JsValue::from_str(pubkey)]) {
-            if let Ok(Some(row)) = bound.first::<IsAdminRow>(None).await {
-                return row.is_admin == 1;
-            }
-        }
-    }
-    false
-}
-
-/// Check whether a pubkey is an admin (uncached — queries D1 directly).
 ///
-/// Kept for call sites outside the Durable Object (e.g. `require_nip98_admin`)
-/// that don't have access to the `AdminCache` instance.
-pub async fn is_admin(pubkey: &str, env: &Env) -> bool {
-    query_is_admin(pubkey, env).await
+/// `Err` when the flag could not be read, which is not "no admin".
+pub(crate) async fn is_admin(pubkey: &str, env: &Env) -> Result<bool, LookupFailed> {
+    nostr_bbs_rate_limit::admin_standing::is_admin(pubkey, env, "DB").await
 }
 
 /// Verify NIP-98 auth and assert the authenticated pubkey is an admin.
@@ -236,16 +208,17 @@ pub async fn require_nip98_admin(
             )
         })?;
 
-    if !is_admin(&token.pubkey, env).await {
-        return Err((serde_json::json!({ "error": "Not authorized" }), 403));
+    match is_admin(&token.pubkey, env).await {
+        Ok(true) => Ok(token.pubkey),
+        Ok(false) => Err((serde_json::json!({ "error": "Not authorized" }), 403)),
+        Err(LookupFailed) => Err((serde_json::json!({ "error": LOOKUP_FAILED_REASON }), 503)),
     }
-
-    Ok(token.pubkey)
 }
 
-/// [`require_nip98_admin`], for a request that changes what others see: a
-/// suspended or silenced admin is refused, as for every event of theirs
-/// (`relay_do::sanctions`).
+/// [`require_nip98_admin`], for a request that writes, or reads what is written
+/// about members: a suspended or silenced admin is refused, as for every event of
+/// theirs
+/// ([`nostr_bbs_core::admin_standing`]).
 pub async fn require_nip98_active_admin(
     auth_header: Option<&str>,
     request_url: &str,
@@ -253,10 +226,26 @@ pub async fn require_nip98_active_admin(
     body: Option<&[u8]>,
     env: &Env,
 ) -> Result<String, (serde_json::Value, u16)> {
+    require_nip98_active_admin_or_own(auth_header, request_url, method, body, None, env).await
+}
+
+/// [`require_nip98_active_admin`], for a request that lifts the suspension or
+/// silence of `lifts`, if that is set: an admin's own when no other admin is in
+/// good standing.
+pub async fn require_nip98_active_admin_or_own(
+    auth_header: Option<&str>,
+    request_url: &str,
+    method: &str,
+    body: Option<&[u8]>,
+    lifts: Option<&str>,
+    env: &Env,
+) -> Result<String, (serde_json::Value, u16)> {
     let admin = require_nip98_admin(auth_header, request_url, method, body, env).await?;
-    let standing = crate::trust::check_suspension(&admin, env).await;
-    match crate::relay_do::sanctions::suspension_refusal(&[standing]) {
-        Some(reason) => Err((serde_json::json!({ "error": reason }), 403)),
+    match crate::trust::admin_refusal(&admin, lifts, env).await {
         None => Ok(admin),
+        Some(reason) => {
+            let status = nostr_bbs_core::admin_standing::refusal_status(reason);
+            Err((serde_json::json!({ "error": reason }), status))
+        }
     }
 }

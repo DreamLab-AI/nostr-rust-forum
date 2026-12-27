@@ -733,7 +733,7 @@ fn indexes_named(sql: &str) -> BTreeSet<&str> {
 ///
 /// - one original: `TargetLookupError::Unavailable`, so the reply, edit,
 ///   reaction, comment or report is refused, an admin's too, and a stored
-///   reaction is shown to its author and admins only;
+///   reaction is shown to its author only;
 /// - several originals: nothing is remembered, and each is looked up alone;
 /// - a member's deletion: `member_deletion_gate` refuses;
 /// - a moderator's deletion: refused before anything is stored (below);
@@ -1508,15 +1508,15 @@ fn every_edge_case_by_every_signer_is_answered_as_before() {
                 let expected = envelope && (listed || TRUSTED.contains(&signer));
                 assert_eq!(found.len(), usize::from(expected), "{o}, {list}");
                 // Placed, it is for those who may read its zone; unplaced, for
-                // its author and admins.
+                // its author.
                 let readers: Vec<&str> = who_may_read(&found)
                     .into_iter()
                     .filter_map(|(who, may)| may.then_some(who))
                     .collect();
-                let expected = if expected {
-                    ["zone member", "admin"]
+                let expected: &[&str] = if expected {
+                    &["zone member", "admin"]
                 } else {
-                    ["the author", "admin"]
+                    &["the author"]
                 };
                 assert_eq!(readers, expected, "{o}, {list}");
             }
@@ -1578,9 +1578,9 @@ fn compare_random(databases: usize) {
     signers.extend(["listed", "demoted", "stranger"]);
     signers.sort_unstable();
     assert!(seen.signers.iter().eq(signers), "{:?}", seen.signers);
-    // Each kind of reader was let in and kept out, but an admin reads all.
+    // Each kind of reader was let in and kept out.
     assert_eq!(seen.allowed.len(), 6, "{:?}", seen.allowed);
-    assert_eq!(seen.refused.len(), 5, "{:?}", seen.refused);
+    assert_eq!(seen.refused.len(), 6, "{:?}", seen.refused);
 }
 
 #[test]

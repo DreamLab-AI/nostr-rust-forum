@@ -344,7 +344,7 @@ pub async fn handle_whitelist_add(mut req: Request, env: &Env) -> Result<Respons
     let auth_header = req.headers().get("Authorization").ok().flatten();
     let body_bytes = req.bytes().await?;
 
-    let admin_pubkey = match auth::require_nip98_admin(
+    let admin_pubkey = match auth::require_nip98_active_admin(
         auth_header.as_deref(),
         &request_url,
         "POST",
@@ -419,7 +419,7 @@ pub async fn handle_set_admin(mut req: Request, env: &Env) -> Result<Response> {
     let auth_header = req.headers().get("Authorization").ok().flatten();
     let body_bytes = req.bytes().await?;
 
-    let admin_pubkey = match auth::require_nip98_admin(
+    let admin_pubkey = match auth::require_nip98_active_admin(
         auth_header.as_deref(),
         &request_url,
         "POST",
@@ -441,6 +441,12 @@ pub async fn handle_set_admin(mut req: Request, env: &Env) -> Result<Response> {
     };
 
     let new_admin_status = body.is_admin.unwrap_or(false);
+    if new_admin_status {
+        if let Some(reason) = crate::trust::admin_grant_refusal(&target_pubkey, env).await {
+            let status = nostr_bbs_core::admin_standing::refusal_status(reason);
+            return json_response(env, &json!({ "error": reason }), status);
+        }
+    }
     let db = env.d1("DB")?;
 
     // Safety: prevent demoting yourself if you're the last admin
@@ -634,7 +640,7 @@ pub async fn handle_whitelist_update_cohorts(mut req: Request, env: &Env) -> Res
     let auth_header = req.headers().get("Authorization").ok().flatten();
     let body_bytes = req.bytes().await?;
 
-    let admin_pubkey = match auth::require_nip98_admin(
+    let admin_pubkey = match auth::require_nip98_active_admin(
         auth_header.as_deref(),
         &request_url,
         "POST",

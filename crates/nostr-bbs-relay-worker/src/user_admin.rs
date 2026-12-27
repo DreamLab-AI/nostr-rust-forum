@@ -50,6 +50,24 @@ fn valid_pubkey(s: &str) -> bool {
 /// build stored in upper case is the same person. Each binds the key in lower
 /// case.
 const DELETE_MEMBER_SQL: &str = "DELETE FROM whitelist WHERE lower(pubkey) = ?1";
+/// Before a member's row goes, and their suspension and silence with it: the
+/// member's device keys that are members themselves take both over.
+const KEEP_SANCTION_ON_DEVICES_SQL: &str = "UPDATE whitelist SET \
+     suspended_until = NULLIF(MAX(COALESCE(suspended_until, 0), \
+       (SELECT COALESCE(MAX(o.suspended_until), 0) FROM whitelist o WHERE lower(o.pubkey) = ?1)), 0), \
+     silenced = MAX(silenced, \
+       (SELECT COALESCE(MAX(o.silenced), 0) FROM whitelist o WHERE lower(o.pubkey) = ?1)) \
+     WHERE pubkey IN (SELECT device_pubkey FROM device_keys WHERE lower(owner_pubkey) = ?1)";
+/// What a deletion runs, in one transaction: the member's row goes last. There is
+/// nobody to hand a sanction to on a relay that never had `device_keys`.
+fn deletion(device_keys: bool) -> &'static [&'static str] {
+    const ALL: [&str; 2] = [KEEP_SANCTION_ON_DEVICES_SQL, DELETE_MEMBER_SQL];
+    if device_keys {
+        &ALL
+    } else {
+        &ALL[1..]
+    }
+}
 const DELETE_ALIASES_SQL: &str =
     "DELETE FROM pubkey_aliases WHERE lower(old_pubkey) = ?1 OR lower(new_pubkey) = ?1";
 pub(crate) const SET_SUSPENDED_SQL: &str =
@@ -351,8 +369,18 @@ pub async fn handle_delete_user(mut req: Request, env: &Env) -> Result<Response>
         None
     };
 
-    // Remove the whitelist row (revokes all relay access).
-    let removed = changed(&db, DELETE_MEMBER_SQL, &[js_str(&target)]).await?;
+    // Remove the whitelist row (revokes all relay access). A sanction on it stays
+    // with the member's device keys, in the same transaction.
+    let Ok(device_keys) = crate::trust::has_device_keys(env).await else {
+        let reason = nostr_bbs_core::admin_standing::LOOKUP_FAILED_REASON;
+        return json_response(env, &json!({ "error": reason }), 503);
+    };
+    let bound = deletion(device_keys)
+        .iter()
+        .map(|sql| db.prepare(*sql).bind(&[js_str(&target)]))
+        .collect::<Result<Vec<_>>>()?;
+    let removed = db.batch(bound).await?;
+    let removed = removed.last().map_or(0, crate::zone_rotation::changes_of);
 
     // ADR-2040: record the departure after the removal has succeeded, as its
     // own write. Failure is logged inside and never undoes the removal.
@@ -498,6 +526,26 @@ pub async fn handle_delete_user(mut req: Request, env: &Env) -> Result<Response>
     json_response(env, &reply, 200)
 }
 
+/// The member whose suspension a request with this body lifts, if it does.
+fn suspension_lifted(body: &[u8]) -> Option<String> {
+    let body: SuspendBody = serde_json::from_slice(body).ok()?;
+    let lifts = matches!(
+        body.duration.as_deref().map(str::trim),
+        None | Some("" | "clear")
+    );
+    let member = body.pubkey.filter(|key| lifts && valid_pubkey(key))?;
+    Some(member.to_ascii_lowercase())
+}
+
+/// The member whose silence a request with this body lifts, if it does.
+fn silence_lifted(body: &[u8]) -> Option<String> {
+    let body: SilenceBody = serde_json::from_slice(body).ok()?;
+    let member = body
+        .pubkey
+        .filter(|key| !body.silenced && valid_pubkey(key))?;
+    Some(member.to_ascii_lowercase())
+}
+
 // ---------------------------------------------------------------------------
 // POST /api/admin/suspend
 // ---------------------------------------------------------------------------
@@ -510,11 +558,12 @@ pub async fn handle_suspend(mut req: Request, env: &Env) -> Result<Response> {
     let auth_header = req.headers().get("Authorization").ok().flatten();
     let body_bytes = req.bytes().await?;
 
-    let admin_pubkey = match auth::require_nip98_admin(
+    let admin_pubkey = match auth::require_nip98_active_admin_or_own(
         auth_header.as_deref(),
         &request_url,
         "POST",
         Some(&body_bytes),
+        suspension_lifted(&body_bytes).as_deref(),
         env,
     )
     .await
@@ -587,11 +636,12 @@ pub async fn handle_silence(mut req: Request, env: &Env) -> Result<Response> {
     let auth_header = req.headers().get("Authorization").ok().flatten();
     let body_bytes = req.bytes().await?;
 
-    let admin_pubkey = match auth::require_nip98_admin(
+    let admin_pubkey = match auth::require_nip98_active_admin_or_own(
         auth_header.as_deref(),
         &request_url,
         "POST",
         Some(&body_bytes),
+        silence_lifted(&body_bytes).as_deref(),
         env,
     )
     .await
@@ -655,7 +705,8 @@ pub async fn handle_notes_get(req: &Request, env: &Env, pubkey: &str) -> Result<
     let auth_header = req.headers().get("Authorization").ok().flatten();
 
     if let Err((body, status)) =
-        auth::require_nip98_admin(auth_header.as_deref(), &request_url, "GET", None, env).await
+        auth::require_nip98_active_admin(auth_header.as_deref(), &request_url, "GET", None, env)
+            .await
     {
         return json_response(env, &body, status);
     }
@@ -687,7 +738,7 @@ pub async fn handle_notes_set(mut req: Request, env: &Env) -> Result<Response> {
     let auth_header = req.headers().get("Authorization").ok().flatten();
     let body_bytes = req.bytes().await?;
 
-    let admin_pubkey = match auth::require_nip98_admin(
+    let admin_pubkey = match auth::require_nip98_active_admin(
         auth_header.as_deref(),
         &request_url,
         "POST",
@@ -1109,6 +1160,24 @@ mod tests {
     }
 
     #[test]
+    fn only_a_request_that_lifts_names_whom_it_lifts() {
+        let (low, up) = ("ab".repeat(32), "AB".repeat(32));
+        let body = |rest: &str| format!(r#"{{"pubkey":"{up}"{rest}}}"#).into_bytes();
+        for rest in ["", r#","duration":"""#, r#","duration":" clear ""#] {
+            assert_eq!(suspension_lifted(&body(rest)), Some(low.clone()), "{rest}");
+        }
+        for rest in [r#","duration":"1d""#, r#","duration":"x""#, ","] {
+            assert_eq!(suspension_lifted(&body(rest)), None, "{rest}");
+        }
+        for rest in ["", r#","silenced":false"#] {
+            assert_eq!(silence_lifted(&body(rest)), Some(low.clone()), "{rest}");
+        }
+        assert_eq!(silence_lifted(&body(r#","silenced":true"#)), None);
+        assert_eq!(suspension_lifted(br#"{"pubkey":"x"}"#), None);
+        assert_eq!(silence_lifted(b"{}"), None);
+    }
+
+    #[test]
     fn a_member_is_matched_whatever_the_spelling_and_a_stranger_changes_nothing() {
         let (low, up) = ("ab".repeat(32), "AB".repeat(32));
         let db = || {
@@ -1154,6 +1223,58 @@ mod tests {
         )
         .unwrap();
         assert_eq!(notes(&low), Some(Some("mine".into())));
+    }
+
+    /// Deleting a sanctioned member frees none of their device keys, and changes
+    /// nobody else.
+    #[test]
+    fn a_deleted_members_sanction_stays_with_their_device_keys() {
+        let up = "AB".repeat(32);
+        let low = up.to_lowercase();
+        for (until, silenced) in [(Some(900), 0), (None, 1), (Some(900), 1), (None, 0)] {
+            let c = rusqlite::Connection::open_in_memory().unwrap();
+            c.execute_batch(nostr_bbs_core::whitelist_sql::WHITELIST_CREATE_SQL)
+                .unwrap();
+            c.execute_batch(&format!(
+                "CREATE TABLE device_keys (device_pubkey TEXT, owner_pubkey TEXT, revoked INTEGER); \
+                 INSERT INTO device_keys VALUES ('d', '{low}', 0), ('lost', '{up}', 1), \
+                   ('longer', '{low}', 0), ('theirs', 'other', 0); \
+                 INSERT INTO whitelist (pubkey, cohorts, added_at, suspended_until, silenced) \
+                 VALUES ('d', '[]', 1, NULL, 0), ('lost', '[]', 1, NULL, 0), \
+                   ('longer', '[]', 1, 1000, 1), ('theirs', '[]', 1, NULL, 0), \
+                   ('other', '[]', 1, NULL, 0);"
+            ))
+            .unwrap();
+            c.execute(
+                "INSERT INTO whitelist (pubkey, cohorts, added_at, suspended_until, silenced) \
+                 VALUES (?1, '[]', 1, ?2, ?3)",
+                (&low, until, silenced),
+            )
+            .unwrap();
+            let run = |sql: &&str| c.execute(sql, [&low]).unwrap();
+            assert_eq!(deletion(true).iter().map(run).last(), Some(1));
+            let state = |key: &str| -> (Option<i64>, i64) {
+                let sql = "SELECT suspended_until, silenced FROM whitelist WHERE pubkey = ?1";
+                c.query_row(sql, [key], |row| Ok((row.get(0)?, row.get(1)?)))
+                    .unwrap()
+            };
+            assert_eq!(state("d"), (until, silenced));
+            assert_eq!(state("lost"), (until, silenced));
+            assert_eq!(state("longer"), (Some(1000), 1));
+            assert_eq!(state("theirs"), (None, 0));
+            assert_eq!(state("other"), (None, 0));
+        }
+    }
+
+    /// Without a table of device keys the deletion does not name it.
+    #[test]
+    fn a_member_is_deleted_without_device_keys() {
+        assert_eq!(deletion(false), [DELETE_MEMBER_SQL]);
+        let src = include_str!("user_admin.rs");
+        let handler = src.split_once("async fn handle_delete_user(").unwrap().1;
+        let handler = &handler[..handler.find("\n}\n").unwrap()];
+        assert!(handler.contains("deletion(device_keys)"));
+        assert!(!handler.contains("DELETE_MEMBER_SQL"));
     }
 
     #[test]

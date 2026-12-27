@@ -92,6 +92,8 @@ macro_rules! decision_row_names_event {
 }
 
 mod admin_events;
+#[cfg(test)]
+mod admin_route_tests;
 mod agent_disclosure;
 mod audit;
 mod auth;
@@ -984,7 +986,7 @@ async fn handle_profiles_backfill(mut req: Request, env: &Env) -> Result<Respons
         Some(&body_bytes)
     };
 
-    let _admin_pubkey = match auth::require_nip98_admin(
+    let _admin_pubkey = match auth::require_nip98_active_admin(
         auth_header.as_deref(),
         &request_url,
         "POST",

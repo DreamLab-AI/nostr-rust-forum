@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # Who the pod, search and auth workers let in, against LOCAL workers: that a pod
 # is torn down only by its owner or an admin, that every search route but the
-# status asks for an admin, and whom the auth worker serves a kanban case. Also
-# for whom the pod lists a folder and what it says about a file it serves.
+# status asks for an admin, whom the auth worker serves a kanban case, and that a
+# suspended or silenced admin writes nothing there, nor through a device key, there
+# or on the relay, and changes nothing of another's pod. Also for whom the pod lists
+# a folder and what it says about a file it serves.
 #
 # Runs each with `wrangler dev --local` (workerd and miniflare; local D1, R2 and
 # KV under a throwaway directory, no remote binding, no credentials) and
@@ -86,8 +88,9 @@ start() {
 pod="$root/crates/nostr-bbs-pod-worker"
 search="$root/crates/nostr-bbs-search-worker"
 auth="$root/crates/nostr-bbs-auth-worker"
+relay="$root/crates/nostr-bbs-relay-worker"
 if [ "${SKIP_BUILD:-0}" != "1" ]; then
-  for worker in "$pod" "$search" "$auth"; do
+  for worker in "$pod" "$search" "$auth" "$relay"; do
     log "building $(basename "$worker")"
     (cd "$worker" && worker-build --release)
   done
@@ -112,7 +115,7 @@ reader_pk="$(key READER)"
 cd "$pod"
 replay="CREATE TABLE IF NOT EXISTS nip98_replay (event_id TEXT PRIMARY KEY, expires_at INTEGER NOT NULL);"
 wrangle d1 execute nostr-bbs-auth --command "$replay"
-wrangle d1 execute nostr-bbs-relay --command "CREATE TABLE whitelist (pubkey TEXT PRIMARY KEY, is_admin INTEGER NOT NULL DEFAULT 0, cohorts TEXT NOT NULL DEFAULT '[]', expires_at INTEGER); \
+wrangle d1 execute nostr-bbs-relay --command "CREATE TABLE whitelist (pubkey TEXT PRIMARY KEY, is_admin INTEGER NOT NULL DEFAULT 0, cohorts TEXT NOT NULL DEFAULT '[]', expires_at INTEGER, suspended_until INTEGER, silenced INTEGER NOT NULL DEFAULT 0); \
   INSERT INTO whitelist (pubkey, is_admin) VALUES ('$admin_pk', 1), ('$owner_pk', 0), ('$other_pk', 0);"
 echo note >"$state/note.txt"
 for pk in "$owner_pk" "$other_pk"; do
@@ -186,6 +189,17 @@ export FORUM_ORIGIN="http://127.0.0.1:$((port + 1))"
 start /health --var "EXPECTED_ORIGIN:$FORUM_ORIGIN" --var "MEDIA_TICKET_KEY:$(openssl rand -hex 32)" \
   --var "$zones"
 log "running the pod tests"
+standing() { wrangle d1 execute nostr-bbs-relay --command "UPDATE whitelist SET $1 WHERE pubkey = '$admin_pk';"; }
+standing "suspended_until = 99999999999"
+GATES_REFUSAL="blocked: account suspended" run_test a_sanctioned_admin_changes_no_pod
+standing "suspended_until = 1, silenced = 1"
+GATES_REFUSAL="blocked: account silenced (read-only)" run_test a_sanctioned_admin_changes_no_pod
+standing "silenced = 0"
+wrangle d1 execute nostr-bbs-relay --command "ALTER TABLE whitelist RENAME COLUMN silenced TO was_silenced;"
+GATES_REFUSAL="error: the relay is busy and could not check membership; try again" \
+  run_test a_sanctioned_admin_changes_no_pod
+wrangle d1 execute nostr-bbs-relay --command "ALTER TABLE whitelist RENAME COLUMN was_silenced TO silenced;"
+GATES_REFUSAL="" run_test a_sanctioned_admin_changes_no_pod
 run_test a_pod_is_torn_down_by_its_owner_or_an_admin
 run_test a_folder_is_listed_for_its_owner_and_whom_it_names
 run_test a_pod_file_cannot_run_a_script_whatever_its_type
@@ -229,6 +243,8 @@ for migration in 0009_events 0004_event_tags 0002_governance 0005_governance_rec
   wrangle d1 execute nostr-bbs-relay --file "$root/crates/nostr-bbs-relay-worker/migrations/$migration.sql"
 done
 cat >"$state/cases.sql" <<SQL
+CREATE TABLE reports (report_event_id TEXT, reporter_pubkey TEXT, reported_event_id TEXT, reported_pubkey TEXT,
+  reason TEXT, reason_text TEXT, status TEXT, created_at INTEGER);
 INSERT INTO whitelist (pubkey, added_at, is_admin, cohorts) VALUES
   ('$admin_pk', 1, 1, '[]'), ('$owner_pk', 1, 0, '["a"]'),
   ('$reader_pk', 1, 0, '["a"]'), ('$other_pk', 1, 0, '[]');
@@ -248,4 +264,44 @@ start /health --config "$config"
 log "running the auth test"
 run_test a_kanban_case_is_served_to_admins_and_whoever_asked
 run_test the_auth_worker_reads_a_switch_without_quotes
+GATES_REFUSAL="" run_test a_sanctioned_admin_writes_nothing
+standing "suspended_until = 99999999999"
+GATES_REFUSAL="blocked: account suspended" run_test a_sanctioned_admin_writes_nothing
+standing "suspended_until = 1, silenced = 1"
+GATES_REFUSAL="blocked: account silenced (read-only)" run_test a_sanctioned_admin_writes_nothing
+standing "silenced = 0"
+wrangle d1 execute nostr-bbs-relay --command "ALTER TABLE whitelist RENAME COLUMN silenced TO was_silenced;"
+GATES_REFUSAL="error: the relay is busy and could not check membership; try again" \
+  run_test a_sanctioned_admin_writes_nothing
+stop
+rm "$config"
+
+# The auth worker and the relay in turn, on one database: an admin, their device key
+# and another admin.
+store="$state/links"
+relay_db="$(sed -n '/^database_name = "nostr-bbs-relay"/,/^database_id/s/^database_id = "\(.*\)"/\1/p' "$relay/wrangler.toml")"
+[ ${#relay_db} -eq 36 ] || { log "no database id in the relay's wrangler.toml"; exit 1; }
+config="$auth/wrangler.unquoted.toml"
+sed "/^database_name = \"nostr-bbs-relay\"/,/^database_id/s/^database_id = .*/database_id = \"$relay_db\"/" \
+  wrangler.toml >"$config"
+grep -qx "database_id = \"$relay_db\"" "$config" || { log "no RELAY_DB in $config"; exit 1; }
+links() { wrangle d1 execute nostr-bbs-relay --config "$config" "$@"; }
+wrangle d1 execute nostr-bbs-auth --config "$config" --command "$replay"
+links --file "$relay/migrations/0008_whitelist.sql"
+links --command "INSERT INTO whitelist (pubkey, added_at, is_admin, cohorts) VALUES ('$admin_pk', 1, 1, '[]'), ('$reader_pk', 1, 1, '[]');"
+# step <name> <the worker's directory> [wrangler arguments]
+step() {
+  local name="$1"
+  cd "$2"
+  shift 2
+  start /health --var DEVICE_KEYS_ENABLED:true "$@"
+  GATES_STEP="$name" run_test a_device_key_frees_nobody_of_a_suspension
+  stop
+}
+step register "$auth" --config "$config"
+# A key that was made both before the workers refused it.
+links --command "INSERT INTO whitelist (pubkey, added_at, is_admin, cohorts) VALUES ('$owner_pk', 1, 1, '[]');"
+step suspend "$relay" --var JEV_TRIAGE:0
+step revoke "$auth" --config "$config"
+step lift "$relay" --var JEV_TRIAGE:0
 log "passed"

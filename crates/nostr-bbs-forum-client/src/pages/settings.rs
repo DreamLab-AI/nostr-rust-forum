@@ -263,6 +263,7 @@ pub fn SettingsPage() -> impl IntoView {
                             pwa_busy.set(false);
                             proceed_to_install(pwa_show_manual);
                         }
+                        Err(crate::utils::bake::BakeError::Declined) => pwa_busy.set(false),
                         Err(e) => {
                             web_sys::console::error_1(
                                 &format!("[settings] bake failed: {e}").into(),
@@ -299,8 +300,10 @@ pub fn SettingsPage() -> impl IntoView {
             return;
         }
         wasm_bindgen_futures::spawn_local(async move {
-            match crate::utils::bake::unbake().await {
+            let me = auth.pubkey().get_untracked().unwrap_or_default();
+            match crate::utils::bake::forget_app_key(&me).await {
                 Ok(()) => pwa_baked.set(false),
+                Err(crate::utils::bake::BakeError::Declined) => {}
                 Err(e) => {
                     web_sys::console::error_1(&format!("[settings] unbake failed: {e}").into());
                     toasts.show(

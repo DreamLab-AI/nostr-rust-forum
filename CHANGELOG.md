@@ -7,20 +7,29 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 
 ## [Unreleased]
 
-- **Copy a post's text together with its link**, `nostr-bbs-forum-client`. On a touch screen, swiping right on a post still
-  copies its link. Swiping further, past a stretch where the card resists the finger, copies the post's text as a Markdown
-  quote with the link under it. With a mouse, hold the post's Link button until "Copy text and link" shows and let go; moving
-  off the button first copies nothing. Holding the space bar on the focused button does the same. Topic rows and the BBS are
-  unchanged.
-- **Every swipe on a post or topic row works, not only the first**, `nostr-bbs-forum-client`. After one swipe the card lost
-  its `touch-action`, so the browser took later sideways swipes on it for itself and cancelled them.
+- **Another account's stored key is removed from a device only after a question**, `nostr-bbs-client-core` (both clients). No
+  relay or schema change.
+  - Signing in with an extension, a passkey or a key, creating an account, a sign-in code and the installed app's own key all
+    ask first when this browser holds a key of another account: "Another account is stored on this device". The question names
+    nobody. It says that the key can be got back only with that account's recovery key or passkey. Cancel, the first choice,
+    changes nothing.
+  - An installed app's key that was stored without its account is matched to its account. One that cannot be matched counts as
+    another account's.
+  - The installed app asks before it opens as its own account in a browser where another account signed in last.
+  - Logging out leaves an installed app that belongs to another account as it is.
+  - A window whose account was replaced from another window drops that account's key when it logs out or loads again.
+- **A first profile is published only with a name**, `nostr-bbs-forum-client`. When the member has typed no name in this session
+  and their profile has none, nothing is published and the page asks for a name, with a link to Settings.
+- **Leaving a page early no longer stops the client**, both clients. A page's timer that fires after the page has been left
+  does nothing: on the login page within two and a half seconds of opening it, and on a note, the events list and two admin
+  lists within ten.
 - **The relay socket always belongs to the account on the page**, `nostr-bbs-client-core` (both clients) and the forum's
   `/connect` page. No relay or schema change.
   - Switching account signs the first account out, its stored zone keys settled as at any sign-out, and opens a fresh page
     for the second (`zone_crypto::sign_out::SignOut::switch_to`). No other sign-in replaces an account that is signed in.
-  - A sign-in over an account that is locked on the device signs that one out: its name, picture, alerts, notification list,
-    last place and installed-app key are removed. Its drafts, read marks, followed topics, mutes and zone keys stay under
-    its own key until it returns.
+  - A sign-in over an account that is locked on the device signs that one out: its name, picture, alerts, notification list
+    and last place are removed. Its drafts, read marks, followed topics, bookmarks, recent searches, mutes and zone keys stay
+    under its own key until it returns.
   - A stored name and picture belong to one account and are never shown, kept or published for another. A page writes to the
     stored session of its own account only, and logging out there ends no other account's session. Names stored by earlier
     versions are read again from the member's profile.
@@ -48,6 +57,72 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 - **Only a private message that arrives after the member asked the poker house is taken for its answer**,
   `nostr-bbs-client-core`.
 
+
+## [1.0.0-beta.29] — 2026-12-27
+
+`nostr-bbs-core`, `-config`, `-mesh` and `-rate-limit` are published at this version. `-core` and `-rate-limit` each gain a
+module, `admin_standing`, and none of the four changes or removes a public item. The four move together, to keep one version.
+
+**Before deploying**
+
+- Deploy the relay, auth and pod workers of this version together: they share the rule on an admin's standing.
+- Check that the relay's three lookup indexes exist (section 4 of
+  `docs/runbooks/applying-pending-relay-schema-changes.md`).
+
+**Changes**
+
+- **`candle-core` and `candle-nn` 0.11.1, and `zip` 9.10.1**, `nostr-bbs-sealed-search`. Existing search indexes and the
+  published model file stay valid (`docs/runbooks/sealed-search-incremental.md`). Building the index builder needs Rust 1.94;
+  everything that ships builds with 1.89.
+- **`stratum-node-core` and `stratum-animation` 0.1.0-alpha.31**.
+- **`solid-pod-rs` 0.5.0-alpha.30**, still a caret requirement.
+- **What a suspended or silenced admin cannot do**, `nostr-bbs-relay-worker`, `nostr-bbs-auth-worker`, `nostr-bbs-core`,
+  `nostr-bbs-rate-limit`. No schema change.
+  - On the relay, their requests to change these are refused, as their events are: who is a member or an admin, groups,
+    suspending and silencing, notes, zone keys, topics, and what is shown.
+  - The one exception: when no other admin is in good standing, an admin can lift their own suspension or silence. The admins
+    of `ADMIN_PUBKEYS` count as admins here. So a relay always has an admin who can act.
+  - These admin routes of `nostr-bbs-auth-worker` follow the same rule when they write: admins, members, moderation,
+    registrations, groups, welcome, web of trust, governance and epoch keys. On a route that is open to others too, such an
+    admin has only the rights everyone has. Lifting a state is done on the relay.
+  - A key registered as a device key cannot be made an admin. One that is both answers for its owner, whether or not
+    `DEVICE_KEYS_ENABLED` is on, `ADMIN_PUBKEYS` included.
+  - A device key answers for its owner's suspension, silence, ban or mute after it is revoked too, and keeps a suspension or
+    silence when its owner is deleted. Revoking stays open to a sanctioned member, for a lost device. A device key cannot
+    register device keys.
+  - The rule is in `nostr-bbs-core` (`admin_standing`), and what it reads in `nostr-bbs-rate-limit` (`admin_standing`).
+  - When the relay cannot look up a suspension, a silence or the owner of a device key, it refuses with "try again", as it does
+    for a ban. The admin routes then answer `503`.
+- **The same rule for the pod worker, and for what is read about members**, `nostr-bbs-pod-worker`,
+  `nostr-bbs-relay-worker`, `nostr-bbs-auth-worker`, `nostr-bbs-core`, `nostr-bbs-rate-limit`. No schema change.
+  - A suspended or silenced admin sets no pod's storage limit, provisions or tears down no pod of another's, settles no
+    payment reservations and deletes no file of another's in a zone. Their own pod stays theirs.
+  - Notes on a member, the audit log, moderation actions, the lists of reports and registrations are read by an admin in
+    good standing.
+  - An admin's device key needs an owner who is a member, or an admin of `ADMIN_PUBKEYS`: without one it is no admin in
+    good standing, and is refused as a suspended admin is.
+  - An admin entry that is not a key in lower-case hex signs in nowhere and is not counted as an admin in good standing.
+    If the only other admin has lost their key, the operator lists a new key in `ADMIN_PUBKEYS`.
+  - When it cannot be looked up whether somebody is an admin, the answer is `503`, to try again.
+  - In a pod's zone media, a revoked device key answers for its owner's suspension, and a device key that cannot be looked
+    up is `503`.
+- **Kanban: nobody decides on their own request with a device key**, revoked or not, `nostr-bbs-relay-worker`.
+- **A member who has just been given a group is not told that a board is unknown**, `nostr-bbs-relay-worker`. Before that
+  refusal the relay reads the member's groups again, once. Groups that cannot be read are "try again".
+- **What names something the relay cannot place is its author's**, `nostr-bbs-relay-worker`. No schema change.
+  - A reaction or comment on something this relay no longer holds is shown only to its writer, and so is one the relay cannot
+    place for another reason. Admins do not see it. They still read every report.
+  - So once a private message is deleted, what was said about it is shown only to whoever said it.
+  - The lookups for one answer are ordered and bounded.
+  - A card on a board that is not stored, or that its author may not read, is refused as "referenced event unknown", as a
+    comment on that board is. So is an agent intent, approval request or calendar event about one. When the author may read
+    the board, a wrong zone tag is refused as before.
+- **Copy a post's text together with its link**, `nostr-bbs-forum-client`. On a touch screen, swiping right on a post still
+  copies its link. Swiping further, past a stretch where the card resists the finger, copies the post's text as a Markdown
+  quote with the link under it. With a mouse, hold the post's Link button until "Copy text and link" shows and let go; moving
+  off the button first copies nothing. Holding the space bar on the focused button does the same. Topic rows and the BBS are
+  unchanged.
+- **A post or topic row can be swiped any number of times**, `nostr-bbs-forum-client`.
 
 ## [1.0.0-beta.28] — 2026-12-27
 

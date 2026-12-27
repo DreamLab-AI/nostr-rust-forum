@@ -207,7 +207,7 @@ pub(super) struct PrivkeyPlan {
 /// The storage plan for a key saved under `persistence`, given the
 /// remember-me flag.
 ///
-/// [`KeyPersistence::RememberFlag`] writes one area and empties the other, so
+/// [`KeyPersistence::RememberFlag`], or the member's choice, writes one area and empties the other, so
 /// a stale copy never lingers. [`KeyPersistence::MemoryOnly`] writes nothing
 /// whatever the flag, and removes only stored copies of a *different* key:
 /// session restore installs whatever key is stored under the stored
@@ -217,11 +217,11 @@ pub(super) struct PrivkeyPlan {
 pub(super) fn privkey_plan(persistence: KeyPersistence, remember: bool) -> PrivkeyPlan {
     use SlotAction::{Remove, RemoveIfOtherKey, Write};
     match (persistence, remember) {
-        (KeyPersistence::RememberFlag, true) => PrivkeyPlan {
+        (KeyPersistence::RememberFlag, true) | (KeyPersistence::Choose(true), _) => PrivkeyPlan {
             local: Write,
             session: Remove,
         },
-        (KeyPersistence::RememberFlag, false) => PrivkeyPlan {
+        (KeyPersistence::RememberFlag, false) | (KeyPersistence::Choose(false), _) => PrivkeyPlan {
             local: Remove,
             session: Write,
         },
@@ -236,13 +236,7 @@ pub(super) fn privkey_plan(persistence: KeyPersistence, remember: bool) -> Privk
 /// secret key of `pubkey` (case-insensitive). Undecodable or invalid input
 /// counts as another key.
 pub(super) fn is_other_key(stored_hex: &str, pubkey: &str) -> bool {
-    let Ok(bytes) = hex::decode(stored_hex).map(zeroize::Zeroizing::new) else {
-        return true;
-    };
-    let Ok(arr) = <[u8; 32]>::try_from(bytes.as_slice()).map(zeroize::Zeroizing::new) else {
-        return true;
-    };
-    nostr_bbs_core::keys::pubkey_hex(&arr).map_or(true, |pk| !pk.eq_ignore_ascii_case(pubkey))
+    account_of(stored_hex).is_none_or(|pk| !pk.eq_ignore_ascii_case(pubkey))
 }
 
 /// The keypair a restored local-key session may install: only when `secret`
@@ -341,6 +335,9 @@ pub(super) fn judge_stored_keys(
 /// See `SESSION_PRIVKEY_KEY` for the audit note: passkey-derived keys MUST
 /// NOT be persisted via this path; they re-derive from PRF on every login.
 pub(super) fn save_privkey_session(hex: &str, pubkey: &str, persistence: KeyPersistence) {
+    if let KeyPersistence::Choose(remember) = persistence {
+        set_remember_me(remember);
+    }
     let plan = privkey_plan(persistence, remember_me());
     for (area, action) in [(Area::Local, plan.local), (Area::Session, plan.session)] {
         match action {
@@ -367,9 +364,37 @@ fn stored_privkeys() -> [Option<zeroize::Zeroizing<String>>; 2] {
 }
 
 /// The stored private key hex: localStorage's, else this window's.
+#[cfg(test)]
 pub(super) fn read_privkey_session() -> Option<String> {
     let [kept, window] = stored_privkeys();
     kept.or(window).map(|hex| hex.to_string())
+}
+
+/// The account of each private key stored here ([`stored_privkeys`]), `None`
+/// where the stored value is no key.
+pub(super) fn stored_key_accounts() -> Vec<Option<String>> {
+    stored_privkeys()
+        .into_iter()
+        .flatten()
+        .map(|hex| account_of(&hex))
+        .collect()
+}
+
+fn account_of(secret_hex: &str) -> Option<String> {
+    let bytes = zeroize::Zeroizing::new(hex::decode(secret_hex).ok()?);
+    let secret = zeroize::Zeroizing::new(<[u8; 32]>::try_from(bytes.as_slice()).ok()?);
+    nostr_bbs_core::keys::pubkey_hex(&secret).ok()
+}
+
+/// Remove the key in this window's own storage unless it is `account`'s. The
+/// window outlives an account that another window signs out or replaces.
+pub(super) fn drop_window_key_unless(account: Option<&str>) {
+    let window = Area::Session
+        .get(SESSION_PRIVKEY_KEY)
+        .map(zeroize::Zeroizing::new);
+    if window.is_some_and(|key| account.is_none_or(|account| is_other_key(&key, account))) {
+        Area::Session.remove(SESSION_PRIVKEY_KEY);
+    }
 }
 
 /// Clear privkey from both storage areas. Called on explicit logout.
@@ -439,9 +464,14 @@ impl AuthStore {
         let Some(stored) = stored_session() else {
             // Nothing stored, or nothing readable.
             remove_session();
+            drop_window_key_unless(None);
             self.state.update(|s| s.is_ready = true);
             return;
         };
+        if !stored.is_local_key {
+            // A local-key session judges the stored keys itself, below.
+            drop_window_key_unless(stored.public_key.as_deref());
+        }
         if stored.is_passkey {
             if let Some(ref pubkey) = stored.public_key {
                 self.state.set(AuthState {
@@ -565,9 +595,8 @@ impl AuthStore {
                         return;
                     }
                     StoredKey::Refuse => {
-                        web_sys::console::warn_1(
-                            &"[auth] stored key does not match the stored session; signed out"
-                                .into(),
+                        crate::utils::host::warn(
+                            "[auth] stored key does not match the stored session; signed out",
                         );
                         clear_privkey_session();
                         remove_session();
@@ -578,8 +607,8 @@ impl AuthStore {
                         return;
                     }
                     StoredKey::DropWindowKey => {
-                        web_sys::console::warn_1(
-                            &"[auth] this window's key is another account's; dropped it".into(),
+                        crate::utils::host::warn(
+                            "[auth] this window's key is another account's; dropped it",
                         );
                         Area::Session.remove(SESSION_PRIVKEY_KEY);
                     }

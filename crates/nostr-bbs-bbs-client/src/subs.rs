@@ -799,7 +799,7 @@ fn SubsDrawer(panel: SubsPanel) -> impl IntoView {
                 return_to.try_set_value(active_html_element());
                 nostr_bbs_client_core::utils::set_timeout_once(
                     move || {
-                        if let Some(b) = close_btn.get_untracked() {
+                        if let Some(b) = close_btn.try_get_untracked().flatten() {
                             let _ = b.focus();
                         }
                     },

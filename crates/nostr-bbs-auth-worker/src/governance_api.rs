@@ -22,7 +22,9 @@ use serde_json::json;
 use wasm_bindgen::JsValue;
 use worker::{Env, Response, Result};
 
-use crate::admin::{canonical_url, now_secs, require_admin, require_authed};
+use crate::admin::{
+    canonical_url, now_secs, require_active_admin, require_admin, require_authed, try_later,
+};
 use crate::http::{error_json, json_response};
 
 /// Governance tables (agent_registry, broker_cases, broker_decisions,
@@ -472,10 +474,11 @@ pub async fn handle_register_agent(
     origin: &str,
 ) -> Result<Response> {
     let url = canonical_url(origin, "/api/governance/agents/register");
-    let admin_pk = match require_admin(auth_header, &url, "POST", Some(body_bytes), env).await {
-        Ok(pk) => pk,
-        Err((body, status)) => return json_response(env, &body, status),
-    };
+    let admin_pk =
+        match require_active_admin(auth_header, &url, "POST", Some(body_bytes), env).await {
+            Ok(pk) => pk,
+            Err((body, status)) => return json_response(env, &body, status),
+        };
 
     let body: RegisterAgentBody = match serde_json::from_slice(body_bytes) {
         Ok(b) => b,
@@ -567,10 +570,11 @@ pub async fn handle_provision_agent(
     origin: &str,
 ) -> Result<Response> {
     let url = canonical_url(origin, "/api/governance/agents/provision");
-    let admin_pk = match require_admin(auth_header, &url, "POST", Some(body_bytes), env).await {
-        Ok(pk) => pk,
-        Err((body, status)) => return json_response(env, &body, status),
-    };
+    let admin_pk =
+        match require_active_admin(auth_header, &url, "POST", Some(body_bytes), env).await {
+            Ok(pk) => pk,
+            Err((body, status)) => return json_response(env, &body, status),
+        };
 
     let body: ProvisionAgentBody = match serde_json::from_slice(body_bytes) {
         Ok(b) => b,
@@ -631,7 +635,7 @@ pub async fn handle_revoke_agent(
 ) -> Result<Response> {
     let url = canonical_url(origin, "/api/governance/agents/revoke");
     if let Err((body, status)) =
-        require_admin(auth_header, &url, "POST", Some(body_bytes), env).await
+        require_active_admin(auth_header, &url, "POST", Some(body_bytes), env).await
     {
         return json_response(env, &body, status);
     }
@@ -696,7 +700,7 @@ pub async fn handle_assign_case_prefix(
 ) -> Result<Response> {
     let url = canonical_url(origin, "/api/governance/agents/case-prefix");
     if let Err((body, status)) =
-        require_admin(auth_header, &url, "POST", Some(body_bytes), env).await
+        require_active_admin(auth_header, &url, "POST", Some(body_bytes), env).await
     {
         return json_response(env, &body, status);
     }
@@ -811,7 +815,10 @@ pub async fn handle_list_cases(
         Ok(caller) => caller,
         Err((body, status)) => return json_response(env, &body, status),
     };
-    let is_admin = crate::admin::is_admin(&caller, env).await;
+    let is_admin = match crate::admin::is_admin(&caller, env).await {
+        Ok(is_admin) => is_admin,
+        Err(_) => return try_later(env),
+    };
 
     let db = relay_db(env)?;
     let state_filter = query
@@ -850,7 +857,10 @@ pub async fn handle_get_case(
         Ok(caller) => caller,
         Err((body, status)) => return json_response(env, &body, status),
     };
-    let is_admin = crate::admin::is_admin(&caller, env).await;
+    let is_admin = match crate::admin::is_admin(&caller, env).await {
+        Ok(is_admin) => is_admin,
+        Err(_) => return try_later(env),
+    };
 
     let db = relay_db(env)?;
     let case = db
@@ -888,7 +898,10 @@ pub async fn handle_list_decisions(
         Ok(caller) => caller,
         Err((body, status)) => return json_response(env, &body, status),
     };
-    let is_admin = crate::admin::is_admin(&caller, env).await;
+    let is_admin = match crate::admin::is_admin(&caller, env).await {
+        Ok(is_admin) => is_admin,
+        Err(_) => return try_later(env),
+    };
 
     let q = parse_decisions_query(query);
     let db = relay_db(env)?;
@@ -928,10 +941,11 @@ pub async fn handle_grant_role(
     origin: &str,
 ) -> Result<Response> {
     let url = canonical_url(origin, "/api/governance/roles/grant");
-    let admin_pk = match require_admin(auth_header, &url, "POST", Some(body_bytes), env).await {
-        Ok(pk) => pk,
-        Err((body, status)) => return json_response(env, &body, status),
-    };
+    let admin_pk =
+        match require_active_admin(auth_header, &url, "POST", Some(body_bytes), env).await {
+            Ok(pk) => pk,
+            Err((body, status)) => return json_response(env, &body, status),
+        };
 
     let body: GrantRoleBody = match serde_json::from_slice(body_bytes) {
         Ok(b) => b,
@@ -998,7 +1012,7 @@ pub async fn handle_revoke_role(
 ) -> Result<Response> {
     let url = canonical_url(origin, "/api/governance/roles/revoke");
     if let Err((body, status)) =
-        require_admin(auth_header, &url, "POST", Some(body_bytes), env).await
+        require_active_admin(auth_header, &url, "POST", Some(body_bytes), env).await
     {
         return json_response(env, &body, status);
     }
@@ -1109,10 +1123,11 @@ mod tests {
             ),
         ] {
             let body = body(src, name).split_whitespace().collect::<Vec<_>>().join(" ");
-            let asks = "let is_admin = crate::admin::is_admin(&caller, env).await;";
+            let asks = "let is_admin = match crate::admin::is_admin(&caller, env).await { \
+                        Ok(is_admin) => is_admin, Err(_) => return try_later(env), };";
             assert!(body.contains(asks), "{name}");
             assert!(body.contains(rule), "{name}");
-            assert_eq!(body.matches(" is_admin").count(), 2, "{name}");
+            assert_eq!(body.matches(" is_admin").count(), 3, "{name}");
             assert!(body.contains("let caller = match require_authed("), "{name}");
         }
     }
@@ -1508,8 +1523,11 @@ pub async fn handle_receipt_application(
         .await?;
 
     let caller_pubkey_lc = caller_pubkey.to_ascii_lowercase();
+    let Ok(is_admin) = crate::admin::is_active_admin(&caller_pubkey, env).await else {
+        return try_later(env);
+    };
     let caller = ApplicationCaller {
-        is_admin: crate::admin::is_admin(&caller_pubkey, env).await,
+        is_admin,
         is_registered_agent: is_registered_agent(env, &caller_pubkey)
             .await
             .unwrap_or(false),

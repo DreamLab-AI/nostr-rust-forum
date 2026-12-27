@@ -106,11 +106,20 @@ pub async fn judge(
             Err(_) => return unavailable(),
         };
         if nostr_bbs_core::switches::DEVICE_KEYS_ENABLED.is_on(vars) {
-            if let Some(owner) = device_owner_of(db, pk).await {
-                device_owner_row = match whitelist_row(db, &owner).await {
-                    Ok(r) => Some(r),
-                    Err(_) => return unavailable(),
+            let Ok(link) = device_link_of(db, pk).await else {
+                return unavailable();
+            };
+            if let Some((owner, revoked)) = link {
+                let Ok(row) = whitelist_row(db, &owner).await else {
+                    return unavailable();
                 };
+                // A revoked key reads for nobody but itself, and answers for its
+                // owner still.
+                if !revoked {
+                    device_owner_row = Some(row);
+                } else if row.is_some_and(|row| !row.is_unsuspended(req.now)) {
+                    return no("Forbidden", 403, None);
+                }
             }
         }
         req.requester_row = requester_row.as_ref();
@@ -214,24 +223,38 @@ async fn whitelist_row(db: &impl Sql, pubkey: &str) -> worker::Result<Option<Whi
     }))
 }
 
-/// The owner of a registered, unrevoked device key (relay `device_keys`), as
-/// the relay's `device_owner`. A missing table or query error reads as "not a
-/// device", which then needs the key's own whitelist row (fail-safe).
-async fn device_owner_of(db: &impl Sql, pubkey: &str) -> Option<String> {
+/// Whose device key `pubkey` is and whether it is revoked (relay `device_keys`), as
+/// the relay's `device_link`: without the table no key is one, and any other failure
+/// is no answer.
+async fn device_link_of(db: &impl Sql, pubkey: &str) -> worker::Result<Option<(String, bool)>> {
     #[derive(serde::Deserialize)]
-    struct OwnerRow {
+    struct Link {
         owner_pubkey: String,
+        revoked: f64,
     }
-    let rows = db.rows::<OwnerRow>((
-        "SELECT owner_pubkey FROM device_keys WHERE device_pubkey = ?1 AND revoked = 0 LIMIT 1",
+    #[derive(serde::Deserialize)]
+    struct Table {}
+    let links = db.rows::<Link>((
+        "SELECT owner_pubkey, revoked FROM device_keys WHERE device_pubkey = ?1 LIMIT 1",
         vec![pubkey.into()],
     ));
-    rows.await
-        .ok()?
-        .into_iter()
-        .next()
-        .map(|r| r.owner_pubkey)
-        .filter(|o| o.len() == 64 && o.bytes().all(|b| b.is_ascii_hexdigit()))
+    match links.await {
+        Ok(links) => Ok(links
+            .into_iter()
+            .next()
+            .map(|l| (l.owner_pubkey, l.revoked != 0.0))),
+        Err(e) => {
+            let tables = db.rows::<Table>((
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'device_keys'",
+                vec![],
+            ));
+            if tables.await?.is_empty() {
+                Ok(None)
+            } else {
+                Err(e)
+            }
+        }
+    }
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -538,5 +561,37 @@ mod tests {
         db.script("DROP TABLE whitelist");
         let answer = put(&db, BOOK, BOOK_TYPE, &epub());
         assert_eq!(answer.unwrap_err().status, 503);
+    }
+
+    /// A device key answers for its owner after it is revoked too, though it no longer
+    /// reads for them. A lookup that fails is no "not a device key".
+    #[test]
+    fn a_device_key_answers_for_its_owner() {
+        let on = [("DEVICE_KEYS_ENABLED", "true")];
+        let member =
+            format!("INSERT INTO whitelist VALUES ('{DEVICE}', '[\"m\"]', 0, NULL, NULL);");
+        let revoked = "UPDATE device_keys SET revoked = 1;";
+        let owner = |until: u64| {
+            format!("UPDATE whitelist SET suspended_until = {until} WHERE pubkey = '{MEMBER}';")
+        };
+        let suspended = owner(NOW + 1);
+        for (change, want) in [
+            // A member itself, it reads as one, but for its owner's suspension.
+            (format!("{member}{revoked}"), 200),
+            (format!("{member}{revoked}{suspended}"), 403),
+            (format!("{member}{suspended}"), 403),
+            (format!("{member}{revoked}{}", owner(NOW)), 200),
+            // On a relay that never had one, no key is a device key.
+            (format!("{member}DROP TABLE device_keys;"), 200),
+            (
+                format!("{member}ALTER TABLE device_keys RENAME COLUMN revoked TO other;"),
+                503,
+            ),
+        ] {
+            let db = db();
+            db.script(&change);
+            let got = ask(&db, &on, (Method::Get, DEVICE), BOOK, BOOK_TYPE, &[]);
+            assert_eq!(got.map_or_else(|no| no.status, |_| 200), want, "{change}");
+        }
     }
 }

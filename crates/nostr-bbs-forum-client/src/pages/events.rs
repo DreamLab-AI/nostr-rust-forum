@@ -691,7 +691,7 @@ fn BirthdayList() -> impl IntoView {
         // Timeout fallback
         crate::utils::set_timeout_once(
             move || {
-                if loading_sig.get_untracked() {
+                if loading_sig.try_get_untracked() == Some(true) {
                     loading_sig.set(false);
                 }
             },

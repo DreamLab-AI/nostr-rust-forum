@@ -154,9 +154,12 @@ pub fn NoteViewPage() -> impl IntoView {
         let not_found_timeout = not_found;
         set_timeout_once(
             move || {
-                if loading_timeout.get_untracked() {
+                if loading_timeout.try_get_untracked() == Some(true) {
                     loading_timeout.set(false);
-                    if note_timeout.get_untracked().is_none() {
+                    if note_timeout
+                        .try_get_untracked()
+                        .is_some_and(|n| n.is_none())
+                    {
                         not_found_timeout.set(true);
                     }
                 }

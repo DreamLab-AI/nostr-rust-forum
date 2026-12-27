@@ -695,7 +695,7 @@ fn a_page_costs_a_few_statements_whatever_it_names() {
 }
 
 /// However much an answer names, it runs no more than [`MAX_PAGE_LOOKUPS`]
-/// statements; what is left is for its author and admins.
+/// statements; what is left is for its author.
 #[test]
 fn an_answer_runs_a_bounded_number_of_lookups() {
     let db = Sqlite::new();
@@ -726,6 +726,183 @@ fn an_answer_runs_a_bounded_number_of_lookups() {
         sizes.len() > 1 && sizes.iter().all(|n| *n <= BATCH_BYTES + 1),
         "{sizes:?}"
     );
+}
+
+/// Comments that name very much, by one author or spread over many events, are
+/// left out before anybody else's, and which are left out does not change.
+#[test]
+fn who_names_much_waits_behind_who_names_little() {
+    let me = "a".repeat(64);
+    let db = Sqlite::new();
+    db.c.execute_batch("BEGIN").unwrap();
+    let zone: &[&str] = &["zone", "zone2"];
+    // Articles that each name eight boards nobody has, by very long names.
+    let mut greedy = Vec::new();
+    for i in 0..320 {
+        let mut comment = event(1111, &[]);
+        comment.pubkey = "greedy".into();
+        for j in 0..8 {
+            let boards: Vec<String> = (0..8)
+                .map(|k| format!("30301:{me}:{:05}{}", i * 64 + j * 8 + k, "0".repeat(900)))
+                .collect();
+            let tags: Vec<[&str; 2]> = boards.iter().map(|b| ["a", b.as_str()]).collect();
+            let tags: Vec<&[&str]> = tags.iter().map(|t| t.as_slice()).collect();
+            let id = format!("0-article-{i}-{j}");
+            db.put(&id, "greedy", 30023, &tags);
+            comment.tags.push(vec!["e".into(), id]);
+        }
+        greedy.push(comment);
+    }
+    // Ordinary ones, the longest way round: a comment on a comment on a card,
+    // whose board's name sorts last; and one that names eight cards.
+    let mut names = Vec::new();
+    for i in 0..8 {
+        let (board, d) = (format!("30301:{me}:zz{i}"), format!("zz{i}"));
+        db.put(&format!("zz-board{i}"), &me, 30301, &[&["d", &d], zone]);
+        let card = format!("zz-card{i}");
+        db.put(&card, &me, 30302, &[&["d", &card], &["a", &board], zone]);
+        db.put(&format!("zz-comment{i}"), "member", 1111, &[&["e", &card]]);
+        db.post(&format!("zz-post{i}"), "zz-chan");
+        names.push([card, format!("zz-comment{i}"), format!("zz-post{i}")]);
+    }
+    db.c.execute_batch("COMMIT").unwrap();
+    let by = |author: &str, targets: &[&String]| {
+        let mut comment = event(1111, &[]);
+        comment.pubkey = author.into();
+        comment.tags = targets
+            .iter()
+            .map(|t| vec!["e".into(), t.to_string()])
+            .collect();
+        comment
+    };
+    let mut ordinary: Vec<NostrEvent> = names
+        .iter()
+        .flatten()
+        .map(|name| by("member", &[name]))
+        .collect();
+    let cards: Vec<&String> = names.iter().map(|n| &n[0]).collect();
+    ordinary.push(by("another", &cards));
+
+    let first = [ordinary.clone(), greedy.clone()].concat();
+    let last = [greedy.clone(), ordinary.clone()].concat();
+    let mut left_out = Vec::new();
+    for page in [&first, &last, &last] {
+        db.statements.set(0);
+        let got = page_of(&db, page);
+        assert!(db.statements.get() <= MAX_PAGE_LOOKUPS);
+        for comment in &ordinary {
+            for target in reference_targets(comment) {
+                let alone = db.one_by_one(&target, 1);
+                assert!(alone.is_ok(), "{target}");
+                assert_eq!(got.places[&target], alone, "{target}");
+            }
+        }
+        assert_eq!(got.zones.get("zz-chan"), Some(&None));
+        let mut out: Vec<String> = got
+            .places
+            .into_iter()
+            .filter(|p| p.1 == Err(Unavailable))
+            .map(|p| p.0)
+            .collect();
+        out.sort();
+        left_out.push(out);
+    }
+    assert!(!left_out[0].is_empty(), "the page is not too large to load");
+    assert_eq!(left_out[1], left_out[2]);
+}
+
+/// The turn of an event is what its author has asked for up to it.
+#[test]
+fn an_authors_events_share_one_turn() {
+    // One comment each, and one author with many small ones.
+    let mut events = vec![("many", 10); 5];
+    events.extend([("one", 10), ("two", 25), ("three", 1_000)]);
+    let order = fair_order(&events);
+    assert_eq!(order, [0, 5, 1, 6, 2, 3, 4, 7]);
+}
+
+/// Channels are looked up in the same order: one comment on a post keeps its
+/// place whatever another names.
+#[test]
+fn the_zones_of_channels_are_shared_out_too() {
+    let db = Sqlite::new();
+    db.c.execute_batch("BEGIN").unwrap();
+    let mut page = Vec::new();
+    // A statement by id and one for its zone for every thousand: more than there are.
+    for i in 0..(MAX_PAGE_LOOKUPS / 2 + 2) * BATCH_IDS / 8 {
+        let mut comment = event(1111, &[]);
+        comment.pubkey = "greedy".into();
+        for j in i * 8..i * 8 + 8 {
+            db.post(&format!("post{j}"), &format!("chan{j}"));
+            comment.tags.push(vec!["e".into(), format!("post{j}")]);
+        }
+        page.push(comment);
+    }
+    db.post("zz", "zz-chan");
+    db.c.execute_batch("COMMIT").unwrap();
+    page.push(reaction("zz"));
+    let got = page_of(&db, &page);
+    assert_eq!(got.zones.get("zz-chan"), Some(&None));
+    assert!(
+        got.zones.len() < page.len() * 8 - 8,
+        "the page is not too large"
+    );
+    assert!(db.statements.get() <= MAX_PAGE_LOOKUPS);
+}
+
+/// A private message that is gone leaves nothing to say whom it was for, so
+/// what was said of it is its author's: not the admin's, and not a stranger's.
+#[test]
+fn what_was_said_of_a_deleted_private_message_stays_private() {
+    let zones = ZoneConfig::from_json("[]");
+    let viewer = |key: &str, admin: bool| super::super::nip_handlers::ViewerContext {
+        session_pubkey: Some(key.into()),
+        access_pubkey: Some(key.into()),
+        is_admin: admin,
+        viewer_cohorts: vec![],
+        viewer_is_admin: admin,
+        recipient_keys: vec![],
+    };
+    for kind in [4, 13, 14, 1059] {
+        let db = Sqlite::new();
+        db.put("dm", "sender", kind, &[&["p", "recipient"]]);
+        db.put("on-dm", "recipient", 1111, &[&["e", "dm"]]);
+        let readers = |target: &str| {
+            let mut comment = reaction(target);
+            comment.pubkey = "recipient".into();
+            let page = page_of(&db, std::slice::from_ref(&comment));
+            let scope = block_on(page.scope(&comment, &zones));
+            let people = [
+                ("sender", false),
+                ("recipient", false),
+                ("admin", true),
+                ("other", false),
+            ];
+            people.map(|(who, admin)| {
+                let ctx = viewer(who, admin);
+                let read = super::super::nip_handlers::reference_read_decision(
+                    &scope,
+                    &zones,
+                    &ctx,
+                    who == "recipient",
+                );
+                !matches!(read, super::super::nip_handlers::ReadDecision::Withhold)
+            })
+        };
+        for target in ["dm", "on-dm"] {
+            let [_, recipient, admin, other] = readers(target);
+            assert!(recipient && !admin && !other, "{kind}, there: {target}");
+        }
+        db.c.execute("DELETE FROM events WHERE id = 'dm'", [])
+            .unwrap();
+        for target in ["dm", "on-dm"] {
+            assert_eq!(
+                readers(target),
+                [false, true, false, false],
+                "{kind}, gone: {target}"
+            );
+        }
+    }
 }
 
 /// Someone outside the zone gets one answer, the same to the letter, about
@@ -822,7 +999,8 @@ fn a_refusal_does_not_say_whether_a_hidden_thing_exists() {
         .find("let scope = self.resolve_reference_scope(&event")
         .unwrap()..];
     let position = |text: &str| handler.find(text).unwrap();
-    let asked = position("if let Some(reason) = reference_unseen(&scope, is_admin, can_read) {");
+    let asked = position("match judged_by_groups(self, &principal, judge).await {");
+    assert!(position("reference_unseen(&scope, is_admin, ") < asked);
     assert!(asked < position("self.reference_pinned_zones(&event"));
     assert!(asked < position("trust::has_zone_write_access("));
 }

@@ -573,48 +573,68 @@ pub async fn get_trust_level(pubkey: &str, env: &Env) -> TrustLevel {
 // Suspension check helper
 // ---------------------------------------------------------------------------
 
-/// The sanctions on a member's row.
-pub(crate) const SUSPENSION_SQL: &str =
-    "SELECT suspended_until, silenced FROM whitelist WHERE pubkey = ?1";
+pub(crate) use nostr_bbs_core::admin_standing::LookupFailed;
+#[cfg(test)]
+pub(crate) use nostr_bbs_core::admin_standing::{SuspensionRow, SUSPENSION_SQL};
+use nostr_bbs_rate_limit::admin_standing;
+pub(crate) use nostr_bbs_rate_limit::admin_standing::DeviceLink;
 
-/// The row [`SUSPENSION_SQL`] reads.
-#[derive(Deserialize)]
-pub(crate) struct SuspensionRow {
-    pub suspended_until: Option<f64>,
-    pub silenced: i32,
-}
+/// The binding of this worker's own database.
+const DB: &str = "DB";
 
-impl SuspensionRow {
-    /// `(suspended, silenced)` at `now`.
-    pub(crate) fn standing(&self, now: u64) -> (bool, bool) {
-        let suspended = self.suspended_until.is_some_and(|until| until as u64 > now);
-        (suspended, self.silenced != 0)
-    }
-}
-
-/// Check if a pubkey is currently suspended or silenced.
-///
-/// Returns `(suspended, silenced)`:
+/// Whether a member is `(suspended, silenced)`:
 /// - `suspended`: the relay should reject all events from this pubkey.
 /// - `silenced`: the relay should reject write events but allow reads.
 ///
 /// The write path holds both to an event's author and its sender
 /// (`relay_do::sanctions`).
-pub async fn check_suspension(pubkey: &str, env: &Env) -> (bool, bool) {
-    let db = match env.d1("DB") {
-        Ok(db) => db,
-        Err(_) => return (false, false),
-    };
+pub(crate) async fn check_suspension(
+    pubkey: &str,
+    env: &Env,
+) -> Result<(bool, bool), LookupFailed> {
+    admin_standing::check_suspension(pubkey, env, DB).await
+}
 
-    let now = auth::js_now_secs();
-    let stmt = db.prepare(SUSPENSION_SQL);
-    match stmt.bind(&[JsValue::from_str(pubkey)]) {
-        Ok(s) => match s.first::<SuspensionRow>(None).await {
-            Ok(Some(row)) => row.standing(now),
-            _ => (false, false),
-        },
-        Err(_) => (false, false),
-    }
+/// Whose device key `pubkey` is or, once revoked, was (ADR-099).
+pub(crate) async fn device_link(
+    pubkey: &str,
+    env: &Env,
+) -> Result<Option<DeviceLink>, LookupFailed> {
+    admin_standing::device_link(pubkey, env, DB).await
+}
+
+/// [`device_link`], where this deployment honours device keys.
+pub(crate) async fn device_link_if_enabled(
+    pubkey: &str,
+    env: &Env,
+) -> Result<Option<DeviceLink>, LookupFailed> {
+    admin_standing::device_link_if_enabled(pubkey, env, DB).await
+}
+
+/// Whether any device key was ever registered.
+pub(crate) async fn has_device_keys(env: &Env) -> Result<bool, LookupFailed> {
+    admin_standing::has_device_keys(env, DB).await
+}
+
+/// Whether `pubkey` is a member, or an admin of the configuration.
+pub(crate) async fn is_member(pubkey: &str, env: &Env) -> Result<bool, LookupFailed> {
+    admin_standing::is_member(pubkey, env, DB).await
+}
+
+/// Why `pubkey` cannot be made an admin, if it cannot.
+pub(crate) async fn admin_grant_refusal(pubkey: &str, env: &Env) -> Option<&'static str> {
+    admin_standing::admin_grant_refusal(pubkey, env, DB).await
+}
+
+/// Why a request of `admin`'s, who is known to be one, is refused, if it is.
+/// `lifts`: the member whose suspension or silence it lifts, if it does only
+/// that.
+pub(crate) async fn admin_refusal(
+    admin: &str,
+    lifts: Option<&str>,
+    env: &Env,
+) -> Option<&'static str> {
+    admin_standing::admin_refusal(admin, lifts, env, DB).await
 }
 
 // ---------------------------------------------------------------------------
@@ -689,13 +709,13 @@ async fn channel_zone_row(channel_id: &str, env: &Env) -> Result<Option<String>,
 
 /// Fetch a pubkey's cohort list and admin flag from the whitelist.
 ///
-/// Returns `(cohorts, is_admin)`. A missing row or DB error yields
-/// `(vec![], false)` — i.e. a non-member with no admin privilege.
-async fn whitelist_cohorts(pubkey: &str, env: &Env) -> (Vec<String>, bool) {
-    let db = match env.d1("DB") {
-        Ok(db) => db,
-        Err(_) => return (Vec::new(), false),
-    };
+/// Returns `(cohorts, is_admin)`. A missing row yields `(vec![], false)` — i.e. a
+/// non-member with no admin privilege.
+pub(crate) async fn read_cohorts(
+    pubkey: &str,
+    env: &Env,
+) -> Result<(Vec<String>, bool), LookupFailed> {
+    let db = env.d1("DB").map_err(|_| LookupFailed)?;
 
     #[derive(Deserialize)]
     struct Row {
@@ -704,16 +724,15 @@ async fn whitelist_cohorts(pubkey: &str, env: &Env) -> (Vec<String>, bool) {
     }
 
     let stmt = db.prepare("SELECT cohorts, is_admin FROM whitelist WHERE pubkey = ?1");
-    match stmt.bind(&[JsValue::from_str(pubkey)]) {
-        Ok(s) => match s.first::<Row>(None).await {
-            Ok(Some(row)) => {
-                let cohorts: Vec<String> = serde_json::from_str(&row.cohorts).unwrap_or_default();
-                (cohorts, row.is_admin.unwrap_or(0) == 1)
-            }
-            _ => (Vec::new(), false),
-        },
-        Err(_) => (Vec::new(), false),
-    }
+    let stmt = stmt.bind(&[JsValue::from_str(pubkey)]);
+    let row = stmt.map_err(|_| LookupFailed)?.first::<Row>(None).await;
+    Ok(match row.map_err(|_| LookupFailed)? {
+        Some(row) => {
+            let cohorts: Vec<String> = serde_json::from_str(&row.cohorts).unwrap_or_default();
+            (cohorts, row.is_admin.unwrap_or(0) == 1)
+        }
+        None => (Vec::new(), false),
+    })
 }
 
 /// Resolve a pubkey's cohort tags and admin flag from the whitelist.
@@ -722,7 +741,7 @@ async fn whitelist_cohorts(pubkey: &str, env: &Env) -> (Vec<String>, bool) {
 /// tier projector (Phase C) which needs the viewer's cohorts to decide
 /// full / free-busy / omit. A missing row or DB error yields `(vec![], false)`.
 pub async fn get_viewer_cohorts(pubkey: &str, env: &Env) -> (Vec<String>, bool) {
-    whitelist_cohorts(pubkey, env).await
+    read_cohorts(pubkey, env).await.unwrap_or_default()
 }
 
 // The READ counterpart (`has_zone_access`) was removed in ADR-2018: read
@@ -737,7 +756,7 @@ pub async fn get_viewer_cohorts(pubkey: &str, env: &Env) -> (Vec<String>, bool) 
 /// write-cohort set denies all non-admins. Unknown zones deny.
 pub async fn has_zone_write_access(pubkey: &str, zone: &str, env: &Env) -> bool {
     let zones = ZoneConfig::load(env);
-    let (cohorts, is_admin) = whitelist_cohorts(pubkey, env).await;
+    let (cohorts, is_admin) = get_viewer_cohorts(pubkey, env).await;
     if is_admin {
         return true;
     }

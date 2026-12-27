@@ -11,6 +11,17 @@ All notable changes to `nostr-bbs-core` are recorded here. Format follows
   Tags a field speaks for are written once, from the field, and keep their extra values when they still say the same. All
   others are carried over unchanged, in order. With `tags` empty the event is as before. `check_before_pending_move` and
   `check_before_move` return such an input. `CardInput` is now `PartialEq`.
+- New `KanbanCard::expires_at`: when the relay stops keeping the card, if its author said so.
+
+## [1.0.0-beta.29] — 2026-12-27
+
+Moves in lockstep with `nostr-bbs-config`, `nostr-bbs-mesh` and `nostr-bbs-rate-limit`.
+
+- `solid-pod-rs` 0.5.0-alpha.27 to 0.5.0-alpha.30 (caret requirement, optional, feature `did`).
+- New module `admin_standing`: whether an admin who is suspended or silenced may change something, for a worker's admin
+  routes. `admin_refusal` gives the answer, over what the caller reads through the `Admins` trait. `grant_refusal`
+  says whether a key can be made an admin: a device key cannot. `Admins::is_member` says whether a device key still has an
+  owner to answer for it, and `OWNER_GONE` is the refusal without one.
 
 ## [1.0.0-beta.28] — 2026-12-27
 

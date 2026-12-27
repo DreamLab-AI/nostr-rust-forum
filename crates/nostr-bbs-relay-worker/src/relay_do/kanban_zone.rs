@@ -21,8 +21,10 @@ use nostr_bbs_core::{
     ZONE_TAG,
 };
 
-use super::nip_handlers::ViewerContext;
+use super::membership::{judged_by_groups, Groups};
+use super::nip_handlers::{reference_unseen, RefScope, ViewerContext};
 use super::read_cache::TtlCache;
+use super::reference_lookup::{Limit, RefZone, ZoneRule};
 use super::NostrRelayDO;
 use crate::zone_config::ZoneConfig;
 
@@ -92,17 +94,27 @@ fn names_no_zone(event: &NostrEvent) -> bool {
 /// The zone whose write access `event` needs (`None`: no zone), or why it is
 /// refused whatever access its author has.
 ///
-/// A card must carry its stored board's zone, admins' cards included: clients
-/// show no other. A board must carry the zone it is stored with, except an
-/// admin's own. With no board stored, the event's own tag is all there is. A
-/// zone tag that names no zone is refused, whoever signs.
+/// A card's board must be stored, and be there for its author
+/// ([`reference_unseen`], first, so that nothing else is said of it). The card
+/// must carry that board's zone, admins' cards included: clients show no other.
+/// A board must carry the zone it is stored with, except an admin's own; a new
+/// one is judged by its own tag. A zone tag that names no zone is refused,
+/// whoever signs.
 pub(crate) fn write_zone(
     event: &NostrEvent,
     board: &StoredBoard,
     is_admin: bool,
+    can_read: impl Fn(&str) -> bool,
 ) -> Result<Option<String>, &'static str> {
     if names_no_zone(event) {
         return Err(EMPTY_ZONE_REFUSAL);
+    }
+    if event.kind != KIND_KANBAN_BOARD && *board != StoredBoard::Unknown {
+        let seen = |limit: &Limit| limit.zone().is_some_and(&can_read);
+        let scope = scope_of_boards(std::slice::from_ref(board));
+        if let Some(reason) = reference_unseen(&scope, is_admin, seen) {
+            return Err(reason);
+        }
     }
     let own = read_zone_tag(event);
     match board {
@@ -295,16 +307,50 @@ pub(crate) fn quote_readers(event: &NostrEvent, boards: &[StoredBoard]) -> Reade
     Readers::Zones(zones)
 }
 
+/// Where the boards an event names are, as for what a comment names: one that is
+/// not stored, or is for others only, makes it unknown.
+fn scope_of_boards(boards: &[StoredBoard]) -> RefScope {
+    if boards.contains(&StoredBoard::Unknown) {
+        return RefScope::Unavailable;
+    }
+    let mut limits: Vec<Limit> = Vec::new();
+    for board in boards {
+        match board {
+            StoredBoard::Zone(None) => {}
+            StoredBoard::Zone(Some(zone)) => limits.push(
+                RefZone {
+                    zone: zone.clone(),
+                    rule: ZoneRule::Quote,
+                }
+                .into(),
+            ),
+            StoredBoard::Unknown | StoredBoard::Absent | StoredBoard::Hidden => {
+                return RefScope::Unknown
+            }
+        }
+    }
+    if limits.is_empty() {
+        RefScope::Unscoped
+    } else {
+        RefScope::Within(limits)
+    }
+}
+
 /// Why an intent, approval request or calendar event about a board is refused:
-/// its zone tag must be the zone of each stored board it names.
-pub(crate) fn quote_refusal(event: &NostrEvent, boards: &[StoredBoard]) -> Option<&'static str> {
+/// a board it names is not there for its author ([`reference_unseen`], first, so
+/// that nothing else is said of it), or its zone tag is not each board's zone.
+pub(crate) fn quote_refusal(
+    event: &NostrEvent,
+    boards: &[StoredBoard],
+    is_admin: bool,
+    can_read: impl Fn(&str) -> bool,
+) -> Option<&'static str> {
     let own = read_zone_tag(event);
-    boards.iter().find_map(|board| match board {
-        StoredBoard::Unknown => Some(BOARD_LOOKUP_REFUSAL),
-        StoredBoard::Zone(zone) if zone.as_deref() != own => Some(QUOTE_ZONE_REFUSAL),
-        StoredBoard::Hidden => Some(QUOTE_ZONE_REFUSAL),
-        StoredBoard::Zone(_) | StoredBoard::Absent => None,
-    })
+    let seen = |limit: &Limit| limit.zone().is_some_and(&can_read);
+    let elsewhere =
+        |board: &StoredBoard| matches!(board, StoredBoard::Zone(zone) if zone.as_deref() != own);
+    reference_unseen(&scope_of_boards(boards), is_admin, seen)
+        .or_else(|| boards.iter().any(elsewhere).then_some(QUOTE_ZONE_REFUSAL))
 }
 
 /// Whether [`quote_refusal`] is asked of `event` before it is stored. A decision
@@ -362,12 +408,13 @@ impl<S: KanbanStore> Boards<'_, S> {
         &self,
         event: &NostrEvent,
         is_admin: bool,
+        can_read: impl Fn(&str) -> bool,
     ) -> Result<Option<String>, &'static str> {
         let board = match board_of(event) {
             Some((pubkey, d)) => self.stored(&pubkey, &d).await,
             None => StoredBoard::Absent,
         };
-        write_zone(event, &board, is_admin)
+        write_zone(event, &board, is_admin, can_read)
     }
 
     /// The board a kanban event is read by, remembered. A board event is read
@@ -442,7 +489,12 @@ impl<S: KanbanStore> Boards<'_, S> {
 
     /// Why an event that quotes a card is refused before it is stored
     /// ([`quote_refusal`]), its boards read afresh.
-    async fn quote_refusal(&self, event: &NostrEvent) -> Option<&'static str> {
+    async fn quote_refusal(
+        &self,
+        event: &NostrEvent,
+        is_admin: bool,
+        can_read: impl Fn(&str) -> bool,
+    ) -> Option<&'static str> {
         let named = quoted(event)?;
         if named.len() > MAX_QUOTED {
             return Some(QUOTE_ZONE_REFUSAL);
@@ -451,7 +503,7 @@ impl<S: KanbanStore> Boards<'_, S> {
         for (kind, pubkey, d) in &named {
             boards.push(self.quoted(*kind, pubkey, d).await);
         }
-        quote_refusal(event, &boards)
+        quote_refusal(event, &boards, is_admin, can_read)
     }
 
     /// [`board_of_request`] of the stored request `id`, remembered.
@@ -561,9 +613,17 @@ impl NostrRelayDO {
     pub(crate) async fn kanban_write_zone(
         &self,
         event: &NostrEvent,
+        principal: &str,
         is_admin: bool,
     ) -> Result<Option<String>, &'static str> {
-        self.boards().write_zone(event, is_admin).await
+        let zones = ZoneConfig::load(&self.env);
+        let boards = self.boards();
+        let judge = async |(cohorts, _): &Groups| {
+            let can_read = |zone: &str| zones.can_read(zone, cohorts, false);
+            boards.write_zone(event, is_admin, can_read).await
+        };
+        let (zone, _) = judged_by_groups(self, principal, judge).await?;
+        Ok(zone)
     }
 
     /// Who may read a kanban event.
@@ -593,16 +653,22 @@ impl NostrRelayDO {
         if !is_quote_checked_on_write(event) {
             return None;
         }
-        if let Some(reason) = self.boards().quote_refusal(event).await {
-            return Some(reason);
-        }
         quoted(event)?;
+        let zones = ZoneConfig::load(&self.env);
+        let boards = self.boards();
+        let judge = async |(cohorts, _): &Groups| {
+            let can_read = |zone: &str| zones.can_read(zone, cohorts, false);
+            let refusal = boards.quote_refusal(event, is_admin, can_read);
+            refusal.await.map_or(Ok(()), Err)
+        };
+        let (cohorts, _) = match judged_by_groups(self, principal, judge).await {
+            Ok(((), groups)) => groups,
+            Err(reason) => return Some(reason),
+        };
         let zone = read_zone_tag(event)?;
         if is_admin {
             return None;
         }
-        let (cohorts, _) = self.cached_viewer_cohorts(principal).await;
-        let zones = ZoneConfig::load(&self.env);
         (!may_quote(event.kind, zone, &cohorts, &zones)).then_some("blocked: zone access denied")
     }
 }
@@ -612,6 +678,7 @@ mod tests {
     use super::super::kanban_gate::{
         SELECT_BOARD_SQL, SELECT_CARD_BY_ADDRESS_SQL, SELECT_REQUEST_SQL,
     };
+    use super::super::nip_handlers::{REFERENCE_LOOKUP_REFUSAL, REFERENCE_UNKNOWN_REFUSAL};
     use super::*;
     use nostr_bbs_core::KIND_KANBAN_CARD;
     use rusqlite::{params, Connection, OptionalExtension};
@@ -721,6 +788,15 @@ mod tests {
         StoredBoard::from_lookup(&Ok(found))
     }
 
+    /// For an author who may read every zone.
+    fn write_zone(
+        event: &NostrEvent,
+        board: &StoredBoard,
+        is_admin: bool,
+    ) -> Result<Option<String>, &'static str> {
+        super::write_zone(event, board, is_admin, |_| true)
+    }
+
     #[test]
     fn a_card_needs_write_access_to_its_boards_zone() {
         let stored = [board(Some("family"))];
@@ -756,12 +832,32 @@ mod tests {
     }
 
     #[test]
-    fn a_card_of_a_board_not_stored_is_judged_by_its_own_tag() {
-        for zone in [None, Some("family")] {
+    fn a_card_on_a_board_its_author_cannot_see_is_refused_as_on_none() {
+        let unknown = Err(REFERENCE_UNKNOWN_REFUSAL);
+        let family = [board(Some("family"))];
+        for zone in [None, Some("family"), Some("public")] {
             let c = card(zone);
-            let expected = zone.map(str::to_string);
-            assert_eq!(write_zone(&c, &lookup(&[], &c), false), Ok(expected));
+            // Not stored: for everyone, admins included.
+            for is_admin in [false, true] {
+                assert_eq!(write_zone(&c, &lookup(&[], &c), is_admin), unknown);
+            }
+            // In a zone the author cannot read.
+            let hidden = super::write_zone(&c, &lookup(&family, &c), false, |_| false);
+            assert_eq!(hidden, unknown, "{zone:?}");
         }
+        // An admin sees every board, and is told of its zone.
+        let c = card(None);
+        let admin = super::write_zone(&c, &lookup(&family, &c), true, |_| false);
+        assert_eq!(admin, Err(CARD_ZONE_REFUSAL));
+        // One that names no board clients could show it on.
+        let mut lost = card(Some("family"));
+        lost.tags.retain(|t| t[0] != "a");
+        assert_eq!(board_of(&lost), None);
+        assert_eq!(write_zone(&lost, &StoredBoard::Absent, false), unknown);
+        // A new board is no card.
+        let b = board(Some("family"));
+        let new = super::write_zone(&b, &StoredBoard::Absent, false, |_| false);
+        assert_eq!(new, Ok(Some("family".into())));
     }
 
     #[test]
@@ -875,7 +971,7 @@ mod tests {
     fn the_handlers_ask_these_rules() {
         let handler = include_str!("nip_handlers.rs");
         let asked = handler
-            .find("self.kanban_write_zone(&event, is_admin)")
+            .find("self.kanban_write_zone(&event, &principal, is_admin)")
             .unwrap();
         assert!(asked < handler.find("self.save_event(").unwrap());
         let gate = handler
@@ -906,7 +1002,7 @@ mod tests {
         for lines in [
             // The refusal is sent and ends the write; write access is asked of
             // the board's zone; without it the write ends.
-            "let zone = match self.kanban_write_zone(&event, is_admin).await { Ok(zone) => zone, \
+            "let zone = match self.kanban_write_zone(&event, &principal, is_admin).await { Ok(zone) => zone, \
              Err(reason) => { Self::send_ok(ws, &event.id, false, reason); return; } }; \
              let has_write = match zone.as_deref() { Some(z) if !is_admin => { \
              trust::has_zone_write_access(&principal, z, &self.env).await } _ => is_admin, }; \
@@ -930,10 +1026,14 @@ mod tests {
              self.kanban_card_event(pubkey, d).await }",
             "async fn request(&self, id: &str) -> Result<Option<NostrEvent>, ()> { \
              self.kanban_request_event(id).await }",
-            "{ self.boards().write_zone(event, is_admin).await }",
+            "boards.write_zone(event, is_admin, can_read).await }; \
+             let (zone, _) = judged_by_groups(self, principal, judge).await?; Ok(zone)",
             "{ self.boards().readers(event).await }",
             "{ self.boards().quote_readers(event).await }",
-            "if let Some(reason) = self.boards().quote_refusal(event).await { return Some(reason); }",
+            "let refusal = boards.quote_refusal(event, is_admin, can_read); \
+             refusal.await.map_or(Ok(()), Err) }; \
+             let (cohorts, _) = match judged_by_groups(self, principal, judge).await { \
+             Ok(((), groups)) => groups, Err(reason) => return Some(reason), };",
         ] {
             assert!(own.contains(lines), "{lines}");
         }
@@ -1326,10 +1426,10 @@ mod tests {
         }
         // A write asks afresh, and is told to try again.
         store.failing.replace(vec![KIND_KANBAN_BOARD]);
-        let writes = ready(store.at(0).write_zone(&card(None), false));
+        let writes = ready(store.at(0).write_zone(&card(None), false, |_| true));
         assert_eq!(writes, Err(BOARD_LOOKUP_REFUSAL));
-        let refused = ready(store.at(0).quote_refusal(&intent(None)));
-        assert_eq!(refused, Some(BOARD_LOOKUP_REFUSAL));
+        let refused = ready(store.at(0).quote_refusal(&intent(None), false, |_| true));
+        assert_eq!(refused, Some(REFERENCE_LOOKUP_REFUSAL));
         assert_eq!(ready(store.at(5).readers(&card(None))), Readers::AuthorOnly);
     }
 
@@ -1785,16 +1885,25 @@ mod tests {
         let store = Stored::new(&[]);
         let boards = store.at(0);
         assert_eq!(ready(boards.quote_readers(&e)), Some(Readers::AuthorOnly));
-        assert_eq!(ready(boards.quote_refusal(&e)), Some(QUOTE_ZONE_REFUSAL));
+        assert_eq!(
+            ready(boards.quote_refusal(&e, false, |_| true)),
+            Some(QUOTE_ZONE_REFUSAL)
+        );
         assert_eq!(store.asked.get(), 0);
         e.tags.pop();
-        assert_eq!(ready(boards.quote_refusal(&e)), None);
+        assert_eq!(
+            ready(boards.quote_refusal(&e, false, |_| true)),
+            Some(REFERENCE_UNKNOWN_REFUSAL)
+        );
         assert_eq!(store.asked.get(), 8);
     }
 
     #[test]
     fn what_quotes_a_card_must_carry_its_boards_zone() {
         let family = [StoredBoard::Zone(Some("family".into()))];
+        let quote_refusal = |e: &NostrEvent, boards: &[StoredBoard]| {
+            super::quote_refusal(e, boards, false, |_| true)
+        };
         for make in [intent, result_request] {
             assert!(is_quote_checked_on_write(&make(None)));
             assert_eq!(quote_refusal(&make(Some("family")), &family), None);
@@ -1803,9 +1912,29 @@ mod tests {
             }
             assert_eq!(
                 quote_refusal(&make(Some("family")), &[StoredBoard::Unknown]),
-                Some(BOARD_LOOKUP_REFUSAL)
+                Some(REFERENCE_LOOKUP_REFUSAL)
             );
-            assert_eq!(quote_refusal(&make(None), &[StoredBoard::Absent]), None);
+            // Not stored, for others only, or in a zone the author cannot read:
+            // one answer, whatever the event's own tag.
+            for tag in [None, Some("family"), Some("public")] {
+                let e = make(tag);
+                let unknown = Some(REFERENCE_UNKNOWN_REFUSAL);
+                assert_eq!(quote_refusal(&e, &[StoredBoard::Absent]), unknown);
+                assert_eq!(quote_refusal(&e, &[StoredBoard::Hidden]), unknown);
+                let outside = super::quote_refusal(&e, &family, false, |_| false);
+                assert_eq!(outside, unknown);
+                // One of several is enough, and a readable one tells nothing.
+                let both = [StoredBoard::Zone(None), StoredBoard::Absent];
+                assert_eq!(quote_refusal(&e, &both), unknown);
+            }
+            // An admin is told of a board in any zone, and not of an absent one.
+            let admin =
+                |boards: &[StoredBoard]| super::quote_refusal(&make(None), boards, true, |_| false);
+            assert_eq!(admin(&family), Some(QUOTE_ZONE_REFUSAL));
+            assert_eq!(
+                admin(&[StoredBoard::Absent]),
+                Some(REFERENCE_UNKNOWN_REFUSAL)
+            );
         }
         assert!(is_quote_checked_on_write(&event(
             31923,

@@ -24,7 +24,7 @@ use serde::Deserialize;
 use serde_json::json;
 use worker::{Env, Response, Result};
 
-use crate::admin::{canonical_url, is_admin, now_secs, require_authed};
+use crate::admin::{canonical_url, is_active_admin, is_admin, now_secs, require_authed, try_later};
 use crate::http::{error_json, json_response};
 
 // ---------------------------------------------------------------------------
@@ -275,7 +275,10 @@ pub async fn handle_create(
 
     let settings = load_settings(env).await;
     let member = load_member(&pubkey, env).await;
-    let caller_is_admin = is_admin(&pubkey, env).await;
+    let caller_is_admin = match is_active_admin(&pubkey, env).await {
+        Ok(caller_is_admin) => caller_is_admin,
+        Err(_) => return try_later(env),
+    };
 
     // Zone binding: admin-only to mint, and the zone must exist in ZONE_CONFIG.
     // A plain member invite (`zone_id: None`) keeps the member-can-mint path.
@@ -598,8 +601,10 @@ pub async fn handle_receipts(
         Ok(pk) => pk,
         Err((body, status)) => return json_response(env, &body, status),
     };
-    if !is_admin(&issuer, env).await {
-        return error_json(env, "Admin required", 403);
+    match is_admin(&issuer, env).await {
+        Ok(true) => {}
+        Ok(false) => return error_json(env, "Admin required", 403),
+        Err(_) => return try_later(env),
     }
     let rows = env
         .d1("DB")?
@@ -741,7 +746,10 @@ pub async fn handle_revoke(
         None => return error_json(env, "Invite not found", 404),
     };
 
-    let caller_is_admin = is_admin(&caller, env).await;
+    let caller_is_admin = match is_active_admin(&caller, env).await {
+        Ok(caller_is_admin) => caller_is_admin,
+        Err(_) => return try_later(env),
+    };
     if row.issued_by != caller && !caller_is_admin {
         return error_json(env, "Not authorised to revoke this invite", 403);
     }

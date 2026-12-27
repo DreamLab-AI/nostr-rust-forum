@@ -399,15 +399,14 @@ pub fn teardown_on_logout() {
 /// subscription is picked up and the relay does not sweep an active device.
 /// A silent no-op unless this device is already subscribed.
 pub async fn refresh_if_due(signer: Rc<dyn Signer>, brand: String) {
-    if !active_on_device() {
+    // The alerts are those of the account the browser holds, which is not this
+    // page's when another window has signed somebody else in.
+    if !active_on_device() || !crate::auth::may_store_for(signer.public_key()) {
         return;
     }
     if permission() != Permission::Granted {
         // Revoked in browser settings.
         set_active(false);
-        return;
-    }
-    if !crate::auth::may_store_for(signer.public_key()) {
         return;
     }
     let last = Area::Local
@@ -501,6 +500,19 @@ mod tests {
             !should_show_local(true, Permission::Granted, true),
             "server push already alerts this device"
         );
+    }
+
+    #[test]
+    fn a_page_whose_account_was_replaced_does_not_renew_the_alerts() {
+        let signer = crate::zone_crypto::inbox_key::inbox_signer(&"07".repeat(32)).unwrap();
+        crate::auth::store_session_for_tests(&"ab".repeat(32));
+        Area::Local.set_json(ACTIVE_KEY, "1");
+        let renewal = std::pin::pin!(refresh_if_due(Rc::new(signer), String::new()));
+        // It ends before it looks at the browser's permission, which a native
+        // build has not.
+        assert_eq!(futures_util::FutureExt::now_or_never(renewal), Some(()));
+        assert!(active_on_device());
+        assert_eq!(Area::Local.get(REFRESHED_KEY), None);
     }
 
     #[test]

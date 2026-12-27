@@ -248,14 +248,20 @@ jobs:
       - name: Install the stated versions
         run: |
           rustup toolchain install 1.89.0 --profile minimal --target wasm32-unknown-unknown
-          rustup toolchain install 1.85.0 --profile minimal
+          rustup toolchain install 1.85.0 1.94.0 --profile minimal
           sudo apt-get update && sudo apt-get install -y libc6-dev-i386
 
       - name: Rust 1.89, the workspace
-        run: cargo +1.89.0 check --workspace --all-features --locked
+        run: cargo +1.89.0 check --workspace --exclude nostr-bbs-sealed-search --exclude nostr-bbs-search-build --exclude nostr-bbs-sealed-search-worker --all-features --locked
 
       - name: Rust 1.89, WebAssembly targets
-        run: cargo +1.89.0 check --workspace --exclude nostr-bbs-preview-fetcher --target wasm32-unknown-unknown --locked
+        run: cargo +1.89.0 check --workspace --exclude nostr-bbs-preview-fetcher --exclude nostr-bbs-search-build --target wasm32-unknown-unknown --locked
+
+      # The search model library (`candle-core` 0.11.1) needs 1.94 on x86-64. The
+      # clients take `nostr-bbs-sealed-search` without it, and the browser worker
+      # is `wasm32`, so 1.89 covers both.
+      - name: Rust 1.94, native builds with the search model
+        run: cargo +1.94.0 check -p nostr-bbs-sealed-search -p nostr-bbs-search-build -p nostr-bbs-sealed-search-worker --all-features --locked
 
       - name: Rust 1.85, the crates that state it
         run: cargo +1.85.0 check -p nostr-bbs-ascii -p nostr-bbs-poker -p nostr-bbs-emoji-gen --all-features --locked

@@ -9,8 +9,7 @@
 //! statement for each kind of lookup at each step, [`MAX_PAGE_LOOKUPS`] at most.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeSet, HashMap, HashSet};
-use std::hash::Hash;
+use std::collections::{HashMap, HashSet};
 
 use nostr_bbs_core::coordinate::{parse_coordinate, Coordinate};
 use nostr_bbs_core::{is_kanban_kind, read_venue_tag, read_zone_tag, NostrEvent};
@@ -36,9 +35,9 @@ pub(crate) const BATCH_IDS: usize = 1000;
 /// The most text one statement is given (D1 takes 2 MB).
 const BATCH_BYTES: usize = 500_000;
 
-/// The most statements one answer may run to place what its events name. What is
-/// not placed by then is as if its lookup had failed: shown to its author and
-/// admins only.
+/// The most statements one answer may run to place what its events name. They
+/// go to what asks for least first ([`fair_order`]). What is not placed by then
+/// is as if its lookup had failed: shown to its author only.
 pub(crate) const MAX_PAGE_LOOKUPS: usize = 50;
 
 /// How many of those are kept for the zones of channels.
@@ -256,7 +255,8 @@ pub(crate) enum Place {
     Channel(String),
     /// A zone, or among those a protected event is for.
     Within(Limit),
-    /// For its author and admins only: a card outside its board's zone, say.
+    /// For its author and admins only: a card outside its board's zone, say. What
+    /// is said of it is for whoever said it.
     Hidden,
 }
 
@@ -658,76 +658,72 @@ async fn ask<D: ReferenceDb, T: serde::de::DeserializeOwned>(
     Err(())
 }
 
-/// What one kind of lookup has loaded for a page, and what it was asked for and
-/// has not. `Err`: could not be looked up.
-struct Shelved<K> {
-    loaded: HashMap<K, Result<Vec<NostrEvent>, ()>>,
-    asked: RefCell<BTreeSet<K>>,
-    /// Asked for something not loaded since this was last taken.
-    missed: Cell<bool>,
+/// One thing a page looks up.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum Key {
+    Id(String),
+    /// The envelopes of an encrypted original.
+    Envelopes(String),
+    /// By kind, author and `d`.
+    Address(u64, String, String),
+    /// By kind and author.
+    List(u64, String),
 }
 
-impl<K> Default for Shelved<K> {
-    fn default() -> Self {
-        Self {
-            loaded: HashMap::new(),
-            asked: RefCell::default(),
-            missed: Cell::new(false),
+/// The statement for each kind of [`Key`], by [`Key::table`].
+const TABLES: [&str; 4] = [
+    TARGETS_BY_IDS_SQL,
+    SEALED_TARGETS_SQL,
+    TARGETS_BY_ADDRESS_SQL,
+    TARGETS_BY_AUTHOR_SQL,
+];
+
+impl Key {
+    fn table(&self) -> usize {
+        match self {
+            Self::Id(_) => 0,
+            Self::Envelopes(_) => 1,
+            Self::Address(..) => 2,
+            Self::List(..) => 3,
         }
     }
-}
 
-impl<K: Ord + Hash + Clone + serde::Serialize> Shelved<K> {
-    /// What is stored for `key`. Not loaded yet: `Err`, and it will be.
-    fn get(&self, key: K) -> Result<Vec<NostrEvent>, ()> {
-        if let Some(found) = self.loaded.get(&key) {
-            return found.clone();
+    /// Itself in the statement's list. Text and numbers always serialise.
+    fn json(&self) -> String {
+        match self {
+            Self::Id(id) | Self::Envelopes(id) => serde_json::to_string(id),
+            Self::Address(kind, author, d) => serde_json::to_string(&(kind, author, d)),
+            Self::List(kind, author) => serde_json::to_string(&(kind, author)),
         }
-        self.missed.set(true);
-        self.asked.borrow_mut().insert(key);
-        Err(())
+        .unwrap_or_default()
     }
 
-    /// Load what was asked for. `original` is what a row says it answers.
-    async fn load<D: ReferenceDb>(
-        &mut self,
-        db: &D,
-        sql: &'static str,
-        left: &mut usize,
-        original: impl Fn(usize, &K) -> String,
-    ) {
-        let asked = std::mem::take(self.asked.get_mut());
-        for (keys, list) in batches(asked.into_iter().collect()) {
-            let rows = ask::<D, TargetRow>(db, sql, &list, left).await;
-            let mut found = rows.map(|rows| {
-                let mut found: HashMap<String, Vec<NostrEvent>> = HashMap::new();
-                for (of, event) in rows.into_iter().filter_map(TargetRow::into_target) {
-                    found.entry(of).or_default().push(event);
-                }
-                found
-            });
-            for (at, key) in keys.into_iter().enumerate() {
-                let events = match &mut found {
-                    Ok(found) => Ok(found.remove(&original(at, &key)).unwrap_or_default()),
-                    Err(()) => Err(()),
-                };
-                self.loaded.insert(key, events);
-            }
+    /// What a row that answers it says it answers: it, or its position.
+    fn original(&self, at: usize) -> String {
+        match self {
+            Self::Id(id) | Self::Envelopes(id) => id.clone(),
+            Self::Address(..) | Self::List(..) => at.to_string(),
         }
+    }
+
+    /// Its part of a statement's text, as it is written there, and a little for
+    /// itself.
+    fn cost(&self) -> usize {
+        const EACH: usize = 16;
+        EACH + self.json().len()
     }
 }
 
 /// What a page has loaded of the relay's events. Whoever asks it for something
-/// it has not loaded gets a failed lookup, and asks again after
-/// [`Self::load`].
+/// it has not loaded gets a failed lookup, and asks again once that is there.
 struct Shelf {
-    ids: Shelved<String>,
-    /// The envelopes of encrypted originals.
-    envelopes: Shelved<String>,
-    /// By kind, author and `d`.
-    addresses: Shelved<(u64, String, String)>,
-    /// By kind and author.
-    lists: Shelved<(u64, String)>,
+    /// `Err`: could not be looked up.
+    loaded: HashMap<Key, Result<Vec<NostrEvent>, ()>>,
+    /// Asked for and not loaded, since this was last taken.
+    missing: RefCell<Vec<Key>>,
+    /// The cost of all that was asked for, loaded or not, since this was last
+    /// taken.
+    cost: Cell<usize>,
     boards: TtlCache<StoredBoard>,
     mode: AuthMode,
 }
@@ -735,43 +731,53 @@ struct Shelf {
 impl Shelf {
     fn new(mode: AuthMode) -> Self {
         Self {
-            ids: Shelved::default(),
-            envelopes: Shelved::default(),
-            addresses: Shelved::default(),
-            lists: Shelved::default(),
+            loaded: HashMap::new(),
+            missing: RefCell::default(),
+            cost: Cell::new(0),
             boards: TtlCache::new(1),
             mode,
         }
     }
 
-    /// Whether anything was missing since this was last asked.
-    fn missed(&self) -> bool {
-        [
-            &self.ids.missed,
-            &self.envelopes.missed,
-            &self.addresses.missed,
-            &self.lists.missed,
-        ]
-        .map(Cell::take)
-        .contains(&true)
+    fn get(&self, key: Key) -> Result<Vec<NostrEvent>, ()> {
+        self.cost.set(self.cost.get() + key.cost());
+        if let Some(found) = self.loaded.get(&key) {
+            return found.clone();
+        }
+        let mut missing = self.missing.borrow_mut();
+        if !missing.contains(&key) {
+            missing.push(key);
+        }
+        Err(())
     }
 
-    async fn load<D: ReferenceDb>(&mut self, db: &D, left: &mut usize) {
-        let itself = |_: usize, id: &String| id.clone();
-        self.ids.load(db, TARGETS_BY_IDS_SQL, left, itself).await;
-        self.envelopes
-            .load(db, SEALED_TARGETS_SQL, left, itself)
-            .await;
-        self.addresses
-            .load(db, TARGETS_BY_ADDRESS_SQL, left, |at, _| at.to_string())
-            .await;
-        self.lists
-            .load(db, TARGETS_BY_AUTHOR_SQL, left, |at, _| at.to_string())
-            .await;
+    /// Load `keys`, all of one table, whose list is `list`.
+    async fn load<D: ReferenceDb>(
+        &mut self,
+        db: &D,
+        sql: &'static str,
+        (keys, list): (&[Key], &str),
+        left: &mut usize,
+    ) {
+        let rows = ask::<D, TargetRow>(db, sql, list, left).await;
+        let mut found = rows.map(|rows| {
+            let mut found: HashMap<String, Vec<NostrEvent>> = HashMap::new();
+            for (of, event) in rows.into_iter().filter_map(TargetRow::into_target) {
+                found.entry(of).or_default().push(event);
+            }
+            found
+        });
+        for (at, key) in keys.iter().enumerate() {
+            let events = match &mut found {
+                Ok(found) => Ok(found.remove(&key.original(at)).unwrap_or_default()),
+                Err(()) => Err(()),
+            };
+            self.loaded.insert(key.clone(), events);
+        }
     }
 
     fn at(&self, kind: u64, pubkey: &str, d: &str) -> Result<Option<NostrEvent>, ()> {
-        let found = self.addresses.get((kind, pubkey.into(), d.into()))?;
+        let found = self.get(Key::Address(kind, pubkey.into(), d.into()))?;
         Ok(found.into_iter().next())
     }
 }
@@ -786,7 +792,7 @@ impl KanbanStore for Shelf {
     }
 
     async fn request(&self, id: &str) -> Result<Option<NostrEvent>, ()> {
-        let found = self.ids.get(id.into())?;
+        let found = self.get(Key::Id(id.into()))?;
         Ok(found
             .into_iter()
             .find(|e| e.kind == nostr_bbs_core::governance::KIND_ACTION_REQUEST))
@@ -800,13 +806,13 @@ impl Stored for Shelf {
             let (_, by_d) = address_lookup(&at).ok_or(TargetLookupError::Missing)?;
             let author = at.pubkey.to_string();
             if by_d {
-                self.addresses.get((at.kind, author, at.d.into()))
+                self.get(Key::Address(at.kind, author, at.d.into()))
             } else {
-                self.lists.get((at.kind, author))
+                self.get(Key::List(at.kind, author))
             }
         } else {
-            match self.ids.get(target.into()) {
-                Ok(found) if found.is_empty() => self.envelopes.get(target.into()),
+            match self.get(Key::Id(target.into())) {
+                Ok(found) if found.is_empty() => self.get(Key::Envelopes(target.into())),
                 found => found,
             }
         }
@@ -825,7 +831,7 @@ impl Stored for Shelf {
         let Some(date) = super::filter::tag_value(answer, "e") else {
             return Ok(None);
         };
-        let found = self.ids.get(date)?;
+        let found = self.get(Key::Id(date))?;
         Ok(found.first().and_then(|date| zone_and_venue(&date.tags)))
     }
 
@@ -882,6 +888,78 @@ impl ReferencePage {
     }
 }
 
+/// The order in which events by these authors, with these costs, are served:
+/// each author's cheapest first, and each event after everything that costs less
+/// than its author's events up to it. So whoever asks for much waits behind
+/// whoever asks for little, however many events they spread it over.
+fn fair_order(events: &[(&str, usize)]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..events.len()).collect();
+    order.sort_by_key(|&i| (events[i].1, i));
+    let mut spent: HashMap<&str, usize> = HashMap::new();
+    let mut turn = vec![0; events.len()];
+    for &i in &order {
+        let (author, cost) = events[i];
+        let spent = spent.entry(author).or_default();
+        *spent += cost;
+        turn[i] = *spent;
+    }
+    order.sort_by_key(|&i| (turn[i], i));
+    order
+}
+
+/// A target a page has yet to place.
+struct Wanted {
+    target: String,
+    /// What it still has to ask for, by [`Key::table`].
+    missing: [Vec<Key>; TABLES.len()],
+    /// How many of the things it asked for are not loaded yet.
+    unloaded: usize,
+    /// The cost of all it takes, as far as that is known.
+    cost: usize,
+}
+
+/// The next statement of each table: what the targets of the events in `order`
+/// have to ask for, as much as fits.
+fn next_lists(
+    order: impl Iterator<Item = usize>,
+    asked_by: &[(&str, Vec<usize>)],
+    wanted: &mut [Wanted],
+    loaded: &HashMap<Key, Result<Vec<NostrEvent>, ()>>,
+) -> [(Vec<Key>, String); TABLES.len()] {
+    let mut lists: [(Vec<Key>, String); TABLES.len()] = Default::default();
+    let mut full = [false; TABLES.len()];
+    let mut taken: HashSet<Key> = HashSet::new();
+    for event in order {
+        for &at in &asked_by[event].1 {
+            for (table, missing) in wanted[at].missing.iter_mut().enumerate() {
+                let (keys, list) = &mut lists[table];
+                while let Some(key) = missing.last().filter(|_| !full[table]) {
+                    if !loaded.contains_key(key) && !taken.contains(key) {
+                        let json = key.json();
+                        let fits = keys.len() < BATCH_IDS && list.len() + json.len() < BATCH_BYTES;
+                        if !keys.is_empty() && !fits {
+                            full[table] = true;
+                            break;
+                        }
+                        list.push(if keys.is_empty() { '[' } else { ',' });
+                        list.push_str(&json);
+                        keys.push(key.clone());
+                        taken.insert(key.clone());
+                    }
+                    missing.pop();
+                }
+            }
+        }
+        if full == [true; TABLES.len()] {
+            break;
+        }
+    }
+    for (_, list) in &mut lists {
+        list.push(']');
+    }
+    lists
+}
+
 /// What [`load_page`] is told without a lookup.
 pub(crate) struct Remembered<'a> {
     /// The placement of a target, for a caller with so many hops left.
@@ -904,66 +982,135 @@ pub(crate) async fn load_page<D: ReferenceDb>(
 ) {
     let mut page = ReferencePage::default();
     let mut resolved = Vec::new();
-    let mut waiting: Vec<String> = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
+    let mut wanted: Vec<Wanted> = Vec::new();
+    // Each event's author, and which of `wanted` it names.
+    let mut asked_by: Vec<(&str, Vec<usize>)> = Vec::new();
+    let mut seen: HashMap<String, Option<usize>> = HashMap::new();
+    let mut named: Vec<(&str, Vec<String>)> = Vec::new();
     for event in events.iter().filter(|e| is_reference_kind(e.kind)) {
         let targets = reference_targets(event);
         if targets.len() > MAX_REFERENCE_TARGETS {
             continue;
         }
-        for target in targets {
-            if !seen.insert(target.clone()) {
-                continue;
-            }
-            match (remembered.target)(&target, 1) {
-                Some(answer) => {
-                    page.places.insert(target, answer);
+        let mut waits_for = Vec::new();
+        for target in &targets {
+            let at = *seen.entry(target.clone()).or_insert_with(|| {
+                if let Some(answer) = (remembered.target)(target, 1) {
+                    page.places.insert(target.clone(), answer);
+                    return None;
                 }
-                None => waiting.push(target),
-            }
+                wanted.push(Wanted {
+                    target: target.clone(),
+                    missing: Default::default(),
+                    unloaded: 0,
+                    cost: 0,
+                });
+                Some(wanted.len() - 1)
+            });
+            waits_for.extend(at);
         }
+        asked_by.push((&event.pubkey, waits_for));
+        named.push((&event.pubkey, targets));
     }
 
-    // Each step loads what the last one found missing. A target leads to a
-    // bounded number of further lookups, and a failed one is not asked again.
+    // Each step loads what is missing, one statement for each table, in
+    // [`fair_order`]. A target leads to a bounded number of further lookups, and
+    // is tried again when all it asked for is there; a failed lookup is not
+    // asked again.
     let mut left = MAX_PAGE_LOOKUPS - ZONE_LOOKUPS;
     let mut shelf = Shelf::new(mode);
     let known = |target: &str| (remembered.target)(target, 0);
-    while !waiting.is_empty() {
-        let mut still = Vec::new();
-        for target in waiting {
-            let resolution = resolve(&shelf, &target, &known).await;
-            if shelf.missed() {
-                still.push(target);
+    let mut waiting_for: HashMap<Key, Vec<usize>> = HashMap::new();
+    let mut ready: Vec<usize> = (0..wanted.len()).collect();
+    let mut unplaced = wanted.len();
+    loop {
+        for at in std::mem::take(&mut ready) {
+            let one = &mut wanted[at];
+            let resolution = resolve(&shelf, &one.target, &known).await;
+            one.cost = shelf.cost.take();
+            let missing = shelf.missing.take();
+            if missing.is_empty() {
+                if resolution != Resolution::Unavailable {
+                    resolved.push((one.target.clone(), resolution.clone()));
+                }
+                page.places
+                    .insert(one.target.clone(), resolution.placement(1));
+                unplaced -= 1;
                 continue;
             }
-            if resolution != Resolution::Unavailable {
-                resolved.push((target.clone(), resolution.clone()));
+            one.unloaded = missing.len();
+            for key in missing {
+                waiting_for.entry(key.clone()).or_default().push(at);
+                one.missing[key.table()].push(key);
             }
-            page.places.insert(target, resolution.placement(1));
         }
-        waiting = still;
-        if !waiting.is_empty() {
-            shelf.load(db, &mut left).await;
+        if unplaced == 0 || left == 0 {
+            break;
         }
+        let costs: Vec<(&str, usize)> = asked_by
+            .iter()
+            .map(|(author, of)| (*author, of.iter().map(|&at| wanted[at].cost).sum()))
+            .collect();
+        let order = fair_order(&costs).into_iter();
+        let lists = next_lists(order, &asked_by, &mut wanted, &shelf.loaded);
+        for (sql, (keys, list)) in TABLES.into_iter().zip(&lists) {
+            if keys.is_empty() || left == 0 {
+                continue;
+            }
+            shelf.load(db, sql, (keys, list), &mut left).await;
+            for at in keys
+                .iter()
+                .filter_map(|key| waiting_for.remove(key))
+                .flatten()
+            {
+                wanted[at].unloaded -= 1;
+                if wanted[at].unloaded == 0 {
+                    ready.push(at);
+                }
+            }
+        }
+    }
+    // What there was no lookup left for.
+    for one in wanted {
+        page.places
+            .entry(one.target)
+            .or_insert(Err(TargetLookupError::Unavailable));
     }
 
-    let mut channels: BTreeSet<&String> = BTreeSet::new();
-    for place in page.places.values().flatten().flatten() {
-        if let Place::Channel(channel) = place {
-            match (remembered.zone)(channel) {
-                Some(zone) => {
-                    page.zones.insert(channel.clone(), zone);
+    // The zones, in the same order of events, by how many each needs.
+    let mut unzoned: Vec<(&str, Vec<&String>)> = Vec::new();
+    for (author, targets) in &named {
+        let mut channels = Vec::new();
+        let places = targets.iter().filter_map(|target| page.places.get(target));
+        for place in places.flatten().flatten() {
+            if let Place::Channel(channel) = place {
+                if page.zones.contains_key(channel) || channels.contains(&channel) {
+                    continue;
                 }
-                None => {
-                    channels.insert(channel);
+                match (remembered.zone)(channel) {
+                    Some(zone) => {
+                        page.zones.insert(channel.clone(), zone);
+                    }
+                    None => channels.push(channel),
                 }
             }
         }
+        unzoned.push((author, channels));
     }
+    let costs: Vec<(&str, usize)> = unzoned
+        .iter()
+        .map(|(author, of)| (*author, of.iter().map(|channel| channel.len()).sum()))
+        .collect();
+    let mut listed: HashSet<&String> = HashSet::new();
+    let channels: Vec<String> = fair_order(&costs)
+        .into_iter()
+        .flat_map(|event| &unzoned[event].1)
+        .filter(|channel| listed.insert(channel))
+        .map(|channel| channel.to_string())
+        .collect();
     let mut zones = Vec::new();
     left += ZONE_LOOKUPS;
-    for (channels, list) in batches(channels.into_iter().cloned().collect()) {
+    for (channels, list) in batches(channels) {
         let Ok(rows) = ask::<D, ChannelZone>(db, CHANNEL_ZONES_SQL, &list, &mut left).await else {
             continue;
         };

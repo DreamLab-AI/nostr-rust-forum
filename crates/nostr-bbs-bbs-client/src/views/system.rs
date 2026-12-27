@@ -404,9 +404,14 @@ pub fn SettingsView() -> impl IntoView {
                                                         class="bbs-btn bbs-btn-danger bbs-btn-sm"
                                                         on:click=move |_| {
                                                             wasm_bindgen_futures::spawn_local(async move {
-                                                                let _ = bake::unbake().await;
-                                                                is_baked.set(false);
-                                                                toasts.show("Device key forgotten.", ToastVariant::Success);
+                                                                let me = auth.pubkey().get_untracked().unwrap_or_default();
+                                                                match bake::forget_app_key(&me).await {
+                                                                    Ok(()) => {
+                                                                        is_baked.set(false);
+                                                                        toasts.show("Device key forgotten.", ToastVariant::Success);
+                                                                    }
+                                                                    Err(e) => toasts.show(e.to_string(), ToastVariant::Error),
+                                                                }
                                                             });
                                                         }
                                                     >
@@ -514,13 +519,16 @@ pub fn SettingsView() -> impl IntoView {
                                         on:click=move |_| {
                                             auth_err.set(None);
                                             let raw = key_input.get_untracked();
-                                            match sign_in_with_key(auth, &raw, remember_me.get_untracked()) {
-                                                Ok(()) => {
-                                                    key_input.set(String::new());
-                                                    toasts.show("Signed in with key.", ToastVariant::Success);
+                                            let stay = remember_me.get_untracked();
+                                            wasm_bindgen_futures::spawn_local(async move {
+                                                match sign_in_with_key(auth, &raw, stay).await {
+                                                    Ok(()) => {
+                                                        key_input.set(String::new());
+                                                        toasts.show("Signed in with key.", ToastVariant::Success);
+                                                    }
+                                                    Err(e) => auth_err.set(Some(e)),
                                                 }
-                                                Err(e) => auth_err.set(Some(e)),
-                                            }
+                                            });
                                         }
                                     >
                                         "SIGN IN WITH KEY"
@@ -543,15 +551,18 @@ pub fn SettingsView() -> impl IntoView {
                                         on:click=move |_| {
                                             auth_err.set(None);
                                             let name = gen_name.get_untracked();
-                                            let label = if name.trim().is_empty() { "Anon" } else { name.trim() };
-                                            match generate_key(auth, label, remember_me.get_untracked()) {
-                                                Ok(hex_sk) => {
-                                                    let nsec = nostr_bbs_core::encode_nsec(&hex_sk).unwrap_or(hex_sk);
-                                                    generated_secret.set(Some(nsec));
-                                                    toasts.show("Generated new keypair — back up your nsec now!", ToastVariant::Success);
+                                            let stay = remember_me.get_untracked();
+                                            wasm_bindgen_futures::spawn_local(async move {
+                                                let label = if name.trim().is_empty() { "Anon" } else { name.trim() };
+                                                match generate_key(auth, label, stay).await {
+                                                    Ok(hex_sk) => {
+                                                        let nsec = nostr_bbs_core::encode_nsec(&hex_sk).unwrap_or(hex_sk);
+                                                        generated_secret.set(Some(nsec));
+                                                        toasts.show("Generated new keypair — back up your nsec now!", ToastVariant::Success);
+                                                    }
+                                                    Err(e) => auth_err.set(Some(e)),
                                                 }
-                                                Err(e) => auth_err.set(Some(e)),
-                                            }
+                                            });
                                         }
                                     >
                                         "GENERATE KEYPAIR"
@@ -898,7 +909,7 @@ pub fn RebindView() -> impl IntoView {
                         wasm_bindgen_futures::spawn_local(async move {
                             // The bake below is this app's durable copy; the
                             // raw key itself stays in memory (ADR-2036).
-                            match auth.login_with_local_key_scoped(&raw, KeyPersistence::MemoryOnly) {
+                            match auth.login_with_local_key_scoped(&raw, KeyPersistence::MemoryOnly).await {
                                 Ok(()) => {
                                     key_input.set(String::new());
                                     match bake_for_rebind(auth, &zb).await {
@@ -959,8 +970,9 @@ async fn bake_for_rebind(auth: AuthStore, zone_id: &str) -> Result<(), String> {
 /// ticked "Stay signed in" (ADR-2036); otherwise it stays in memory and a
 /// reload signs out. The key moves to durable storage only once the sign-in
 /// succeeded, so a mistyped key never re-saves the previous session's key.
-fn sign_in_with_key(auth: AuthStore, key: &str, stay_signed_in: bool) -> Result<(), String> {
-    auth.login_with_local_key_scoped(key, KeyPersistence::MemoryOnly)?;
+async fn sign_in_with_key(auth: AuthStore, key: &str, stay_signed_in: bool) -> Result<(), String> {
+    auth.login_with_local_key_scoped(key, KeyPersistence::MemoryOnly)
+        .await?;
     if stay_signed_in {
         auth.set_remember_me(true);
     }
@@ -969,8 +981,14 @@ fn sign_in_with_key(auth: AuthStore, key: &str, stay_signed_in: bool) -> Result<
 
 /// Generate a throwaway keypair named `label`, stored as for
 /// [`sign_in_with_key`]. Returns the secret key hex for the one-time backup.
-fn generate_key(auth: AuthStore, label: &str, stay_signed_in: bool) -> Result<String, String> {
-    let hex_sk = auth.register_with_generated_key_scoped(label, KeyPersistence::MemoryOnly)?;
+async fn generate_key(
+    auth: AuthStore,
+    label: &str,
+    stay_signed_in: bool,
+) -> Result<String, String> {
+    let hex_sk = auth
+        .register_with_generated_key_scoped(label, KeyPersistence::MemoryOnly)
+        .await?;
     if stay_signed_in {
         auth.set_remember_me(true);
     }

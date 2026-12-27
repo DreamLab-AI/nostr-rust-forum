@@ -225,3 +225,10 @@ The owner's ruling of 23 December: every line the kanban approval gate writes, i
 reason and nothing that identifies the event, its author, board, card or content. The request form check already did so.
 To find the cards and requests concerned, an operator asks the database: the runbook `docs/runbooks/kanban-card-zones.md`
 has a query for each.
+
+## Note, 2026-12-27: a card's board is stored first
+
+The note of 22 December says that a card whose board is not stored is judged by its own tag. That now holds for reading
+only. The relay refuses a card on a board that is not stored, or that the card's author may not read, as "referenced event
+unknown", and so it does an intent, approval request or calendar event about one. An administrator may read every board. Both
+clients offer cards only on boards the relay has sent them.

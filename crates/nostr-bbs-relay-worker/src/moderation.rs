@@ -150,7 +150,9 @@ pub async fn handle_list_reports(req: &Request, env: &Env) -> Result<Response> {
     let request_url = url.to_string();
     let auth_header = req.headers().get("Authorization").ok().flatten();
 
-    match auth::require_nip98_admin(auth_header.as_deref(), &request_url, "GET", None, env).await {
+    match auth::require_nip98_active_admin(auth_header.as_deref(), &request_url, "GET", None, env)
+        .await
+    {
         Ok(_) => {}
         Err((body, status)) => return json_response(env, &body, status),
     }

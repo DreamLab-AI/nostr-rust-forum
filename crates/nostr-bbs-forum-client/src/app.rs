@@ -30,7 +30,7 @@ use crate::pages::{
     SettingsPage, SetupPage, SignupPage, TablePage, ThreadPage, WalletPage,
 };
 use crate::relay::{ConnectionState, RelayConnection};
-use crate::replaceable::{offer_first_profile, sign_first};
+use crate::replaceable::{has_none, offer_first_profile, sign_first};
 use crate::stores::case_projection::provide_case_projection_store;
 use crate::stores::channels::{provide_channel_store, use_channel_store};
 use crate::stores::custom_emoji::provide_custom_emoji_store;
@@ -112,25 +112,48 @@ fn dev_auth_panel() -> impl IntoView {
 #[cfg(not(feature = "dev-auth"))]
 fn dev_auth_panel() -> impl IntoView {}
 
-/// The content of a member's first profile: the display name given when they
-/// registered, and a claimed username with its NIP-05 name. Neither is
-/// required.
-fn first_profile(nickname: &str, claimed: Option<&str>) -> String {
-    let mut profile = serde_json::Map::new();
-    let display_name = if nickname.is_empty() {
-        claimed
-    } else {
-        Some(nickname)
-    };
-    if let Some(name) = display_name {
-        profile.insert("display_name".into(), name.into());
-        profile.insert("name".into(), claimed.unwrap_or(name).into());
+/// The content of a member's first profile: their display name, which they gave
+/// when they registered or which their own profile says, and a claimed username
+/// with its NIP-05 name. `None` without a display name: a profile that says
+/// nothing would only keep them from being asked for one.
+fn first_profile(nickname: &str, claimed: Option<&str>) -> Option<String> {
+    let nickname = nickname.trim();
+    if nickname.is_empty() {
+        return None;
     }
+    let mut profile = serde_json::Map::new();
+    profile.insert("display_name".into(), nickname.into());
+    profile.insert("name".into(), claimed.unwrap_or(nickname).into());
     if let Some(username) = claimed {
         let nip05 = crate::components::onboarding_modal::nip05_for(username);
         profile.insert("nip05".into(), nip05.into());
     }
-    serde_json::Value::Object(profile).to_string()
+    Some(serde_json::Value::Object(profile).to_string())
+}
+
+/// The member, by public key, who has no profile and whose name is not known.
+/// `SignInNotice` asks them for one.
+#[derive(Clone, Copy)]
+pub(crate) struct NameWanted(RwSignal<Option<String>>);
+
+impl NameWanted {
+    /// Whether to ask the member on the page: until they have given a name.
+    pub(crate) fn of(self, auth: &crate::auth::AuthStore) -> Memo<bool> {
+        let state = auth.state();
+        Memo::new(move |_| {
+            let wanted = self.0.get();
+            state.with(|s| {
+                let named = s.nickname.as_deref().is_some_and(|n| !n.trim().is_empty());
+                s.is_authenticated && !named && wanted.is_some() && wanted == s.pubkey
+            })
+        })
+    }
+}
+
+/// The name on the page, if the page is `account`'s.
+fn nickname_of<'a>(page: &'a crate::auth::AuthState, account: &str) -> Option<&'a str> {
+    let theirs = page.pubkey.as_deref() == Some(account);
+    page.nickname.as_deref().filter(|_| theirs)
 }
 
 /// Publish a kind-0 profile, retrying if the relay rejects it because the author
@@ -449,15 +472,10 @@ pub fn App() -> impl IntoView {
             }
             if !auth.is_authenticated().get_untracked() {
                 leptos::task::spawn_local(async move {
-                    if crate::utils::bake::is_baked().await {
-                        if let Some(secret) = crate::utils::bake::adopt_baked_secret().await {
-                            let hex = hex::encode(&secret[..]);
-                            if let Err(e) = auth.login_with_local_key(&hex) {
-                                web_sys::console::warn_1(
-                                    &format!("[pwa] baked-key adoption failed: {e}").into(),
-                                );
-                            }
-                        }
+                    use crate::auth::{AppOpened, KeyPersistence};
+                    let opened = auth.open_installed_app(KeyPersistence::RememberFlag);
+                    if let AppOpened::No(why) = opened.await {
+                        auth.set_error(&why);
                     }
                 });
             }
@@ -491,11 +509,11 @@ pub fn App() -> impl IntoView {
                 leptos::task::spawn_local(async move {
                     // Re-bake when there is no bake, or when the bake belongs
                     // to another account (an in-app account switch): the next
-                    // launch must adopt the account signed in now.
+                    // launch must adopt the account signed in now. `bake` asks
+                    // the member before it replaces another account's key.
                     let current = auth.pubkey().get_untracked();
-                    if crate::utils::bake::is_baked().await
-                        && crate::utils::bake::baked_pubkey().is_none_or(|p| Some(p) == current)
-                    {
+                    let of = crate::utils::bake::baked_pubkey();
+                    if of.is_some() && of == current {
                         return;
                     }
                     let Some(secret) = auth.get_privkey_bytes() else {
@@ -565,6 +583,8 @@ pub fn App() -> impl IntoView {
 
     auth.keep_relay_signed_in(relay.clone(), false);
 
+    provide_context(NameWanted(RwSignal::new(None)));
+
     // Publish a member's FIRST profile (kind 0): the relay admits a new member
     // once it has seen one, and refuses their posts until then. A member who
     // has a profile is known to it already, and theirs is left as it is: what
@@ -573,6 +593,7 @@ pub fn App() -> impl IntoView {
         let looked_for = StoredValue::new(None::<String>);
         let relay_authed = relay.authenticated();
         let relay = relay.clone();
+        let NameWanted(name_wanted) = expect_context();
         Effect::new(move |_| {
             // Not before the relay has signed us in: it refuses the write.
             if !relay_authed.get() {
@@ -589,16 +610,30 @@ pub fn App() -> impl IntoView {
                 return;
             };
             looked_for.set_value(Some(pubkey.clone()));
+            let me = pubkey.clone();
             let content = move || {
                 // Made when it is needed: only while the page is still theirs.
-                let theirs = auth.pubkey().get_untracked().as_ref() == Some(&pubkey);
-                let nickname = auth.nickname().get_untracked().filter(|_| theirs);
-                let nickname = nickname.unwrap_or_default();
+                let nickname = auth
+                    .state()
+                    .with_untracked(|s| nickname_of(s, &pubkey).map(str::to_string));
                 let claimed = crate::components::onboarding_modal::claimed_username_cached(&pubkey);
-                first_profile(nickname.trim(), claimed.as_deref())
+                first_profile(&nickname?, claimed.as_deref())
             };
             let relay = relay.clone();
             wasm_bindgen_futures::spawn_local(async move {
+                if content().is_none() {
+                    // Nothing to publish: ask the member for a name instead.
+                    match has_none(&relay, &me, 0).await {
+                        Ok(true) => {
+                            let _ = name_wanted.try_set(Some(me));
+                        }
+                        Ok(false) => {}
+                        Err(_) => {
+                            let _ = looked_for.try_set_value(None);
+                        }
+                    }
+                    return;
+                }
                 // An extension signs it in a run the member starts, never
                 // because a page loaded. Saving a profile publishes one too.
                 if signer.raw_key_bytes().is_none() {
@@ -611,7 +646,9 @@ pub fn App() -> impl IntoView {
                     }
                     return;
                 }
-                let content = content();
+                let Some(content) = content() else {
+                    return;
+                };
                 match sign_first(&relay, signer.as_ref(), 0, vec![], content).await {
                     // A new joiner may be let in only a moment later (the
                     // username claim does it), hence the repeats.
@@ -1416,6 +1453,7 @@ fn Layout(children: Children) -> impl IntoView {
 
             // Global overlays and layout components
             <crate::components::sign_out_dialog::SignOutDialog />
+            <crate::components::replace_dialog::ReplaceDialog />
             <ToastContainer />
             // Subscribed topics: a fixed column (desktop) or drawer (mobile),
             // overlaying the page so it never moves it; nothing signed out.
@@ -1868,9 +1906,8 @@ mod first_profile_tests {
     #[test]
     fn a_first_profile_holds_the_names_the_member_gave() {
         let is = |nickname: &str, claimed: Option<&str>| -> Value {
-            from_str(&first_profile(nickname, claimed)).unwrap()
+            from_str(&first_profile(nickname, claimed).unwrap()).unwrap()
         };
-        assert_eq!(is("", None), json!({}));
         assert_eq!(
             is("Mem", None),
             json!({"display_name": "Mem", "name": "Mem"})
@@ -1879,9 +1916,24 @@ mod first_profile_tests {
             is("Mem", Some("mem")),
             json!({"display_name": "Mem", "name": "mem", "nip05": nip05_for("mem")})
         );
-        assert_eq!(
-            is("", Some("mem")),
-            json!({"display_name": "mem", "name": "mem", "nip05": nip05_for("mem")})
-        );
+    }
+
+    #[test]
+    fn without_a_name_there_is_no_first_profile() {
+        for claimed in [None, Some("mem")] {
+            assert_eq!(first_profile("", claimed), None);
+            assert_eq!(first_profile("  ", claimed), None);
+        }
+    }
+
+    #[test]
+    fn a_name_is_taken_only_while_the_page_is_its_member_s() {
+        let page = crate::auth::AuthState {
+            pubkey: Some("aa".into()),
+            nickname: Some("Mem".into()),
+            ..Default::default()
+        };
+        assert_eq!(super::nickname_of(&page, "aa"), Some("Mem"));
+        assert_eq!(super::nickname_of(&page, "bb"), None);
     }
 }

@@ -279,3 +279,16 @@ fn governance_reads_that_failed_have_a_button() {
     assert!(notice.contains(".retry(); receipts.retry();"));
     assert_eq!(page.matches(".retry()").count(), 2);
 }
+
+/// Every way to sign in may have to ask first, on any page.
+#[test]
+fn the_question_before_a_key_is_removed_is_on_every_page() {
+    assert!(code(include_str!("app.rs")).contains("<ReplaceDialog />"));
+    let view = code(include_str!("components.rs"));
+    let dialog = view.split_once("fn ReplaceDialog()").unwrap().1;
+    assert!(dialog.contains("if ev.key() == \"Escape\" { answer_question(false); }"));
+    let (cancel, go_on) = dialog.split_once("{CANCEL}").unwrap();
+    assert!(cancel.contains("node_ref=first"), "it has the focus");
+    assert!(cancel.contains("on:click=move |_| answer_question(false)"));
+    assert!(go_on.contains("on:click=move |_| answer_question(true)"));
+}

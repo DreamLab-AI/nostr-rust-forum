@@ -350,6 +350,59 @@ pub fn SignOutDialog() -> impl IntoView {
     }
 }
 
+/// The question before another account's stored key is removed from this device.
+/// Mounted once, for every way to sign in. Escape cancels.
+#[component]
+pub fn ReplaceDialog() -> impl IntoView {
+    use nostr_bbs_client_core::auth::{answer_question, use_question, CANCEL, CONTINUE};
+    let question = use_question();
+    let first = NodeRef::<leptos::html::Button>::new();
+    Effect::new(move |_| {
+        if question.with(Option::is_some) {
+            if let Some(el) = first.get() {
+                let _ = el.focus();
+            }
+        }
+    });
+    view! {
+        <Show when=move || question.with(Option::is_some)>
+            <div
+                class="bbs-overlay"
+                role="dialog"
+                aria-modal="true"
+                aria-label=move || question.get().map(|q| q.title)
+                data-testid="replace-dialog"
+                on:keydown=move |ev| {
+                    ev.stop_propagation();
+                    if ev.key() == "Escape" {
+                        answer_question(false);
+                    }
+                }
+            >
+                <div class="bbs-modal">
+                    <div class="bbs-modal-body tui-stack" style="padding:1rem">
+                        {move || question.get().map(|q| view! {
+                            <strong>{q.title}</strong>
+                            {q.text.iter().map(|t| view! { <p class="tui-muted">{*t}</p> }).collect_view()}
+                        })}
+                        <button
+                            node_ref=first
+                            type="button"
+                            class="bbs-btn bbs-btn-sm"
+                            on:click=move |_| answer_question(false)
+                        >"[ "{CANCEL}" ]"</button>
+                        <button
+                            type="button"
+                            class="bbs-btn bbs-btn-sm"
+                            on:click=move |_| answer_question(true)
+                        >"[ "{CONTINUE}" ]"</button>
+                    </div>
+                </div>
+            </div>
+        </Show>
+    }
+}
+
 /// Private messages waiting for a signing extension to open them: how many,
 /// the button that opens them, and the choice to open new ones as they arrive.
 /// Renders nothing when the page holds the member's key.
