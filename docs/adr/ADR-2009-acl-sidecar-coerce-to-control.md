@@ -70,3 +70,18 @@ Dependencies: CP-01 release identity and the relevant identity, governance and r
 # Shared resolver adoption — 2026-11-03
 
 The pod Worker now consumes Solid's `classify_policy_read` contract for every R2/KV ACL read. Confirmed absence alone permits inheritance. Invalid or unavailable policy settles as denial; a malformed restrictive sidecar cannot expose a parent grant. The kit retains its stricter 64 KiB cap. This implements the resolution boundary and does not alter the sidecar-to-Control decision. See [repair evidence](../audit/external-fixes-2026-11-03.md). Deployment and consumer activation remain separate checks.
+
+## Note, 2026-12-27: the owner puts right a rule that cannot be read
+
+A stored rule that is broken, too large or refused by the parser still denies everybody. One way out is open, to the pod's
+owner alone: the key the pod is named for, proven by the request's signature and by nothing a stored rule says. The owner may
+`PUT` a rule over that very sidecar, or `DELETE` it. `GET` of it, and every other request it governs, stay refused.
+
+- **A rule that can be read is never passed over**, not even one that leaves the owner out. The worker stores no such rule, so
+  one can only be older than that check or put there by an operator. An operator repairs it.
+- **What cannot be read** is what the shared resolver calls invalid, and JSON that its parser refused and whose second reading,
+  as Turtle, found no rule. A Turtle rule can be read. `{}` can be read too: it lets nobody in.
+- **The new rule** meets the conditions of any other: JSON-LD within the cap, with `Control` for the owner.
+- **Races.** The new rule is written only over the version that was judged; otherwise the answer is `409`. R2 has no conditional
+  delete. Whatever a request can have stored meanwhile leaves the owner in control, so the owner may delete that as well.
+- **At the root**, deleting the rule leaves the pod without any, and then nobody is let in. Putting a new one is the repair.

@@ -2994,10 +2994,32 @@ async fn mint_ticket(
 // ACL request handler
 // ---------------------------------------------------------------------------
 
+/// The version of the rule stored at `r2_key`, when it is one that cannot be read
+/// and `requester` is the pod's owner, who may then replace or delete it
+/// ([`acl::owner_may_repair`]). Asked only once `acl:Control` was not found.
+async fn rule_to_repair(
+    bucket: &Bucket,
+    r2_key: &str,
+    owner_pubkey: &str,
+    requester_pubkey: Option<&str>,
+    acl_path: &str,
+    protected: &str,
+) -> Option<String> {
+    // Nobody else learns anything, nor costs a read.
+    if requester_pubkey != Some(owner_pubkey) {
+        return None;
+    }
+    let object = bucket.get(r2_key).execute().await.ok()??;
+    let stored = object.body()?.bytes().await.ok()?;
+    acl::owner_may_repair(owner_pubkey, requester_pubkey, acl_path, protected, &stored)
+        .then(|| object.etag())
+}
+
 /// Handle GET/PUT/DELETE on `.acl` sidecar resources.
 ///
 /// ACL documents are stored in R2 alongside the resources they protect.
-/// Writing an ACL requires `acl:Control` on the parent resource.
+/// Writing an ACL requires `acl:Control` on the parent resource, or that the pod's
+/// owner puts right a stored one that cannot be read ([`rule_to_repair`]).
 #[allow(clippy::too_many_arguments)]
 async fn handle_acl_request(
     env: &Env,
@@ -3105,7 +3127,20 @@ async fn handle_acl_request(
                 AccessMode::Control,
             );
 
-            if !has_control {
+            let repaired = if has_control {
+                None
+            } else {
+                rule_to_repair(
+                    bucket,
+                    &r2_key,
+                    owner_pubkey,
+                    requester_pubkey,
+                    acl_path,
+                    parent_path,
+                )
+                .await
+            };
+            if !has_control && repaired.is_none() {
                 return if requester_pubkey.is_some() {
                     json_error(env, "acl:Control required to modify ACL", 403)
                 } else {
@@ -3214,14 +3249,22 @@ async fn handle_acl_request(
                 return json_error(env, "ACL must preserve owner acl:Control", 422);
             }
 
-            bucket
-                .put(&r2_key, data)
-                .http_metadata(HttpMetadata {
-                    content_type: Some("application/ld+json".into()),
+            let put = bucket.put(&r2_key, data).http_metadata(HttpMetadata {
+                content_type: Some("application/ld+json".into()),
+                ..Default::default()
+            });
+            // A repair goes over the rule it was let through for and no other, so
+            // one that can be read by now stands.
+            let put = match repaired {
+                Some(etag) => put.only_if(Conditional {
+                    etag_matches: Some(etag),
                     ..Default::default()
-                })
-                .execute()
-                .await?;
+                }),
+                None => put,
+            };
+            if put.execute().await?.is_none() {
+                return json_error(env, "The ACL has changed meanwhile; try again", 409);
+            }
 
             let resp_body = serde_json::json!({ "status": "ok" });
             json_ok(env, &resp_body, 201)
@@ -3236,7 +3279,21 @@ async fn handle_acl_request(
                 AccessMode::Control,
             );
 
-            if !has_control {
+            // R2 deletes without a condition. Whatever a request has put there since
+            // an unreadable rule was found leaves the owner in control of it, so the
+            // owner may delete that too.
+            if !has_control
+                && rule_to_repair(
+                    bucket,
+                    &r2_key,
+                    owner_pubkey,
+                    requester_pubkey,
+                    acl_path,
+                    parent_path,
+                )
+                .await
+                .is_none()
+            {
                 return if requester_pubkey.is_some() {
                     json_error(env, "acl:Control required to delete ACL", 403)
                 } else {
