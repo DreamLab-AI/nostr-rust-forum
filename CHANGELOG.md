@@ -22,6 +22,9 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
   - The refusal of a banned or muted member is final: "blocked: a banned or muted member cannot publish this". When the relay
     could not look a ban up, the refusal says "try again" instead.
   - The clients do not send a profile refused for a ban or mute again, and say only that a change was not saved.
+- **New cards and events get random names**, `nostr-bbs-bbs-client`. The BBS client makes them with the shared builders, as the
+  forum client does. Cards and events stored earlier keep their names and work as before. A new event also carries the tag
+  `t` = `calendar-event`, as the forum client's events do.
 - **A signing extension is asked for little that nobody pressed for**, `nostr-bbs-client-core`, the forum client and the BBS
   client. No relay or schema change.
   - Read marks and followed topics are read from the relay and written back at the end of a run the member starts ("Check
