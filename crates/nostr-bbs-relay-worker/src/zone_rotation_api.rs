@@ -60,33 +60,27 @@ fn fail(env: &Env, status: u16, msg: &str) -> Result<Response> {
     json_response(env, &json!({ "error": msg }), status)
 }
 
-/// NIP-98 admin check over a request and its body. `Err` carries the response.
-async fn admin_of(
-    req: &Request,
-    env: &Env,
-    method: &str,
-    body: Option<&[u8]>,
-) -> std::result::Result<String, Result<Response>> {
-    let url = match req.url() {
-        Ok(u) => u.to_string(),
-        Err(e) => return Err(Err(e)),
-    };
+/// The admin who sent a request that only reads. `Err` carries the response.
+async fn reading_admin(req: &Request, env: &Env) -> std::result::Result<String, Result<Response>> {
+    let url = req.url().map_err(Err)?.to_string();
     let header = req.headers().get("Authorization").ok().flatten();
-    match auth::require_nip98_admin(header.as_deref(), &url, method, body, env).await {
-        Ok(pk) => Ok(pk),
-        Err((b, status)) => Err(json_response(env, &b, status)),
-    }
+    auth::require_nip98_admin(header.as_deref(), &url, "GET", None, env)
+        .await
+        .map_err(|(b, status)| json_response(env, &b, status))
 }
 
+/// The admin who sent a request that writes, and its body.
 async fn body_and_admin<T: for<'de> Deserialize<'de>>(
     req: &mut Request,
     env: &Env,
 ) -> std::result::Result<(String, T), Result<Response>> {
-    let bytes = match req.bytes().await {
-        Ok(b) => b,
-        Err(e) => return Err(Err(e)),
-    };
-    let admin = admin_of(req, env, "POST", Some(&bytes)).await?;
+    let bytes = req.bytes().await.map_err(Err)?;
+    let url = req.url().map_err(Err)?.to_string();
+    let header = req.headers().get("Authorization").ok().flatten();
+    let header = header.as_deref();
+    let admin = auth::require_nip98_active_admin(header, &url, "POST", Some(&bytes), env)
+        .await
+        .map_err(|(b, status)| json_response(env, &b, status))?;
     match serde_json::from_slice::<T>(&bytes) {
         Ok(b) => Ok((admin, b)),
         Err(_) => Err(fail(env, 400, "Invalid JSON body")),
@@ -272,7 +266,7 @@ async fn read_all(db: &D1Database) -> std::result::Result<ListReads, String> {
 }
 
 async fn handle_list(req: &Request, env: &Env) -> Result<Response> {
-    if let Err(resp) = admin_of(req, env, "GET", None).await {
+    if let Err(resp) = reading_admin(req, env).await {
         return resp;
     }
     let db = match db_of(env) {

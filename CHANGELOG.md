@@ -7,6 +7,13 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 
 ## [Unreleased]
 
+- **A suspended or silenced admin changes nothing on the relay**, `nostr-bbs-relay-worker`. No schema change.
+  - Every request of theirs that writes is refused, as their events are: who is a member or an admin, groups, suspending and
+    silencing, notes, zone keys, topics, and what is shown.
+  - The one exception: when no other admin is in good standing, an admin can lift their own suspension or silence. The admins
+    of `ADMIN_PUBKEYS` count as admins here. So a relay always has an admin who can act.
+  - When the relay cannot look up a suspension, a silence or the owner of a device key, it refuses with "try again", as it does
+    for a ban. The admin routes then answer `503`.
 - **What names something the relay cannot place is its author's**, `nostr-bbs-relay-worker`. No schema change.
   - A reaction or comment on something this relay no longer holds is shown only to its writer, and so is one the relay cannot
     place for another reason. Admins do not see it. They still read every report.

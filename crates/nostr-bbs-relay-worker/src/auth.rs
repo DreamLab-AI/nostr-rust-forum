@@ -243,9 +243,8 @@ pub async fn require_nip98_admin(
     Ok(token.pubkey)
 }
 
-/// [`require_nip98_admin`], for a request that changes what others see: a
-/// suspended or silenced admin is refused, as for every event of theirs
-/// (`relay_do::sanctions`).
+/// [`require_nip98_admin`], for a request that writes: a suspended or silenced
+/// admin is refused, as for every event of theirs ([`crate::admin_standing`]).
 pub async fn require_nip98_active_admin(
     auth_header: Option<&str>,
     request_url: &str,
@@ -253,10 +252,27 @@ pub async fn require_nip98_active_admin(
     body: Option<&[u8]>,
     env: &Env,
 ) -> Result<String, (serde_json::Value, u16)> {
+    require_nip98_active_admin_or_own(auth_header, request_url, method, body, None, env).await
+}
+
+/// [`require_nip98_active_admin`], for a request that lifts the suspension or
+/// silence of `lifts`, if that is set: an admin's own when no other admin is in
+/// good standing.
+pub async fn require_nip98_active_admin_or_own(
+    auth_header: Option<&str>,
+    request_url: &str,
+    method: &str,
+    body: Option<&[u8]>,
+    lifts: Option<&str>,
+    env: &Env,
+) -> Result<String, (serde_json::Value, u16)> {
     let admin = require_nip98_admin(auth_header, request_url, method, body, env).await?;
-    let standing = crate::trust::check_suspension(&admin, env).await;
-    match crate::relay_do::sanctions::suspension_refusal(&[standing]) {
-        Some(reason) => Err((serde_json::json!({ "error": reason }), 403)),
+    match crate::admin_standing::admin_refusal(&admin, lifts, env).await {
         None => Ok(admin),
+        Some(reason) => {
+            let failed = reason == crate::relay_do::nip42::LOOKUP_FAILED_REASON;
+            let status = if failed { 503 } else { 403 };
+            Err((serde_json::json!({ "error": reason }), status))
+        }
     }
 }

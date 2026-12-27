@@ -600,14 +600,18 @@ impl NostrRelayDO {
         if decision_window_exhausted(rows_read, decision.is_some()) {
             return KanbanGate::Refused(ApprovalRefusal::Unverifiable);
         }
+        // Whether somebody decided on their own request hangs on both.
         let decider_principal = match decision {
-            Some((ev, _)) => Some(self.effective_pubkey(&ev.pubkey).await.to_ascii_lowercase()),
+            Some((ev, _)) => match self.effective_pubkey(&ev.pubkey).await {
+                Ok(principal) => Some(principal.to_ascii_lowercase()),
+                Err(_) => return KanbanGate::Refused(ApprovalRefusal::Unverifiable),
+            },
             None => None,
         };
-        let requester_principal = self
-            .effective_pubkey(&request.pubkey)
-            .await
-            .to_ascii_lowercase();
+        let requester_principal = match self.effective_pubkey(&request.pubkey).await {
+            Ok(principal) => principal.to_ascii_lowercase(),
+            Err(_) => return KanbanGate::Refused(ApprovalRefusal::Unverifiable),
+        };
         let consumed_by = match self.kanban_consumed_by(&request_id).await {
             Ok(c) => c,
             Err(()) => return KanbanGate::Refused(ApprovalRefusal::Unverifiable),
