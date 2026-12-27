@@ -481,8 +481,9 @@ jobs:
   #       private, so that checkout failed every run and was removed.)
   #   anti-drift-lint — ADR-077 P3 / ADR-085 lint, a hard step. Rule 3 (branded
   #       operator strings) exempts the kit's reference chain id
-  #       `sidestr:dreamlab` (+ `-txbt4`), its chain JSON and repo; any other
-  #       branded string in the kit crates fails the job.
+  #       `sidestr:dreamlab` (+ `-txbt4`), its chain JSON and repo, and the
+  #       mirror repository of `sidestr:dream`; any other branded string in
+  #       the kit crates fails the job.
   #
   # Not in the ci-pass aggregator's needs: this job is deliberately cheap (no
   # Rust toolchain) and runs only when its scripts or fixtures change.

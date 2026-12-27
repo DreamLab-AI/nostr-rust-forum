@@ -144,8 +144,9 @@ fi
 
 # --- Rule 3: branded operator strings re-introduced into substrate --------
 # Operators must inject branding via forum-config/, not hardcode it back into
-# the substrate crates. The kit-repo URL in NIP-11 is allowlisted, and so is
-# the kit's reference chain id `sidestr:dreamlab` (see the awk filter below).
+# the substrate crates. The kit-repo URL in NIP-11 is allowlisted, and so are
+# the kit's reference chain id `sidestr:dreamlab` and the mirror repository of
+# `sidestr:dream` (see the awk filter below).
 BRANDED_RES=$(
   while IFS= read -r source; do
     # Rust unit-test modules are fixtures, not emitted substrate. Stop at the
@@ -161,6 +162,12 @@ BRANDED_RES=$(
         line = $0
         gsub(/DreamLab-AI\/sidestr-dreamlab(-txbt4)?/, "", line)
         gsub(/sidestr[:-]dreamlab(-txbt4)?/, "", line)
+        # The third pinned chain, `sidestr:dream` (ADR-2054): its id holds no
+        # brand string, so only its mirror repository needs stripping, and
+        # only as that exact name (not `sidestr-dreamland`, say).
+        while (match(line, /DreamLab-AI\/sidestr-dream([^A-Za-z0-9_-]|$)/)) {
+          line = substr(line, 1, RSTART - 1) substr(line, RSTART + 25)
+        }
       }
       line ~ /DreamLab|dreamlab|minimoonoir/ {
         if ($0 !~ /^[[:space:]]*\/\// &&

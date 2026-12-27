@@ -20,6 +20,31 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
     could not look a ban up, the refusal says "try again" instead.
   - The clients do not send a profile refused for a ban or mute again, and say only that a change was not saved. The BBS client
     waits for the relay's answer before it says that a profile was saved.
+- **DREAM on `sidestr:dream` beside testnet5: a third pinned wallet chain**
+  ([ADR-2054](docs/adr/ADR-2054-dream-moves-to-sidestr-dream-beside-testnet5-as-a-third-pinned-chain.md)),
+  `nostr-bbs-client-core`, both clients. DREAM is issued again on `sidestr:dream` (parent `tbtc5`, supply
+  1,000,000,000, asset id `8580a27d…a97c`, addresses `dream1…`). The wallet pins it beside the two older chains, which
+  are unchanged; nothing is offered until a deployment names it in `SIDESTR_CHAINS`, and absent that key the wallet is
+  still `sidestr:dreamlab` alone. To move, list `sidestr:dream` and leave `sidestr:dreamlab` out; to go back, edit the
+  list. DREAM held on the old chain is a different asset and does not move. New constants `TBTC5_*` and the pin
+  `DREAM_TBTC5` in `wallet/chain.rs`; `CHAIN_ID`, `DREAM_ASSET_ID`, `DEFAULT_MIRROR` and `DREAMLAB` keep their
+  meaning.
+- **A chain without a faucet shows none.** `Pin` and `ChainProfile` gain `faucet: bool` (code that builds a `Pin` by hand
+  must now set it): `true` for the two older chains, `false` for `sidestr:dream`. There the wallet page, the BBS
+  wallet, the tip panel and the poker table offer no faucet and say that a member who holds the asset can send some,
+  and `WalletStore::request_faucet` refuses without publishing. `sidestr:dream` has no poker house seat either:
+  `nostr-bbs-poker-citizen` and `nostr-bbs-sidestr-admin` still pin the two older chains.
+- **The explorer link is shown only for chains the explorer can show.** `Pin` and `ChainProfile` also gain
+  `explorer: bool`: `true` for the two older chains, `false` for `sidestr:dream`, because sidestr.com/explorer has no
+  testnet5 in its parent table and reports `unknown parent "tbtc5"` for it. There the wallet page's "How this works"
+  links to the chain's document on its mirror instead. Set `DREAM_TBTC5.explorer` to `true` when the explorer knows
+  testnet5.
+- **A deployment that stops offering `sidestr:dreamlab`** no longer shows what was read from it: balances, DREAM tip
+  totals on posts, wallet activity, pending transfers and unsettled hands there. The data stays on the old chain and
+  in each browser, and returns if the chain is offered again.
+- **`sidestr-core` 0.4.4, `sidestr-wallet` 0.5.4, `sidestr-agent` 0.6.1** are required by `nostr-bbs-client-core`,
+  `nostr-bbs-forum-client`, `nostr-bbs-poker-citizen` and `nostr-bbs-sidestr-admin`: the first versions that read a
+  chain beside `tbtc5`.
 - **A reaction, comment or report belongs where everything it names belongs**, `nostr-bbs-relay-worker`. No schema change.
   - It names a thing by an `e`, `E`, `q`, `a` or `A` tag, holding an event id or an address, or by a board's address in a
     `board` tag. The author in an address may be in capitals; its last part is compared exactly. At most eight things may
