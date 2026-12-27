@@ -7,21 +7,76 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 
 ## [Unreleased]
 
-- **The activity block on a member's profile loads**, forum client. No relay or schema change.
-  - The request is signed with a key the page holds, and the counts then cover the zones the reader can read. A signing
-    extension is not asked for it: the counts then cover the public sections, and the block says so.
+- **Copy a post's text together with its link**, `nostr-bbs-forum-client`. On a touch screen, swiping right on a post still
+  copies its link. Swiping further, past a stretch where the card resists the finger, copies the post's text as a Markdown
+  quote with the link under it. With a mouse, hold the post's Link button until "Copy text and link" shows and let go; moving
+  off the button first copies nothing. Holding the space bar on the focused button does the same. Topic rows and the BBS are
+  unchanged.
+- **Every swipe on a post or topic row works, not only the first**, `nostr-bbs-forum-client`. After one swipe the card lost
+  its `touch-action`, so the browser took later sideways swipes on it for itself and cancelled them.
 - **The relay socket always belongs to the account on the page**, `nostr-bbs-client-core` (both clients) and the forum's
   `/connect` page. No relay or schema change.
   - Switching account signs the first account out, its stored zone keys settled as at any sign-out, and opens a fresh page
-    for the second (`zone_crypto::sign_out::SignOut::switch_to`). No other sign-in replaces an account within a page.
+    for the second (`zone_crypto::sign_out::SignOut::switch_to`). No other sign-in replaces an account that is signed in.
+  - A sign-in over an account that is locked on the device signs that one out: its name, picture, alerts, notification list,
+    last place and installed-app key are removed. Its drafts, read marks, followed topics, mutes and zone keys stay under
+    its own key until it returns.
+  - A stored name and picture belong to one account and are never shown, kept or published for another. A page writes to the
+    stored session of its own account only, and logging out there ends no other account's session. Names stored by earlier
+    versions are read again from the member's profile.
+  - Mutes, recent searches, the cached section list and an administrator's notices of new members are kept per account.
+    Mutes made before this go to the account the browser holds. The muted list in Settings is the one that is applied.
   - The connection checks this itself: on a socket signed in as another account it sends and delivers nothing, closes it and
     signs in again (`RelayConnection::belong_to`). A signature by another account is not sent.
-  - An extension is never asked to sign in unprompted while it still holds a request. After a refusal, a return to the page
+  - An extension is asked to sign in unprompted at most once per connection, and not on a new one while the last request
+    made of it is unanswered. After a refusal, a return to the page
     asks again only when a minute has passed since the extension answered.
   - A signature more than 590 seconds old is not sent, because the relay takes none over ten minutes old. The extension is
     asked once more at that moment. If that does not sign in either, the page says so and only its button asks again.
   - An extension that writes its key, ids or signatures in capitals can be used. An answer that is not a valid signature has
     its own message (`relay::sign_in::SignIn::{SignerInvalid, SignerLate}`).
+- **A new version of a board card carries every tag that no field of the card speaks for**, unchanged and in order,
+  `nostr-bbs-core`, `nostr-bbs-client-core`, both clients. A tag that still says the same keeps its extra values, such as
+  the relay named beside an assignee. Tags the fields speak for are written once, from the fields.
+  - Breaking for Rust callers: `KanbanCard` and `CardInput` have a new field `tags`. Start a new version from
+    `KanbanCard::to_input`; for a new card leave `tags` empty.
+- **On the BBS agents page a card is made once for each request and follows its case from there**, `nostr-bbs-bbs-client`. A
+  rationale or delegate being typed stays when receipts, risk levels, decisions or other requests arrive. A newer version
+  of a request is a new card, because the words were about the one shown.
+- **In the BBS, a post sent again after no answer goes to the same topic with the same quote**, `nostr-bbs-bbs-client`. A post
+  with another quote is a new one. A reply box opened again on such a text quotes the same post.
+- **Only a private message that arrives after the member asked the poker house is taken for its answer**,
+  `nostr-bbs-client-core`.
+
+
+## [1.0.0-beta.28] — 2026-12-27
+
+`nostr-bbs-core`, `-config`, `-mesh` and `-rate-limit` are published at this version. `-core` gains two public items,
+`BANNED_OR_MUTED_REFUSAL` and `is_banned_or_muted_refusal`, and none of the four changes or removes any. The four move
+together, to keep one version.
+
+**Before deploying**
+
+- Check that the relay's three lookup indexes exist (section 4 of
+  `docs/runbooks/applying-pending-relay-schema-changes.md`).
+- Set `AUTH_MODE = "nip42"` on the relay, as the templates do. The rule on sanctions assumes it (ADR-2055).
+
+- **A sanction holds for a member's keys and connection, and a banned or muted member publishes only their own lists and
+  settings**, `nostr-bbs-relay-worker`, `nostr-bbs-core`, clients. No schema change.
+  - A suspension, silence, ban or mute holds for the event's author, the owner of a device key, and whoever is signed in on the
+    connection, whoever signed the event. A sanctioned member can still read and sign in.
+  - Suspended or silenced: every event is refused, an admin's too.
+  - A device key answers for its owner from the moment it is registered.
+  - Banned or muted: they can still save their contacts (kind 3), relay lists (10002), message relays (10050) and application
+    data (30078), and use remote signing (24133). Every other kind is refused, profiles (0) and private messages (1059)
+    included, and so is any kind the relay does not know. Admins are exempt.
+  - A ban and a mute allow the same. A ban ends when it is lifted; a mute also ends at its end time, if it has one.
+  - The refusal of a banned or muted member is final: "blocked: a banned or muted member cannot publish this". When the relay
+    could not look a ban up, the refusal says "try again" instead.
+  - The clients do not send a profile refused for a ban or mute again, and say only that a change was not saved.
+- **New cards and events get random names**, `nostr-bbs-bbs-client`. The BBS client makes them with the shared builders, as the
+  forum client does. Cards and events stored earlier keep their names and work as before. A new event also carries the tag
+  `t` = `calendar-event`, as the forum client's events do.
 - **A signing extension is asked for little that nobody pressed for**, `nostr-bbs-client-core`, the forum client and the BBS
   client. No relay or schema change.
   - Read marks and followed topics are read from the relay and written back at the end of a run the member starts ("Check
@@ -35,8 +90,7 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
   - An extension signs a member's first profile only in a run they start, after the relay has said that there is none. It is
     not asked on a page load.
   - With an extension, the poker table asks the house for its tables when the member presses "Ask the house" (in the BBS,
-    "Ping house"). Opening the table asks the extension for nothing. Only a private message that arrives after that press is
-    taken for the house's answer.
+    "Ping house"). Opening the table asks the extension for nothing.
 - **A form can be left while the relay takes its time**, `nostr-bbs-client-core` (`relay::{not_done, unless_kept}`,
   `stores::unanswered::send_same`), the forum client and the BBS client. No relay or schema change.
   - A forum reply that is refused, or not answered, after the member has left the topic is kept as that topic's draft, and
@@ -45,8 +99,7 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
   - The reload onto a new build of the forum waits while a reply is on its way, so that one that is refused is kept.
   - In the BBS, "Send" is off for a text that is on its way, also after the member has left and come back, and a box that
     still holds a post is cleared when the relay accepts it. When the relay does not answer, "Send" sends the same event
-    again, of which the relay stores one, as long as the topic and the post it quotes are the same. A reply box opened again
-    on such a text quotes the same post. This holds until the page is reloaded.
+    again, of which the relay stores one. This holds until the page is reloaded.
   - An edit, an event or a forum topic that fails after its form has closed is not kept; the message says so.
   - When the relay does not answer, the message says that there was no answer, and to check before sending again.
   - The BBS says that a post was deleted only once the relay has accepted the deletion, and shows a refusal.
@@ -121,14 +174,6 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 - **The new-card and new-board forms open at the top of the board page** in the forum client, not below the columns.
 - **The workspace command box in the BBS starts empty after a window key (`T0` to `T5`)**, `nostr-bbs-client-core`, as it does
   after a confirmed window switch. The other keys leave the line as it is.
-- **A new version of a board card carries every tag that no field of the card speaks for**, unchanged and in order,
-  `nostr-bbs-core`, `nostr-bbs-client-core`, both clients. A tag that still says the same keeps its extra values, such as
-  the relay named beside an assignee. Tags the fields speak for are written once, from the fields.
-  - Breaking for Rust callers: `KanbanCard` and `CardInput` have a new field `tags`. Start a new version from
-    `KanbanCard::to_input`; for a new card leave `tags` empty.
-- **On the BBS agents page a card is made once for each request and follows its case from there**, `nostr-bbs-bbs-client`. A
-  rationale or delegate being typed stays when receipts, risk levels, decisions or other requests arrive. A newer version
-  of a request is a new card, because the words were about the one shown.
 
 ## [1.0.0-beta.27] — 2026-12-23
 

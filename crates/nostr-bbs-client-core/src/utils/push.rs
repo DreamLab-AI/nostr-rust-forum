@@ -17,7 +17,6 @@
 
 use std::rc::Rc;
 
-use gloo::storage::{LocalStorage, Storage};
 use nostr_bbs_core::push::PushPrefs;
 use nostr_bbs_core::signer::Signer;
 use serde::Deserialize;
@@ -26,6 +25,7 @@ use wasm_bindgen_futures::JsFuture;
 
 use crate::auth::nip98::{fetch_with_nip98_get_signer, fetch_with_nip98_post_signer};
 use crate::utils::relay_url::relay_api_base;
+use crate::utils::web_storage::Area;
 
 #[wasm_bindgen(module = "/js/push.js")]
 extern "C" {
@@ -130,16 +130,18 @@ pub fn needs_install() -> bool {
 
 /// Whether this device currently holds a registered push subscription.
 pub fn active_on_device() -> bool {
-    LocalStorage::get::<String>(ACTIVE_KEY).is_ok_and(|v| v == "1")
+    Area::Local
+        .get_json::<String>(ACTIVE_KEY)
+        .is_some_and(|v| v == "1")
 }
 
 fn set_active(on: bool) {
     if on {
-        let _ = LocalStorage::set(ACTIVE_KEY, "1");
-        let _ = LocalStorage::set(REFRESHED_KEY, js_sys::Date::now().to_string());
+        Area::Local.set_json(ACTIVE_KEY, "1");
+        Area::Local.set_json(REFRESHED_KEY, &js_sys::Date::now().to_string());
     } else {
-        LocalStorage::delete(ACTIVE_KEY);
-        LocalStorage::delete(REFRESHED_KEY);
+        Area::Local.remove(ACTIVE_KEY);
+        Area::Local.remove(REFRESHED_KEY);
     }
 }
 
@@ -293,6 +295,12 @@ pub fn request_permission_now() -> Option<js_sys::Promise> {
 
 /// Subscribe in the browser, register with the relay, store drain credentials.
 async fn register(signer: &dyn Signer, vapid_public_key: &str, brand: &str) -> Result<(), String> {
+    // Not for an account that another window has since replaced.
+    let may = || match crate::auth::may_store_for(signer.public_key()) {
+        true => Ok(()),
+        false => Err("Another account is signed in on this device now.".to_string()),
+    };
+    may()?;
     let endpoint = resolve(js_subscribe(vapid_public_key))
         .await?
         .as_string()
@@ -304,6 +312,7 @@ async fn register(signer: &dyn Signer, vapid_public_key: &str, brand: &str) -> R
         .map_err(|e| format!("Could not register this device: {e}"))?;
     let reply: SubscribeReply = serde_json::from_str(&reply)
         .map_err(|_| "Unexpected reply from the server.".to_string())?;
+    may()?;
     resolve(js_store_cfg(&drain_cfg_json(
         &api,
         &reply.id,
@@ -311,11 +320,13 @@ async fn register(signer: &dyn Signer, vapid_public_key: &str, brand: &str) -> R
         brand,
     )))
     .await?;
-    LocalStorage::set(
+    Area::Local.set_json(
         CFG_KEY,
-        drain_cfg_json(&api, &reply.id, &reply.token, brand),
-    )
-    .map_err(|e| format!("Could not retain logout credentials: {e}"))?;
+        &drain_cfg_json(&api, &reply.id, &reply.token, brand),
+    );
+    if Area::Local.get(CFG_KEY).is_none() {
+        return Err("Could not retain logout credentials.".to_string());
+    }
     set_active(true);
     Ok(())
 }
@@ -341,8 +352,8 @@ pub fn teardown_request(cfg_json: &str) -> Option<(String, String)> {
 /// the credentials. Each step runs even if an earlier one fails: leaving the
 /// device marked active with a live drain token would keep waking it.
 pub async fn disable() -> Result<(), String> {
-    if let Some((url, body)) = LocalStorage::get::<String>(CFG_KEY)
-        .ok()
+    if let Some((url, body)) = Area::Local
+        .get_json::<String>(CFG_KEY)
         .and_then(|cfg| teardown_request(&cfg))
     {
         if let Some(window) = web_sys::window() {
@@ -358,7 +369,7 @@ pub async fn disable() -> Result<(), String> {
     }
     let _ = resolve(js_unsubscribe()).await;
     let _ = resolve(js_clear_cfg()).await;
-    LocalStorage::delete(CFG_KEY);
+    Area::Local.remove(CFG_KEY);
     set_active(false);
     Ok(())
 }
@@ -370,15 +381,15 @@ pub fn teardown_on_logout() {
     if !active_on_device() {
         return;
     }
-    if let Some((url, body)) = LocalStorage::get::<String>(CFG_KEY)
-        .ok()
+    if let Some((url, body)) = Area::Local
+        .get_json::<String>(CFG_KEY)
         .and_then(|cfg| teardown_request(&cfg))
     {
         js_beacon(&url, &body);
     }
-    LocalStorage::delete(CFG_KEY);
+    Area::Local.remove(CFG_KEY);
     set_active(false);
-    wasm_bindgen_futures::spawn_local(async {
+    crate::utils::host::spawn_local(async {
         let _ = resolve(js_unsubscribe()).await;
         let _ = resolve(js_clear_cfg()).await;
     });
@@ -396,8 +407,11 @@ pub async fn refresh_if_due(signer: Rc<dyn Signer>, brand: String) {
         set_active(false);
         return;
     }
-    let last = LocalStorage::get::<String>(REFRESHED_KEY)
-        .ok()
+    if !crate::auth::may_store_for(signer.public_key()) {
+        return;
+    }
+    let last = Area::Local
+        .get_json::<String>(REFRESHED_KEY)
         .and_then(|s| s.parse::<f64>().ok());
     if !refresh_due(js_sys::Date::now(), last) {
         return;
@@ -406,7 +420,7 @@ pub async fn refresh_if_due(signer: Rc<dyn Signer>, brand: String) {
     // bearer token, so two tabs refreshing together would leave the relay
     // holding one token and IndexedDB the other. The stamp makes the second
     // tab see the refresh as not due.
-    let _ = LocalStorage::set(REFRESHED_KEY, js_sys::Date::now().to_string());
+    Area::Local.set_json(REFRESHED_KEY, &js_sys::Date::now().to_string());
     if let Some(cfg) = fetch_config().await {
         if let Err(e) = register(signer.as_ref(), &cfg.public_key, &brand).await {
             web_sys::console::warn_1(&format!("[push] refresh failed: {e}").into());

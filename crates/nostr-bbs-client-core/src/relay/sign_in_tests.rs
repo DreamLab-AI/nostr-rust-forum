@@ -807,6 +807,20 @@ fn a_socket_of_another_account_is_closed_before_anything_is_sent() {
 }
 
 #[test]
+fn what_waits_for_its_turn_does_not_go_out_on_another_account_s_socket() {
+    let (c, page) = tied();
+    c.test_clear_sent();
+    c.with_inner(|rc| super::queue_paced(rc, "a frame".to_string()));
+    let waiting = ["a frame"];
+    // The turn comes after the page has another account.
+    *page.borrow_mut() = Some("cd".into());
+    assert!(c.test_drain().is_empty());
+    assert_eq!(c.test_sent(), waiting);
+    *page.borrow_mut() = Some(ME.into());
+    assert_eq!(c.test_drain(), waiting);
+}
+
+#[test]
 fn a_socket_already_closed_stays_closed() {
     let (c, page) = tied();
     c.disconnect();

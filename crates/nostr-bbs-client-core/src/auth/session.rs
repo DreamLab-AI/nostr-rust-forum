@@ -3,7 +3,6 @@
 //! Handles localStorage read/write for `StoredSession`, pagehide/pageshow
 //! listeners for zeroizing the in-memory private key, and session restoration.
 
-use gloo::storage::{LocalStorage, Storage};
 use leptos::leptos_dom::helpers::set_timeout;
 use leptos::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -16,6 +15,7 @@ use std::rc::Rc;
 use send_wrapper::SendWrapper;
 
 use super::{AccountStatus, AuthPhase, AuthState, AuthStore, KeyPersistence, STORAGE_KEY};
+use crate::utils::web_storage::Area;
 use nostr_bbs_core::signer::Signer;
 
 /// Storage key for the local-key privkey.
@@ -63,6 +63,51 @@ pub(super) struct StoredSession {
     pub account_status: AccountStatus,
     #[serde(rename = "nsecBackedUp")]
     pub nsec_backed_up: bool,
+    /// Whether `nickname` and `avatar` are known to be this account's own:
+    /// from its published profile, or typed by its member. In a session stored
+    /// before this was recorded they may not be, and are not used.
+    #[serde(rename = "profileIsOwn", default)]
+    pub profile_is_own: bool,
+}
+
+/// What a sign-in takes over from the account's own stored session.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Kept {
+    pub nickname: Option<String>,
+    pub avatar: Option<String>,
+    pub account_status: AccountStatus,
+    pub nsec_backed_up: bool,
+}
+
+impl From<Kept> for StoredSession {
+    fn from(kept: Kept) -> Self {
+        Self {
+            nickname: kept.nickname,
+            avatar: kept.avatar,
+            account_status: kept.account_status,
+            nsec_backed_up: kept.nsec_backed_up,
+            profile_is_own: true,
+            ..Self::default()
+        }
+    }
+}
+
+impl StoredSession {
+    /// Whether this is `account`'s session.
+    pub(super) fn is_of(&self, account: &str) -> bool {
+        self.public_key
+            .as_deref()
+            .is_some_and(|pk| pk.eq_ignore_ascii_case(account))
+    }
+
+    /// The session without a name and picture not known to be the account's.
+    fn with_own_profile(mut self) -> Self {
+        if !self.profile_is_own {
+            self.nickname = None;
+            self.avatar = None;
+        }
+        self
+    }
 }
 
 impl Default for StoredSession {
@@ -78,6 +123,7 @@ impl Default for StoredSession {
             avatar: None,
             account_status: AccountStatus::Incomplete,
             nsec_backed_up: false,
+            profile_is_own: false,
         }
     }
 }
@@ -105,18 +151,6 @@ impl PrivkeyMem {
 
 // -- privkey storage helpers ----------------------------------------------------
 
-fn local_storage() -> Option<web_sys::Storage> {
-    web_sys::window()
-        .and_then(|w| w.local_storage().ok())
-        .flatten()
-}
-
-fn session_storage() -> Option<web_sys::Storage> {
-    web_sys::window()
-        .and_then(|w| w.session_storage().ok())
-        .flatten()
-}
-
 /// Whether to persist the raw private key to durable localStorage.
 ///
 /// Defaults to **on** (operator decision 2026-11-28: members were scanning
@@ -127,12 +161,7 @@ fn session_storage() -> Option<web_sys::Storage> {
 /// per device by unticking "Stay signed in on this device", which stores
 /// [`REMEMBER_OFF`]; signing out always removes the key.
 fn remember_me() -> bool {
-    remember_from_flag(
-        local_storage()
-            .and_then(|s| s.get_item(REMEMBER_ME_KEY).ok())
-            .flatten()
-            .as_deref(),
-    )
+    remember_from_flag(Area::Local.get(REMEMBER_ME_KEY).as_deref())
 }
 
 /// The remember-me choice a stored flag value stands for.
@@ -152,9 +181,7 @@ pub(super) fn remember_from_flag(flag: Option<&str>) -> bool {
 /// scope. Only meaningful for nsec/local-key logins — passkey / NIP-07 never
 /// persist a raw key, so this flag does not affect them.
 pub(super) fn set_remember_me(enabled: bool) {
-    if let Some(storage) = local_storage() {
-        let _ = storage.set_item(REMEMBER_ME_KEY, if enabled { "true" } else { REMEMBER_OFF });
-    }
+    Area::Local.set(REMEMBER_ME_KEY, if enabled { "true" } else { REMEMBER_OFF });
 }
 
 /// What [`save_privkey_session`] does to one storage area.
@@ -315,27 +342,17 @@ pub(super) fn judge_stored_keys(
 /// NOT be persisted via this path; they re-derive from PRF on every login.
 pub(super) fn save_privkey_session(hex: &str, pubkey: &str, persistence: KeyPersistence) {
     let plan = privkey_plan(persistence, remember_me());
-    for (storage, action) in [
-        (local_storage(), plan.local),
-        (session_storage(), plan.session),
-    ] {
-        let Some(storage) = storage else { continue };
+    for (area, action) in [(Area::Local, plan.local), (Area::Session, plan.session)] {
         match action {
-            SlotAction::Write => {
-                let _ = storage.set_item(SESSION_PRIVKEY_KEY, hex);
-            }
-            SlotAction::Remove => {
-                let _ = storage.remove_item(SESSION_PRIVKEY_KEY);
-            }
+            SlotAction::Write => area.set(SESSION_PRIVKEY_KEY, hex),
+            SlotAction::Remove => area.remove(SESSION_PRIVKEY_KEY),
             SlotAction::RemoveIfOtherKey => {
-                let stale = storage
-                    .get_item(SESSION_PRIVKEY_KEY)
-                    .ok()
-                    .flatten()
+                let stale = area
+                    .get(SESSION_PRIVKEY_KEY)
                     .map(zeroize::Zeroizing::new)
                     .is_some_and(|stored| is_other_key(&stored, pubkey));
                 if stale {
-                    let _ = storage.remove_item(SESSION_PRIVKEY_KEY);
+                    area.remove(SESSION_PRIVKEY_KEY);
                 }
             }
         }
@@ -345,12 +362,8 @@ pub(super) fn save_privkey_session(hex: &str, pubkey: &str, persistence: KeyPers
 /// The private key hex in localStorage (the default scope, shared by every
 /// window) and in this window's sessionStorage ("stay signed in" unticked).
 fn stored_privkeys() -> [Option<zeroize::Zeroizing<String>>; 2] {
-    [local_storage(), session_storage()].map(|storage| {
-        storage
-            .and_then(|s| s.get_item(SESSION_PRIVKEY_KEY).ok())
-            .flatten()
-            .map(zeroize::Zeroizing::new)
-    })
+    [Area::Local, Area::Session]
+        .map(|area| area.get(SESSION_PRIVKEY_KEY).map(zeroize::Zeroizing::new))
 }
 
 /// The stored private key hex: localStorage's, else this window's.
@@ -359,109 +372,76 @@ pub(super) fn read_privkey_session() -> Option<String> {
     kept.or(window).map(|hex| hex.to_string())
 }
 
-/// Remove the private key from one storage area.
-fn remove_privkey(storage: Option<web_sys::Storage>) {
-    if let Some(storage) = storage {
-        let _ = storage.remove_item(SESSION_PRIVKEY_KEY);
-    }
-}
-
 /// Clear privkey from both storage areas. Called on explicit logout.
 pub(super) fn clear_privkey_session() {
-    remove_privkey(local_storage());
-    remove_privkey(session_storage());
+    Area::Local.remove(SESSION_PRIVKEY_KEY);
+    Area::Session.remove(SESSION_PRIVKEY_KEY);
 }
 
 // -- Session persistence helpers ----------------------------------------------
 
+/// The stored session, with only a name and picture that are its account's own.
+pub(super) fn stored_session() -> Option<StoredSession> {
+    let json: String = Area::Local.get_json(STORAGE_KEY)?;
+    let stored: StoredSession = serde_json::from_str(&json).ok()?;
+    Some(stored.with_own_profile())
+}
+
+/// Make `stored` this browser's session. Never includes private keys.
+pub(super) fn save_session(stored: &StoredSession) {
+    if let Ok(json) = serde_json::to_string(stored) {
+        Area::Local.set_json(STORAGE_KEY, &json);
+    }
+}
+
+/// Remove the stored session.
+pub(super) fn remove_session() {
+    Area::Local.remove(STORAGE_KEY);
+}
+
+/// What the stored session keeps for `account`: nothing when it is another
+/// account's, or when there is none.
+pub(super) fn kept_for(account: &str) -> Kept {
+    match stored_session().filter(|s| s.is_of(account)) {
+        Some(s) => Kept {
+            nickname: s.nickname,
+            avatar: s.avatar,
+            account_status: s.account_status,
+            nsec_backed_up: s.nsec_backed_up,
+        },
+        None => Kept {
+            nickname: None,
+            avatar: None,
+            account_status: AccountStatus::Incomplete,
+            nsec_backed_up: false,
+        },
+    }
+}
+
+/// Change the stored session if it is `account`'s. A page can outlive its
+/// account's session: another window signs somebody else in. What it then
+/// writes is dropped.
+pub(super) fn update_session(account: &str, change: impl FnOnce(&mut StoredSession)) {
+    if let Some(mut stored) = stored_session().filter(|s| s.is_of(account)) {
+        change(&mut stored);
+        save_session(&stored);
+    }
+}
+
+// -- Session restore ----------------------------------------------------------
+
 impl AuthStore {
-    /// Read existing metadata from localStorage without modifying state.
-    pub(super) fn read_existing_metadata(
-        &self,
-    ) -> (Option<String>, Option<String>, AccountStatus, bool) {
-        let json_str: Result<String, _> = LocalStorage::get(STORAGE_KEY);
-        if let Ok(ref s) = json_str {
-            if let Ok(stored) = serde_json::from_str::<StoredSession>(s) {
-                return (
-                    stored.nickname,
-                    stored.avatar,
-                    stored.account_status,
-                    stored.nsec_backed_up,
-                );
-            }
-        }
-        (None, None, AccountStatus::Incomplete, false)
-    }
-
-    /// Like [`Self::read_existing_metadata`], but only when the stored session
-    /// belongs to `pubkey`. Signing in as a DIFFERENT key must not inherit the
-    /// previous account's nickname and avatar: the welcome screen and the
-    /// sign-in sheet's "check your name is shown" step would otherwise confirm
-    /// the wrong identity.
-    pub(super) fn read_metadata_for(
-        &self,
-        pubkey: &str,
-    ) -> (Option<String>, Option<String>, AccountStatus, bool) {
-        match self.stored_session_pubkey() {
-            Some(stored) if stored.eq_ignore_ascii_case(pubkey) => self.read_existing_metadata(),
-            _ => (None, None, AccountStatus::Incomplete, false),
-        }
-    }
-
-    /// Pubkey of the session persisted in localStorage (any login method),
-    /// if one exists. Public data only.
-    pub(super) fn stored_session_pubkey(&self) -> Option<String> {
-        let json: String = LocalStorage::get(STORAGE_KEY).ok()?;
-        serde_json::from_str::<StoredSession>(&json)
-            .ok()?
-            .public_key
-    }
-
-    /// Persist session data to localStorage (never includes private keys).
-    pub(super) fn save_session(&self, stored: &StoredSession) {
-        if let Ok(json) = serde_json::to_string(stored) {
-            let _ = LocalStorage::set(STORAGE_KEY, json);
-        }
-    }
-
-    /// Update a single field in the stored session.
-    #[allow(dead_code)]
-    pub(super) fn update_storage_field<F: FnOnce(&mut StoredSession)>(&self, f: F) {
-        let json_str: Result<String, _> = LocalStorage::get(STORAGE_KEY);
-        if let Ok(ref s) = json_str {
-            if let Ok(mut stored) = serde_json::from_str::<StoredSession>(s) {
-                f(&mut stored);
-                if let Ok(new_json) = serde_json::to_string(&stored) {
-                    let _ = LocalStorage::set(STORAGE_KEY, new_json);
-                }
-            }
-        }
-    }
-
     /// Restore session from localStorage on page load.
     ///
     /// Only pubkey and profile metadata are restored. Passkey users must
     /// re-authenticate to re-derive the privkey.
     pub(super) fn restore_session(&self) {
-        let json_str: Result<String, _> = LocalStorage::get(STORAGE_KEY);
-        let json_str = match json_str {
-            Ok(s) => s,
-            Err(_) => {
-                self.state.update(|s| s.is_ready = true);
-                return;
-            }
+        let Some(stored) = stored_session() else {
+            // Nothing stored, or nothing readable.
+            remove_session();
+            self.state.update(|s| s.is_ready = true);
+            return;
         };
-
-        let parsed: Result<StoredSession, _> = serde_json::from_str(&json_str);
-        let stored = match parsed {
-            Ok(s) => s,
-            Err(_) => {
-                LocalStorage::delete(STORAGE_KEY);
-                self.state.update(|s| s.is_ready = true);
-                return;
-            }
-        };
-
         if stored.is_passkey {
             if let Some(ref pubkey) = stored.public_key {
                 self.state.set(AuthState {
@@ -556,7 +536,7 @@ impl AuthStore {
                         drop_kept,
                     } => {
                         if drop_kept {
-                            remove_privkey(local_storage());
+                            Area::Local.remove(SESSION_PRIVKEY_KEY);
                         }
                         // Register a Signer for downstream features
                         // (pod, search, NIP-98). Without this, the signer
@@ -582,13 +562,6 @@ impl AuthStore {
                             is_local_key: true,
                             extension_name: None,
                         });
-                        // Refresh nickname/avatar from the relay so a
-                        // session persisted before the display name was
-                        // saved (or updated on another device) still shows
-                        // the real identity, not a truncated pubkey (QA
-                        // #11). Fire-and-forget, silent on failure, and
-                        // never overwrites an in-session edit.
-                        self.hydrate_profile_from_relay(pubkey.clone());
                         return;
                     }
                     StoredKey::Refuse => {
@@ -597,7 +570,7 @@ impl AuthStore {
                                 .into(),
                         );
                         clear_privkey_session();
-                        LocalStorage::delete(STORAGE_KEY);
+                        remove_session();
                         self.state.set(AuthState {
                             is_ready: true,
                             ..AuthState::default()
@@ -608,7 +581,7 @@ impl AuthStore {
                         web_sys::console::warn_1(
                             &"[auth] this window's key is another account's; dropped it".into(),
                         );
-                        remove_privkey(session_storage());
+                        Area::Session.remove(SESSION_PRIVKEY_KEY);
                     }
                     StoredKey::Absent => {}
                 }

@@ -244,7 +244,7 @@ pub async fn handle_resolve_report(mut req: Request, env: &Env) -> Result<Respon
     let auth_header = req.headers().get("Authorization").ok().flatten();
     let body_bytes = req.bytes().await?;
 
-    let admin_pubkey = match auth::require_nip98_admin(
+    let admin_pubkey = match auth::require_nip98_active_admin(
         auth_header.as_deref(),
         &request_url,
         "POST",

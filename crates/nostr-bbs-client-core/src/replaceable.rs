@@ -8,7 +8,8 @@
 //! never "none".
 
 use crate::dm::opening::{in_time, offer_extra, withdraw_extra, Extra};
-use crate::relay::{not_done, Filter, OneShot, RelayConnection};
+use crate::relay::{Filter, OneShot, RelayConnection};
+use crate::toast::{not_saved, ToastVariant};
 use crate::utils::host;
 use nostr_bbs_core::{
     governance::extract_d_tag, signer::Signer, verify_event_strict, NostrEvent, UnsignedEvent,
@@ -125,18 +126,17 @@ impl Carried {
 }
 
 /// Sign `event`, publish it, and wait until the relay has taken it. The error
-/// is what to tell the member: `failed` with the reason, or that there was no
-/// answer.
+/// is what to tell the member and how to show it ([`not_saved`]).
 pub async fn publish_replacement(
     relay: &RelayConnection,
     signer: &dyn Signer,
     event: UnsignedEvent,
     failed: &str,
-) -> Result<NostrEvent, String> {
+) -> Result<NostrEvent, (String, ToastVariant)> {
     let signed = signer.sign_event(event).await;
-    let signed = signed.map_err(|e| format!("{failed}: {e}"))?;
+    let signed = signed.map_err(|e| (format!("{failed}: {e}"), ToastVariant::Error))?;
     let answer = relay.publish_and_wait(&signed).await;
-    answer.map_err(|why| not_done(failed, &why))?;
+    answer.map_err(|why| not_saved(failed, &why))?;
     Ok(signed)
 }
 
@@ -425,7 +425,7 @@ mod tests {
             let event = Carried::from(&signed(0, 5, "old"));
             let event = event.into_event(me.public_key(), 0, "new".into());
             let sent = publish_replacement(&conn, &me, event, "Not saved").await;
-            *done.borrow_mut() = Some(sent.map(Some));
+            *done.borrow_mut() = Some(sent.map(Some).map_err(|(said, _)| said));
         });
         settle();
         let sent = relay.test_sent();
@@ -452,6 +452,14 @@ mod tests {
         settle();
         let why = out.borrow_mut().take().unwrap().unwrap_err();
         assert_eq!(why, "Not saved: blocked: no");
+
+        // A banned or muted member reads only that.
+        let (relay, id, out) = replacing();
+        let banned = nostr_bbs_core::BANNED_OR_MUTED_REFUSAL;
+        relay.test_feed(&serde_json::json!(["OK", id, false, banned]));
+        settle();
+        let why = out.borrow_mut().take().unwrap().unwrap_err();
+        assert_eq!(why, "Your change was not saved.");
 
         let (_relay, _, out) = replacing();
         advance(crate::relay::ANSWER_WAIT_MS as u64);

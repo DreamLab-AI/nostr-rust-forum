@@ -5,7 +5,6 @@
 //! no re-fetching on navigation. Channel metadata is cached to localStorage
 //! for instant hydration on subsequent visits (stale-while-revalidate).
 
-use gloo::storage::{LocalStorage, Storage};
 use leptos::prelude::*;
 use nostr_bbs_core::NostrEvent;
 use serde::{Deserialize, Serialize};
@@ -21,6 +20,7 @@ use crate::stores::tombstones::{self, Target, Tombstones, LOCAL_DELETER};
 use crate::stores::zones::Zone;
 use crate::topics::section_stats::{SectionStats, SectionStatsState, SECTION_STATS_TIMEOUT_MS};
 use crate::utils::lookup::SyncReceipt;
+use crate::utils::web_storage::Area;
 use crate::zone_crypto::store::{is_restored_original, ZoneKeyStore};
 
 mod topic_pages;
@@ -92,6 +92,10 @@ pub fn heal_cached_sections(channels: &mut [ChannelMeta], zones: &[Zone]) {
 /// continue to deserialize (extra fields are ignored by `serde_json`).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct CachedData {
+    /// Whose list it is (`None`: a visitor's). The relay shows an account the
+    /// sections of its own zones, so no other account is shown it.
+    #[serde(default)]
+    owner: Option<String>,
     #[serde(default)]
     channels: Vec<ChannelMeta>,
     #[serde(default)]
@@ -290,6 +294,10 @@ pub struct ChannelStore {
     /// The topics open as numbered pages ([`Self::open_topic_page`]): each
     /// one's request, shown page and live posts.
     topic_pages: topic_pages::TopicPages,
+    /// Whose channel list this is; see [`Self::follow`].
+    owner: StoredValue<Option<String>>,
+    /// The channels the relay has sent, as opposed to cached ones.
+    relay_ids: StoredValue<HashSet<String>>,
 }
 
 /// Deliveries of a channel's `ensure_subscribed` REQ, snapshotted at its
@@ -303,10 +311,10 @@ struct FirstPageSnapshot {
 }
 
 impl ChannelStore {
-    fn new() -> Self {
+    fn new(owner: Option<String>) -> Self {
         // Hydrate from localStorage cache for instant render
         let store = Self::with_state(
-            Self::load_cache(),
+            Self::load_cache(owner),
             deletion_sync::load(DeletionScope::Channels),
         );
         store.prune_on_admin_answers();
@@ -336,6 +344,8 @@ impl ChannelStore {
         let tombstones = Tombstones::from_persisted(&[&deletions.sealed, &deletions.held]);
 
         Self {
+            owner: StoredValue::new(cached.owner),
+            relay_ids: StoredValue::new(HashSet::new()),
             channels: RwSignal::new(cached.channels),
             last_active: RwSignal::new(cached.last_active),
             channel_messages: RwSignal::new(HashMap::new()),
@@ -662,18 +672,43 @@ impl ChannelStore {
             .collect()
     }
 
-    fn load_cache() -> CachedData {
-        let json: Result<String, _> = LocalStorage::get(CACHE_KEY);
-        let mut data: CachedData = json
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
+    /// The cached list, if it is `owner`'s; else an empty one for `owner`.
+    fn load_cache(owner: Option<String>) -> CachedData {
+        let mut data = Area::Local
+            .get_json::<String>(CACHE_KEY)
+            .and_then(|s| serde_json::from_str::<CachedData>(&s).ok())
+            .filter(|cached| cached.owner == owner)
+            .unwrap_or_else(|| CachedData {
+                owner,
+                ..CachedData::default()
+            });
         heal_cached_sections(&mut data.channels, &crate::stores::zones::load_zones());
         data
     }
 
+    /// The page is `owner`'s from now on. What was only cached for another
+    /// account goes; what the relay has sent this page stays.
+    fn follow(&self, owner: Option<String>) {
+        if self.owner.with_value(|o| *o == owner) {
+            return;
+        }
+        let anothers = self.owner.with_value(Option::is_some);
+        self.owner.set_value(owner);
+        if anothers {
+            self.relay_ids.with_value(|ids| {
+                self.channels
+                    .maybe_update(|list| retain_relay_channels(list, ids));
+                self.last_active
+                    .update(|m| m.retain(|id, _| ids.contains(id)));
+                self.meta_updated_at
+                    .update(|m| m.retain(|id, _| ids.contains(id)));
+            });
+        }
+    }
+
     fn save_cache(&self) {
         let data = CachedData {
+            owner: self.owner.get_value(),
             // ADR-2037: `section` is cached as the raw tag, so a cache read by
             // a build without pin support routes as it always did.
             channels: self
@@ -684,10 +719,10 @@ impl ChannelStore {
                 .collect(),
             last_active: self.last_active.get_untracked(),
             meta_updated_at: self.meta_updated_at.get_untracked(),
-            synced_at: (js_sys::Date::now() / 1000.0) as u64,
+            synced_at: (crate::utils::host::now_ms() / 1000.0) as u64,
         };
         if let Ok(json) = serde_json::to_string(&data) {
-            let _ = LocalStorage::set(CACHE_KEY, json);
+            Area::Local.set_json(CACHE_KEY, &json);
         }
     }
 
@@ -711,8 +746,7 @@ impl ChannelStore {
         let store = *self;
 
         // Track which channel IDs came from the relay (vs stale cache)
-        let relay_ids = Rc::new(std::cell::RefCell::new(HashSet::<String>::new()));
-        let relay_ids_for_event = relay_ids.clone();
+        let relay_ids = self.relay_ids;
 
         // Kind 5: NIP-09 deletion — removes the target post and tombstones its
         // id. Shared by this subscription and its deletion pages.
@@ -738,7 +772,9 @@ impl ChannelStore {
         let on_event = Rc::new(move |event: NostrEvent| {
             match event.kind {
                 40 => {
-                    relay_ids_for_event.borrow_mut().insert(event.id.clone());
+                    relay_ids.update_value(|ids| {
+                        ids.insert(event.id.clone());
+                    });
 
                     let (name, description, picture) = parse_channel_content(&event.content);
                     let section = event
@@ -810,7 +846,7 @@ impl ChannelStore {
         let on_eose = Rc::new(move |authed: bool| {
             // Prune channels that were in the cache but NOT received from relay
             // (they were deleted or the DB was wiped)
-            let ids = relay_ids.borrow();
+            let ids = relay_ids.get_value();
             if ids.is_empty() {
                 // Empty EOSE. Only trust it as "the relay has no channels" when
                 // there is nothing displayed to lose. If channels are already
@@ -2464,7 +2500,11 @@ impl ChannelStore {
 
 /// Provide the channel store. Call once in App root.
 pub fn provide_channel_store() {
-    provide_context(ChannelStore::new());
+    let auth = use_context::<crate::auth::AuthStore>();
+    let on_page = move || auth.and_then(|a| a.state().with(|s| s.pubkey.clone()));
+    let store = ChannelStore::new(untrack(on_page));
+    provide_context(store);
+    Effect::new(move |_| store.follow(on_page()));
 }
 
 /// Get the channel store from context.
@@ -2818,6 +2858,39 @@ mod channel_list_tests {
             picture: String::new(),
             created_at: 1,
         }
+    }
+
+    #[test]
+    fn a_cached_channel_list_is_for_the_account_it_was_read_by() {
+        let reactive = Owner::new();
+        reactive.set();
+        let (a, b) = (Some("aa".to_string()), Some("bb".to_string()));
+        let ids = |s: &ChannelStore| -> Vec<String> {
+            s.channels
+                .with_untracked(|l| l.iter().map(|c| c.id.clone()).collect())
+        };
+        let page = |owner: &Option<String>| {
+            ChannelStore::with_state(ChannelStore::load_cache(owner.clone()), Default::default())
+        };
+        let store = page(&a);
+        store.channels.set(vec![meta("members"), meta("public")]);
+        store.save_cache();
+        assert_eq!(ids(&page(&a)), ["members", "public"]);
+        assert!(ids(&page(&b)).is_empty() && ids(&page(&None)).is_empty());
+
+        // The other account signs in on the page: what the relay sent it since
+        // stays, what was cached goes.
+        let store = page(&a);
+        store.relay_ids.update_value(|r| {
+            r.insert("public".into());
+        });
+        store.follow(a.clone());
+        assert_eq!(ids(&store).len(), 2);
+        store.follow(b.clone());
+        assert_eq!(ids(&store), ["public"]);
+        store.save_cache();
+        assert_eq!(ids(&page(&b)), ["public"]);
+        assert!(ids(&page(&a)).is_empty());
     }
 
     #[test]

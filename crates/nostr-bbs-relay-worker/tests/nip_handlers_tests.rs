@@ -15,8 +15,8 @@
 
 use nostr_bbs_core::event::NostrEvent;
 use nostr_bbs_relay_worker::test_exports::{
-    d_tag_value, event_matches_filters, event_treatment, is_ban_gated_kind, response_admission,
-    tag_value, EventTreatment, NostrFilter, ResponseAdmission,
+    allowed_while_sanctioned, d_tag_value, event_matches_filters, event_treatment,
+    response_admission, tag_value, EventTreatment, NostrFilter, ResponseAdmission,
 };
 
 // ---------------------------------------------------------------------------
@@ -724,47 +724,52 @@ fn refusal_reasons_distinguish_the_two_blocked_cases() {
 }
 
 // ---------------------------------------------------------------------------
-// Finding-4: moderation ban gate covers all user-content kinds, not just 1/42
+// Finding-4: a banned or muted member publishes only what is named
 // ---------------------------------------------------------------------------
 
 #[test]
 fn ban_gate_covers_text_and_channel_messages() {
-    // The original scope (regression guard).
-    assert!(is_ban_gated_kind(1)); // text note
-    assert!(is_ban_gated_kind(42)); // channel message
+    assert!(!allowed_while_sanctioned(1)); // text note
+    assert!(!allowed_while_sanctioned(42)); // channel message
 }
 
 #[test]
 fn ban_gate_covers_reactions_deletions_and_reports() {
-    // The kinds a banned user could previously still publish.
-    assert!(is_ban_gated_kind(5)); // NIP-09 deletion
-    assert!(is_ban_gated_kind(7)); // NIP-25 reaction
-    assert!(is_ban_gated_kind(nostr_bbs_core::KIND_REPORT_NIP56)); // 1984 report
+    assert!(!allowed_while_sanctioned(5)); // NIP-09 deletion
+    assert!(!allowed_while_sanctioned(7)); // NIP-25 reaction
+    assert!(!allowed_while_sanctioned(nostr_bbs_core::KIND_REPORT_NIP56)); // 1984 report
 }
 
 #[test]
 fn ban_gate_covers_channel_management_and_articles() {
-    assert!(is_ban_gated_kind(40)); // channel create
-    assert!(is_ban_gated_kind(41)); // channel metadata
-    assert!(is_ban_gated_kind(30023)); // long-form article
+    assert!(!allowed_while_sanctioned(40)); // channel create
+    assert!(!allowed_while_sanctioned(41)); // channel metadata
+    assert!(!allowed_while_sanctioned(30023)); // long-form article
 }
 
 #[test]
 fn ban_gate_covers_calendar_and_rsvp_kinds() {
-    assert!(is_ban_gated_kind(nostr_bbs_core::KIND_CALENDAR_DATE_EVENT)); // 31922
-    assert!(is_ban_gated_kind(nostr_bbs_core::KIND_CALENDAR_EVENT)); // 31923
-    assert!(is_ban_gated_kind(nostr_bbs_core::KIND_CALENDAR_RSVP)); // 31925
+    assert!(!allowed_while_sanctioned(
+        nostr_bbs_core::KIND_CALENDAR_DATE_EVENT
+    )); // 31922
+    assert!(!allowed_while_sanctioned(
+        nostr_bbs_core::KIND_CALENDAR_EVENT
+    )); // 31923
+    assert!(!allowed_while_sanctioned(
+        nostr_bbs_core::KIND_CALENDAR_RSVP
+    )); // 31925
 }
 
+/// A banned or muted member's profile (kind 0) and gift wraps (1059) are refused
+/// like any other kind. Their own lists and settings, sign-in and remote signing
+/// are not.
 #[test]
-fn ban_gate_excludes_gift_wraps_and_profiles() {
-    // Gift wraps (1059) are ephemeral-authored — an author-keyed ban cannot
-    // apply, and the recipient-whitelist gate bounds them instead. Profile
-    // (kind-0) and AUTH (22242) are not content posts.
-    assert!(!is_ban_gated_kind(1059));
-    assert!(!is_ban_gated_kind(0));
-    assert!(!is_ban_gated_kind(22242));
-    assert!(!is_ban_gated_kind(10002)); // relay list metadata
+fn ban_gate_refuses_profiles_and_gift_wraps_and_leaves_own_settings() {
+    assert!(!allowed_while_sanctioned(0));
+    assert!(!allowed_while_sanctioned(1059));
+    for kind in [3, 10002, 10050, 22242, 24133, 30078] {
+        assert!(allowed_while_sanctioned(kind), "{kind}");
+    }
 }
 
 // ---------------------------------------------------------------------------

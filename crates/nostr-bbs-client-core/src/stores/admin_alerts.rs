@@ -39,6 +39,7 @@ use crate::stores::notifications::{use_notification_store, NotificationKind, Not
 use crate::stores::zone_access::use_zone_access;
 use crate::stores::zones::{load_zones, ZoneVisibility};
 use crate::types::KeyRef;
+use crate::utils::web_storage::Area;
 use crate::utils::{host::now_ms, Abbrev};
 use crate::whitelist::{fetch_newest_members, fetch_whitelist_rows, WhitelistUser};
 use crate::zone_crypto::sign_out;
@@ -105,27 +106,19 @@ fn member_key(user: &WhitelistUser) -> KeyRef {
     }
 }
 
-fn load_seen() -> HashSet<String> {
-    web_sys::window()
-        .and_then(|w| w.local_storage().ok())
-        .flatten()
-        .and_then(|s| s.get_item(SEEN_KEY).ok())
-        .flatten()
-        .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
-        .map(|v| v.into_iter().collect())
-        .unwrap_or_default()
+/// Where the members `admin` has been told about are stored.
+fn seen_key(admin: &str) -> String {
+    format!("{SEEN_KEY}:v2:{admin}")
 }
 
-fn save_seen(seen: &HashSet<String>) {
-    if let Some(storage) = web_sys::window()
-        .and_then(|w| w.local_storage().ok())
-        .flatten()
-    {
-        let list: Vec<&String> = seen.iter().collect();
-        if let Ok(raw) = serde_json::to_string(&list) {
-            let _ = storage.set_item(SEEN_KEY, &raw);
-        }
-    }
+fn load_seen(admin: &str) -> HashSet<String> {
+    // From before the list had an owner.
+    Area::Local.remove(SEEN_KEY);
+    Area::Local.get_json(&seen_key(admin)).unwrap_or_default()
+}
+
+fn save_seen(admin: &str, seen: &HashSet<String>) {
+    Area::Local.set_json(&seen_key(admin), seen);
 }
 
 /// Said on the admin page while [`notices_wait`].
@@ -226,7 +219,8 @@ async fn poll_once(
     let gate = zone_gate_cohorts();
     let awaiting = awaiting_zone_access(&rows, &gate);
 
-    let mut seen = load_seen();
+    let admin = signer.public_key();
+    let mut seen = load_seen(admin);
     let unseen: Vec<&&WhitelistUser> = awaiting
         .iter()
         .filter(|u| !seen.contains(&u.pubkey))
@@ -262,7 +256,7 @@ async fn poll_once(
     for user in &unseen {
         seen.insert(user.pubkey.clone());
     }
-    save_seen(&seen);
+    save_seen(admin, &seen);
     Ok(())
 }
 

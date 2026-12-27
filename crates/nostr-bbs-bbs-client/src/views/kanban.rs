@@ -18,10 +18,10 @@ use nostr_bbs_client_core::stores::kanban_backlog::{new_card_column, with_backlo
 use nostr_bbs_client_core::stores::unanswered::{asked, send_once, settled, Waiting};
 use nostr_bbs_client_core::stores::zones::{load_zones, resolve_zone_param};
 use nostr_bbs_client_core::toast::{use_toasts, ToastVariant};
-use nostr_bbs_core::event::{NostrEvent, UnsignedEvent};
+use nostr_bbs_core::event::NostrEvent;
 use nostr_bbs_core::kanban::{
     create_agent_intent_signer, create_card_signer, fold_board_cards, CardInput, KanbanBoard,
-    KanbanCard, KIND_KANBAN_BOARD, KIND_KANBAN_CARD, RANK_TAG, STATUS_TAG,
+    KanbanCard, KIND_KANBAN_BOARD, KIND_KANBAN_CARD,
 };
 
 use crate::components::{AuthorChip, EmptyCard, MarkdownBody};
@@ -32,6 +32,25 @@ fn visible_cards(board: &KanbanBoard, versions: Vec<KanbanCard>) -> Vec<KanbanCa
     let mut cards = fold_board_cards(board, versions);
     cards.retain(|c| !c.deleted);
     cards
+}
+
+/// A card for `board`, which gets a random name when it is signed.
+fn new_card(
+    board: String,
+    title: String,
+    description: String,
+    column: String,
+    zone: String,
+) -> CardInput {
+    CardInput {
+        board,
+        title,
+        description,
+        column,
+        rank: 100,
+        zone: Some(zone),
+        ..CardInput::default()
+    }
 }
 
 /// `card` moved to `target`.
@@ -166,28 +185,12 @@ pub fn KanbanView(zone: String) -> impl IntoView {
             &content,
             &col,
         ]);
-        let now = (js_sys::Date::now() / 1000.0) as u64;
-        let d_tag = format!("card-{now}-{}", js_sys::Math::random().to_bits() & 0xffff);
-        let tags = vec![
-            vec!["d".into(), d_tag],
-            vec!["a".into(), b_coord],
-            vec!["title".into(), title],
-            vec![STATUS_TAG.into(), col],
-            vec![RANK_TAG.into(), "100".into()],
-            vec!["zone".into(), zid_create.clone()],
-        ];
-        let unsigned = UnsignedEvent {
-            pubkey: signer.public_key().to_string(),
-            created_at: now,
-            kind: KIND_KANBAN_CARD,
-            tags,
-            content,
-        };
+        let input = new_card(b_coord, title, content, col, zid_create.clone());
         let relay = relay_create.clone();
         wasm_bindgen_futures::spawn_local(async move {
             let _wait = wait;
             let card = async {
-                let signed = signer.sign_event(unsigned).await;
+                let signed = create_card_signer(signer.as_ref(), &input).await;
                 signed.map_err(|e| e.to_string())
             };
             match send_once(&relay, signer.as_ref(), &key, card).await {
@@ -501,6 +504,7 @@ pub fn KanbanView(zone: String) -> impl IntoView {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nostr_bbs_core::kanban::{create_card, STATUS_TAG};
 
     fn event(kind: u64, at: u64, zone: Option<&str>, tags: Vec<Vec<String>>) -> NostrEvent {
         let mut tags = tags;
@@ -543,6 +547,43 @@ mod tests {
         let mut gone = card(9, Some("family"));
         gone.deleted = true;
         assert!(visible_cards(&board, vec![new, gone]).is_empty());
+    }
+
+    /// Each new card has a random name of its own; a card named the earlier way
+    /// keeps its name when it moves.
+    #[test]
+    fn new_cards_get_random_names_and_earlier_names_stay() {
+        let board = format!("30301:{}:board1", "22".repeat(32));
+        let input = new_card(
+            board.clone(),
+            "T".into(),
+            "text".into(),
+            "todo".into(),
+            "family".into(),
+        );
+        let made = || KanbanCard::from_event(&create_card(&[7; 32], &input).unwrap()).unwrap();
+        let (one, two) = (made(), made());
+        assert_ne!(one.d_tag, two.d_tag);
+        for card in [one, two] {
+            assert_eq!(card.d_tag.len(), 32);
+            assert!(card.d_tag.bytes().all(|b| b.is_ascii_hexdigit()));
+            assert_eq!((card.rank, card.board.as_str()), (100, board.as_str()));
+            assert_eq!(card.title, "T");
+            assert_eq!(card.description, "text");
+            assert_eq!(card.column, "todo");
+            assert_eq!(card.zone.as_deref(), Some("family"));
+        }
+
+        let earlier = "card-1766400000-4242";
+        let tags = vec![
+            vec!["d".into(), earlier.into()],
+            vec!["a".into(), board],
+            vec![STATUS_TAG.into(), "todo".into()],
+        ];
+        let card = event(KIND_KANBAN_CARD, 1, Some("family"), tags);
+        let card = KanbanCard::from_event(&card).unwrap();
+        let moved = moved_card(&card, "done".into());
+        assert_eq!(moved.d_tag.as_deref(), Some(earlier));
     }
 
     /// A move keeps the rest of the card, its due date included.

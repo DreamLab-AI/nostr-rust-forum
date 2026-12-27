@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # The relay worker's handlers against a LOCAL relay worker: that they ask the
-# rules the unit tests cover (event shape, bans and their cache, the first
+# rules the unit tests cover (event shape, bans, mutes, suspension and silence, the first
 # decision gate, a card's zone, the form of an approval request in both gate
 # modes, the admin routes' 404s, epoch recording, a deletion while an index is
 # missing, every post, card and calendar event a comment names, by any tag).
 #
 # Runs the relay with `wrangler dev --local` (workerd and miniflare, a local D1
-# under a throwaway directory, no remote binding, no credentials) and four
+# under a throwaway directory, no remote binding, no credentials) and
 # throwaway keys. Triage is off, so nothing is sent to a model. Never point this
 # at a deployed relay: it only ever starts its own on 127.0.0.1, and the test
 # refuses any other address.
@@ -71,7 +71,9 @@ RELAY_ADMIN_SK="$(openssl rand -hex 32)"
 RELAY_MEMBER_SK="$(openssl rand -hex 32)"
 RELAY_WRITER_SK="$(openssl rand -hex 32)"
 RELAY_READER_SK="$(openssl rand -hex 32)"
-export RELAY_ADMIN_SK RELAY_MEMBER_SK RELAY_WRITER_SK RELAY_READER_SK RELAY_HANDLERS_LOCAL="$url"
+# Never registered: it signs gift wraps.
+RELAY_ONE_TIME_SK="$(openssl rand -hex 32)"
+export RELAY_ADMIN_SK RELAY_MEMBER_SK RELAY_WRITER_SK RELAY_READER_SK RELAY_ONE_TIME_SK RELAY_HANDLERS_LOCAL="$url"
 keys="$(run_test print_the_keys)"
 admin_pk="$(printf '%s\n' "$keys" | sed -n 's/^.*ADMIN_PK=//p')"
 member_pk="$(printf '%s\n' "$keys" | sed -n 's/^.*MEMBER_PK=//p')"

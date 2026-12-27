@@ -573,35 +573,44 @@ pub async fn get_trust_level(pubkey: &str, env: &Env) -> TrustLevel {
 // Suspension check helper
 // ---------------------------------------------------------------------------
 
+/// The sanctions on a member's row.
+pub(crate) const SUSPENSION_SQL: &str =
+    "SELECT suspended_until, silenced FROM whitelist WHERE pubkey = ?1";
+
+/// The row [`SUSPENSION_SQL`] reads.
+#[derive(Deserialize)]
+pub(crate) struct SuspensionRow {
+    pub suspended_until: Option<f64>,
+    pub silenced: i32,
+}
+
+impl SuspensionRow {
+    /// `(suspended, silenced)` at `now`.
+    pub(crate) fn standing(&self, now: u64) -> (bool, bool) {
+        let suspended = self.suspended_until.is_some_and(|until| until as u64 > now);
+        (suspended, self.silenced != 0)
+    }
+}
+
 /// Check if a pubkey is currently suspended or silenced.
 ///
 /// Returns `(suspended, silenced)`:
 /// - `suspended`: the relay should reject all events from this pubkey.
 /// - `silenced`: the relay should reject write events but allow reads.
+///
+/// The write path holds both to an event's author and its sender
+/// (`relay_do::sanctions`).
 pub async fn check_suspension(pubkey: &str, env: &Env) -> (bool, bool) {
     let db = match env.d1("DB") {
         Ok(db) => db,
         Err(_) => return (false, false),
     };
 
-    #[derive(Deserialize)]
-    struct Row {
-        suspended_until: Option<f64>,
-        silenced: i32,
-    }
-
     let now = auth::js_now_secs();
-    let stmt = db.prepare("SELECT suspended_until, silenced FROM whitelist WHERE pubkey = ?1");
+    let stmt = db.prepare(SUSPENSION_SQL);
     match stmt.bind(&[JsValue::from_str(pubkey)]) {
-        Ok(s) => match s.first::<Row>(None).await {
-            Ok(Some(row)) => {
-                let suspended = row
-                    .suspended_until
-                    .map(|ts| (ts as u64) > now)
-                    .unwrap_or(false);
-                let silenced = row.silenced != 0;
-                (suspended, silenced)
-            }
+        Ok(s) => match s.first::<SuspensionRow>(None).await {
+            Ok(Some(row)) => row.standing(now),
             _ => (false, false),
         },
         Err(_) => (false, false),

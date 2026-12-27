@@ -15,9 +15,6 @@
 use leptos::prelude::*;
 use wasm_bindgen::JsCast;
 
-/// localStorage key to track whether the user has dismissed the backup prompt.
-const BACKUP_DISMISSED_KEY: &str = "nostrbbs:nsec_backup_dismissed";
-
 /// Private key backup display.
 ///
 /// Renders a card with the hex-encoded private key, copy and download
@@ -85,13 +82,6 @@ pub(crate) fn NsecBackup(
     };
 
     let on_confirm = move |_| {
-        // Persist dismissal
-        if let Some(storage) = web_sys::window()
-            .and_then(|w| w.local_storage().ok())
-            .flatten()
-        {
-            let _ = storage.set_item(BACKUP_DISMISSED_KEY, "true");
-        }
         on_dismiss.run(());
     };
 
@@ -175,16 +165,4 @@ pub(crate) fn NsecBackup(
             </div>
         </div>
     }
-}
-
-/// Returns `true` if the user has previously dismissed the nsec backup.
-#[allow(dead_code)]
-pub fn is_backup_dismissed() -> bool {
-    web_sys::window()
-        .and_then(|w| w.local_storage().ok())
-        .flatten()
-        .and_then(|s| s.get_item(BACKUP_DISMISSED_KEY).ok())
-        .flatten()
-        .map(|v| v == "true")
-        .unwrap_or(false)
 }

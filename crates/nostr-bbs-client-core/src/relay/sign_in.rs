@@ -300,8 +300,8 @@ impl SignInLedger {
     }
 
     /// Whether the challenge that has just arrived must not be put to the
-    /// signer unprompted: a signer that asks its owner has refused, or still
-    /// holds a request for an earlier challenge. A socket that drops every few
+    /// signer unprompted: a signer that asks its owner has refused, or has not
+    /// answered the last request made of it. A socket that drops every few
     /// minutes would otherwise open a window each time.
     pub fn holds_back(&mut self) -> bool {
         if !self.prompts {

@@ -126,6 +126,7 @@ Read in source at `426bae5` on 2026-12-23; not observed running.
 - **Read progress** (#194). Topic marks are synchronised between sessions signed in with the same key, in an encrypted NIP-78 document; see [read progress](../forum-access.md#read-progress-across-sessions). A per-account floor was also added for unread markers; the page selector does not use it.
 - **Forum fixes.** Address updates no longer double a base path (#154). The pager reads its address with `try_get`, and a topic with nothing unread opens its last page at the newest post (#161).
 - **Topic rows** (#172). The subscribe bell is gone; the row swipe is unchanged.
+- **Second step to the right on posts** (2026-12-27, amends decision 15). A post card released past 0.55 of its width (`SECOND_FRACTION`) copies the post's text, as a Markdown quote, with its link below; from a third of the width up to there it still copies the link alone, and the card lags behind the finger (`card_offset`, `components/swipe_actions.rs`). Holding the Link button for 450 ms with the mouse or the space bar and releasing it does the same (`PostLinkButton`, `pages/thread.rs`). Topic rows keep one step.
 - **Releases.** The code is in kit 1.0.0-beta.21 and later.
 
 ## Departures from the design

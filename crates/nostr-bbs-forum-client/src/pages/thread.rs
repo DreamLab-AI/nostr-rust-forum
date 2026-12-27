@@ -61,8 +61,8 @@ use crate::components::pager::{pager_visible, Pager};
 use crate::components::reaction_bar::ReactionBar;
 use crate::components::subscriptions_panel::toggle_with_notice;
 use crate::components::swipe_actions::{
-    card_style, copy_link, frame_style, moving, use_swipe_actions, SwipeAction, SwipeHint,
-    SwipeSurface,
+    card_style, copy_link, copy_post, frame_style, moving, use_swipe_actions, SwipeAction,
+    SwipeHint, SwipeSurface,
 };
 use crate::components::tip_button::TipControl;
 use crate::components::toast::{use_toasts, ToastStore, ToastVariant};
@@ -82,7 +82,7 @@ use crate::utils::lookup::{
 };
 use crate::utils::section_url::{canonical_topic_path, find_by_section_slug, section_path};
 use crate::utils::slug_hash::matches_topic_slug;
-use crate::utils::swipe::RowSwipeState;
+use crate::utils::swipe::{PointerKind, RowSwipeState};
 use crate::utils::zone_theme::zone_accent_style_cfg;
 use crate::zone_crypto::key_owner::Owner;
 
@@ -2253,13 +2253,24 @@ impl ThreadSwipe {
             .with(|r| r.as_deref().is_some_and(|r| self.toggle.pressed(r)))
     }
 
-    /// Copy the link to post `post_id`: the topic's address with the post in
+    /// The link to post `post_id`: the topic's address with the post in
     /// focus, which opens on the post's page and scrolls to it.
+    fn post_href(post_id: &str) -> Option<String> {
+        window_app_path().map(|path| base_href(&focus_href(&path, post_id)))
+    }
+
+    /// Copy the link to post `post_id`.
     fn copy_post_link(self, post_id: &str) {
-        let Some(path) = window_app_path() else {
-            return;
-        };
-        copy_link(&base_href(&focus_href(&path, post_id)), self.toasts);
+        if let Some(href) = Self::post_href(post_id) {
+            copy_link(&href, self.toasts);
+        }
+    }
+
+    /// Copy post `post_id`'s `text` and link as one block.
+    fn copy_post_block(self, post_id: &str, text: &str) {
+        if let Some(href) = Self::post_href(post_id) {
+            copy_post(text, &href, self.toasts);
+        }
     }
 
     /// Subscribe to the topic, or unsubscribe: the subscribe button's path.
@@ -2272,44 +2283,151 @@ impl ThreadSwipe {
     }
 }
 
-/// The swipe actions of the card for post `post_id`: the frame to bind
-/// them to, the card's swipe state and whether the topic is followed (for
-/// the hint). Right copies the post's link; left subscribes or
-/// unsubscribes (signed-in members only).
-fn use_post_swipe(post_id: &str) -> (NodeRef<leptos::html::Div>, RowSwipeState, Signal<bool>) {
+/// A post card's swipe, as [`use_post_swipe`] binds it.
+#[derive(Clone, Copy)]
+struct PostSwipe {
+    /// The element the swipe is bound to.
+    frame: NodeRef<leptos::html::Div>,
+    /// The card's offset.
+    state: RowSwipeState,
+    /// Whether the card is past the second step to the right (for the hint).
+    second: RwSignal<bool>,
+    /// Whether the topic is followed (for the hint).
+    subscribed: Signal<bool>,
+}
+
+/// The swipe actions of the card for post `post_id` with text `content`.
+/// Right copies the post's link, further right its text and link; left
+/// subscribes or unsubscribes (signed-in members only).
+fn use_post_swipe(post_id: &str, content: &str) -> PostSwipe {
     let frame = NodeRef::<leptos::html::Div>::new();
+    let second = RwSignal::new(false);
     let Some(ctx) = use_context::<ThreadSwipe>() else {
-        return (frame, RowSwipeState::new(), Signal::derive(|| false));
+        return PostSwipe {
+            frame,
+            state: RowSwipeState::new(),
+            second,
+            subscribed: Signal::derive(|| false),
+        };
     };
     let id = post_id.to_string();
+    let content = content.to_string();
     let state = use_swipe_actions(
         frame,
         SwipeSurface::Card,
+        Some(second),
         move || ctx.toggle.available(),
         move |action| match action {
             SwipeAction::CopyLink => ctx.copy_post_link(&id),
+            SwipeAction::CopyPost => ctx.copy_post_block(&id, &content),
             SwipeAction::ToggleSubscription => ctx.toggle_subscription(),
         },
     );
-    (frame, state, Signal::derive(move || ctx.subscribed()))
+    PostSwipe {
+        frame,
+        state,
+        second,
+        subscribed: Signal::derive(move || ctx.subscribed()),
+    }
 }
 
-/// A post's "Link" button: copies the link to the post (what swiping right
-/// does), for every reader and every pointer.
+/// How long the "Link" button is held before it offers the text as well.
+const LINK_HOLD_MS: i32 = 450;
+
+/// A hold on a button: pressed long enough it is armed, and the click that
+/// releasing it makes then does the button's second action.
+#[derive(Clone, Copy)]
+struct Hold {
+    armed: RwSignal<bool>,
+    /// The number of the press under way; a timer from an earlier or ended
+    /// press finds another number and does nothing.
+    press: StoredValue<u32>,
+}
+
+impl Hold {
+    fn new() -> Self {
+        Self {
+            armed: RwSignal::new(false),
+            press: StoredValue::new(0),
+        }
+    }
+
+    /// The button went down.
+    fn begin(self) {
+        self.end();
+        let press = self.press.get_value();
+        crate::utils::set_timeout_once(
+            move || {
+                // `try_`: the card may be gone by now.
+                if self.press.try_get_value() == Some(press) {
+                    let _ = self.armed.try_set(true);
+                }
+            },
+            LINK_HOLD_MS,
+        );
+    }
+
+    /// The press ended or was abandoned. Returns whether it was armed.
+    fn end(self) -> bool {
+        self.press.update_value(|p| *p = p.wrapping_add(1));
+        let armed = self.armed.get_untracked();
+        if armed {
+            self.armed.set(false);
+        }
+        armed
+    }
+}
+
+/// A post's "Link" button: a click copies the link to the post (what swiping
+/// right does), for every reader and every pointer. Held down with the mouse
+/// or the space bar it reveals "Copy text and link", and letting go copies
+/// both (what swiping further right does); moving off it first does nothing.
+/// A finger's long press is the browser's, and has the swipe instead.
 #[component]
-fn PostLinkButton(post_id: String) -> impl IntoView {
+fn PostLinkButton(post_id: String, content: String) -> impl IntoView {
     let ctx = use_context::<ThreadSwipe>();
     let id = StoredValue::new(post_id);
+    let content = StoredValue::new(content);
+    let hold = Hold::new();
     ctx.map(|ctx| {
         view! {
             <button
                 type="button"
-                class="text-xs text-gray-600 hover:text-[color:var(--zone-accent)] transition-colors"
+                class="relative select-none text-xs text-gray-600 hover:text-[color:var(--zone-accent)] transition-colors"
                 aria-label="Copy link to this post"
-                title="Copy link to this post"
-                on:click=move |_| ctx.copy_post_link(&id.get_value())
+                aria-description="Hold to copy the text and link"
+                title="Copy link to this post (hold to copy the text too)"
+                on:pointerdown=move |e| {
+                    if e.button() == 0 && PointerKind::from_type(&e.pointer_type()) == PointerKind::Mouse {
+                        hold.begin();
+                    }
+                }
+                on:pointerleave=move |_| { hold.end(); }
+                on:pointercancel=move |_| { hold.end(); }
+                on:blur=move |_| { hold.end(); }
+                on:keydown=move |e| {
+                    if e.key() == " " && !e.repeat() {
+                        hold.begin();
+                    }
+                }
+                on:click=move |_| {
+                    if hold.end() {
+                        content.with_value(|text| ctx.copy_post_block(&id.get_value(), text));
+                    } else {
+                        ctx.copy_post_link(&id.get_value());
+                    }
+                }
             >
                 "Link"
+                <Show when=move || hold.armed.try_get().unwrap_or_default()>
+                    <span
+                        class="absolute right-0 bottom-full mb-1 z-20 whitespace-nowrap rounded-md border border-amber-400/60 bg-gray-800 px-2 py-1 text-xs font-medium text-amber-200 shadow-lg"
+                        data-link-hold=""
+                        aria-hidden="true"
+                    >
+                        "Copy text and link"
+                    </span>
+                </Show>
             </button>
         }
     })
@@ -2399,8 +2517,14 @@ fn RootPost(
     });
     let cancel_edit = Callback::new(move |()| editing_id.set(None));
     let noop = Callback::new(|_: String| {});
-    let (frame, swipe, subscribed) = use_post_swipe(&post.id);
+    let PostSwipe {
+        frame,
+        state: swipe,
+        second,
+        subscribed,
+    } = use_post_swipe(&post.id, &content);
     let link_post_id = post_id.clone();
+    let link_content = content.clone();
 
     view! {
         // The frame holds the card's place and anchor; the card moves over the
@@ -2411,7 +2535,7 @@ fn RootPost(
             class="relative mt-4 rounded-xl scroll-mt-20 transition-shadow"
             style=move || frame_style(moving(swipe))
         >
-        <SwipeHint state=swipe subscribed=subscribed />
+        <SwipeHint state=swipe second=second subscribed=subscribed />
         // Topic-root card: its frame is the most prominent accent on the thread
         // page, so it wears the zone colour (#29) via the inherited
         // `--zone-accent` custom property set on the page root.
@@ -2459,7 +2583,7 @@ fn RootPost(
                                     aria-label="Reply to this topic"
                                 >"\u{21A9} Reply"</button>
                             </Show>
-                            <PostLinkButton post_id=link_post_id />
+                            <PostLinkButton post_id=link_post_id content=link_content />
                             <TipControl event_id=post_id.clone() author_pubkey=post_pubkey.clone() open_down=true />
                         </div>
                     </div>
@@ -2576,7 +2700,13 @@ fn ReplyCard(
     let tip_post_id = post_id.clone();
     let tip_post_pubkey = post_pubkey.clone();
     let link_post_id = post_id.clone();
-    let (frame, swipe, subscribed) = use_post_swipe(&post_id);
+    let link_content = content.clone();
+    let PostSwipe {
+        frame,
+        state: swipe,
+        second,
+        subscribed,
+    } = use_post_swipe(&post_id, &content);
     view! {
         // The frame holds the card's place and anchor; the card moves over the
         // swipe hint while a finger drags it, and is back in place after.
@@ -2587,7 +2717,7 @@ fn ReplyCard(
             class="relative rounded-lg scroll-mt-20 transition-shadow"
             style=move || frame_style(moving(swipe))
         >
-        <SwipeHint state=swipe subscribed=subscribed />
+        <SwipeHint state=swipe second=second subscribed=subscribed />
         <div
             class="relative bg-gray-800/40 border border-gray-700/50 rounded-lg p-4"
             style=move || card_style(swipe)
@@ -2634,7 +2764,7 @@ fn ReplyCard(
                                     aria-label="Reply to this post"
                                 >"\u{21A9} Reply"</button>
                             </Show>
-                            <PostLinkButton post_id=link_post_id />
+                            <PostLinkButton post_id=link_post_id content=link_content />
                             <Show when=controls_shown>
                                 <TipControl event_id=tip_post_id.clone() author_pubkey=tip_post_pubkey.clone() open_down=true />
                             </Show>

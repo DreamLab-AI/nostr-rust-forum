@@ -52,6 +52,22 @@ pub const KIND_UNMUTE: u64 = 30916;
 /// Standard Nostr report event kind (NIP-56). Stored as regular events by the relay.
 pub const KIND_REPORT_NIP56: u64 = 1984;
 
+/// The relay's refusal of an event whose author or sender is banned or muted.
+/// It is final: sending the event again changes nothing.
+pub const BANNED_OR_MUTED_REFUSAL: &str = "blocked: a banned or muted member cannot publish this";
+
+/// Whether a relay's `OK` message is [`BANNED_OR_MUTED_REFUSAL`], so that a
+/// client neither retries nor reports a fault.
+///
+/// ```
+/// use nostr_bbs_core::{is_banned_or_muted_refusal, BANNED_OR_MUTED_REFUSAL};
+/// assert!(is_banned_or_muted_refusal(BANNED_OR_MUTED_REFUSAL));
+/// assert!(!is_banned_or_muted_refusal("blocked: pubkey not whitelisted"));
+/// ```
+pub fn is_banned_or_muted_refusal(message: &str) -> bool {
+    message == BANNED_OR_MUTED_REFUSAL
+}
+
 /// All moderation kinds, handy for bulk checks.
 pub const MOD_KINDS: &[u64] = &[
     KIND_BAN,

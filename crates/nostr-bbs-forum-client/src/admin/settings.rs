@@ -214,24 +214,28 @@ fn get_local_storage() -> Option<web_sys::Storage> {
 
 #[derive(Serialize, Deserialize)]
 struct CachedSettings {
+    /// The administrator who read them.
+    #[serde(default)]
+    reader: String,
     settings: Vec<SettingEntry>,
     timestamp: f64,
 }
 
-fn load_cached_settings() -> Option<Vec<SettingEntry>> {
+fn load_cached_settings(reader: &str) -> Option<Vec<SettingEntry>> {
     let storage = get_local_storage()?;
     let raw = storage.get_item(CACHE_KEY).ok()??;
     let cached: CachedSettings = serde_json::from_str(&raw).ok()?;
     let now = js_sys::Date::now();
-    if now - cached.timestamp > CACHE_TTL_MS {
+    if cached.reader != reader || now - cached.timestamp > CACHE_TTL_MS {
         return None;
     }
     Some(cached.settings)
 }
 
-fn save_cached_settings(settings: &[SettingEntry]) {
+fn save_cached_settings(reader: &str, settings: &[SettingEntry]) {
     if let Some(storage) = get_local_storage() {
         let cached = CachedSettings {
+            reader: reader.to_string(),
             settings: settings.to_vec(),
             timestamp: js_sys::Date::now(),
         };
@@ -262,7 +266,8 @@ pub fn SettingsTab() -> impl IntoView {
     let zone_access = crate::stores::zone_access::use_zone_access();
     Effect::new(move |_| {
         // Try cache first
-        if let Some(cached) = load_cached_settings() {
+        let me = auth_for_load.pubkey().get_untracked().unwrap_or_default();
+        if let Some(cached) = load_cached_settings(&me) {
             if let Some(entry) = cached
                 .iter()
                 .find(|s| s.key == "stratum_federation_enabled")
@@ -287,7 +292,7 @@ pub fn SettingsTab() -> impl IntoView {
                             {
                                 zone_access.set_stratum_federation_enabled(entry.value != "false");
                             }
-                            save_cached_settings(&resp.settings);
+                            save_cached_settings(signer.public_key(), &resp.settings);
                             settings.set(resp.settings);
                         } else {
                             // API may not exist yet -- populate with defaults
@@ -386,7 +391,7 @@ pub fn SettingsTab() -> impl IntoView {
                             zone_access_for_save
                                 .set_stratum_federation_enabled(entry.value != "false");
                         }
-                        save_cached_settings(&settings_for_save);
+                        save_cached_settings(signer.public_key(), &settings_for_save);
                         settings.set(settings_for_save);
                         edited.set(std::collections::HashMap::new());
                         save_success.set(Some("Settings saved successfully".to_string()));

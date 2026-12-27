@@ -477,46 +477,11 @@ fn queue_paced(inner_rc: &Rc<RefCell<RelayInner>>, msg: String) {
 /// Nothing goes out on a socket signed in as another account than the page's;
 /// what is queued there goes when it is closed.
 fn drain_send_queue(inner_rc: Rc<RefCell<RelayInner>>) {
-    if anothers_socket(&inner_rc.borrow()) {
-        return;
-    }
-    let (batch, ws, retry_in) = {
-        let mut inner = inner_rc.borrow_mut();
-        let now = host::now_ms();
-        inner.send_times.retain(|&ts| ts >= now - SEND_WINDOW_MS);
-
-        let ws = match &inner.ws {
-            Some(ws) if ws.ready_state() == WebSocket::OPEN => ws.clone(),
-            _ => return,
-        };
-
-        let budget = MAX_SENDS_PER_SECOND.saturating_sub(inner.send_times.len());
-        let mut batch = Vec::new();
-        for _ in 0..budget {
-            match inner.send_queue.pop_front() {
-                Some(m) => {
-                    inner.left_total += 1;
-                    inner.send_times.push(now);
-                    if let Some(wire) = req_wire_id(&m) {
-                        let wire = wire.to_string();
-                        inner.req_sent_at.insert(wire, now);
-                    }
-                    batch.push(m);
-                }
-                None => break,
-            }
-        }
-
-        let retry_in = if inner.send_queue.is_empty() || inner.drain_scheduled {
-            None
-        } else {
-            inner.drain_scheduled = true;
-            // Wake just after the oldest timestamp leaves the window.
-            let oldest = inner.send_times.first().copied().unwrap_or(now);
-            Some(((oldest + SEND_WINDOW_MS - now).max(0.0) as i32) + 15)
-        };
-        (batch, ws, retry_in)
+    let ws = match &inner_rc.borrow().ws {
+        Some(ws) if ws.ready_state() == WebSocket::OPEN => ws.clone(),
+        _ => return,
     };
+    let (batch, retry_in) = take_batch(&mut inner_rc.borrow_mut(), host::now_ms());
 
     for msg in batch {
         let _ = ws.send_with_str(&msg);
@@ -531,6 +496,37 @@ fn drain_send_queue(inner_rc: Rc<RefCell<RelayInner>>) {
             delay_ms,
         );
     }
+}
+
+/// The queued frames that may go out now, and in how many milliseconds the
+/// rest may, if a drain is to be scheduled for them.
+fn take_batch(inner: &mut RelayInner, now: f64) -> (Vec<String>, Option<i32>) {
+    if anothers_socket(inner) {
+        return (Vec::new(), None);
+    }
+    inner.send_times.retain(|&ts| ts >= now - SEND_WINDOW_MS);
+    let budget = MAX_SENDS_PER_SECOND.saturating_sub(inner.send_times.len());
+    let mut batch = Vec::new();
+    for _ in 0..budget {
+        let Some(m) = inner.send_queue.pop_front() else {
+            break;
+        };
+        inner.left_total += 1;
+        inner.send_times.push(now);
+        if let Some(wire) = req_wire_id(&m) {
+            let wire = wire.to_string();
+            inner.req_sent_at.insert(wire, now);
+        }
+        batch.push(m);
+    }
+    if inner.send_queue.is_empty() || inner.drain_scheduled {
+        return (batch, None);
+    }
+    inner.drain_scheduled = true;
+    // Wake just after the oldest timestamp leaves the window.
+    let oldest = inner.send_times.first().copied().unwrap_or(now);
+    let wait = ((oldest + SEND_WINDOW_MS - now).max(0.0) as i32) + 15;
+    (batch, Some(wait))
 }
 
 impl Default for RelayConnection {
@@ -3109,6 +3105,11 @@ impl RelayConnection {
         inner.auth_refused = true;
         let frames = release_one_shots(&mut inner, |_| true);
         inner.pending_messages.extend(frames);
+    }
+
+    /// Take what an open socket would send now.
+    pub(crate) fn test_drain(&self) -> Vec<String> {
+        self.with_inner(|rc| take_batch(&mut rc.borrow_mut(), host::now_ms()).0)
     }
 
     /// Every frame handed to the connection so far, in order.
