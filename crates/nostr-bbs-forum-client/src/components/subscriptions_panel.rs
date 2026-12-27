@@ -91,7 +91,7 @@ pub fn SwipeStrip(
             Some(view! {
                 <div class=side aria-hidden="true">
                     {bell}
-                    <span>{hint_label(dir, pressed)}</span>
+                    <span>{hint_label(dir, false, pressed)}</span>
                 </div>
             })
         })}
@@ -138,9 +138,11 @@ pub fn use_row_subscribe_swipe(
     use_swipe_actions(
         frame,
         SwipeSurface::Row,
+        // One step to the right: a row carries no post text to copy.
+        None,
         move || toggle.available(),
         move |action| match action {
-            SwipeAction::CopyLink => copy_link(&href.get_value(), toasts),
+            SwipeAction::CopyLink | SwipeAction::CopyPost => copy_link(&href.get_value(), toasts),
             SwipeAction::ToggleSubscription => {
                 toggle_with_notice(toggle, toasts, &root.get_value(), &channel.get_value());
             }
