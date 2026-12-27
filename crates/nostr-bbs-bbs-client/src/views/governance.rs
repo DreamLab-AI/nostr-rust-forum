@@ -9,6 +9,7 @@
 //! - Durable execution receipt stage ladder (ADR-2010)
 //! - Live panel definitions & state snapshots (`31400`, `31401`, `31404`)
 
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use leptos::prelude::*;
@@ -120,6 +121,52 @@ impl CaseView {
     }
 }
 
+/// What is being typed in the cards of the page, by request as signed. It
+/// outlives the card, which goes with its tab and when its case leaves the list.
+#[derive(Clone, Copy)]
+struct Typed(StoredValue<HashMap<CaseId, Words>>);
+
+/// The rationale and the delegate typed for one request.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct Words {
+    rationale: String,
+    delegate: String,
+}
+
+impl Typed {
+    fn new() -> Self {
+        Self(StoredValue::new(HashMap::new()))
+    }
+
+    fn of(self, id: &CaseId) -> Words {
+        self.0
+            .try_with_value(|all| all.get(id).cloned())
+            .flatten()
+            .unwrap_or_default()
+    }
+
+    fn holds(self, id: &CaseId) -> bool {
+        self.0.with_value(|all| all.contains_key(id))
+    }
+
+    fn keep(self, id: &CaseId, words: Words) {
+        let blank = words.rationale.trim().is_empty() && words.delegate.trim().is_empty();
+        self.0.try_update_value(|all| {
+            if blank {
+                all.remove(id);
+            } else {
+                all.insert(id.clone(), words);
+            }
+        });
+    }
+}
+
+/// Whether the pending tab lists a case. Low-tier cases are hidden unless
+/// asked for, except a calibration sample and one that is being written about.
+fn listed_pending(boundary: &CaseBoundary, show_low: bool, writing: bool) -> bool {
+    boundary.effective != RiskTier::Low || show_low || boundary.calibration_sample || writing
+}
+
 /// The case `first` was, as it is now. A case that has left the list is what it
 /// was last, for as long as its card takes to go.
 fn followed(cases: Memo<Vec<CaseView>>, first: CaseView) -> Memo<CaseView> {
@@ -146,6 +193,7 @@ pub fn AgentsView() -> impl IntoView {
 
     let active_tab = RwSignal::new("pending"); // "pending" | "archive" | "panels"
     let show_low_tier = RwSignal::new(false);
+    let typed = Typed::new();
 
     // Load relay-authoritative case projections once signed in.
     Effect::new(move |_| {
@@ -193,19 +241,19 @@ pub fn AgentsView() -> impl IntoView {
                 if tab == "archive" && !decided {
                     return None;
                 }
-                if tab == "pending" && !low_ok && boundary.effective == RiskTier::Low && !calib {
-                    return None;
-                }
                 let controls =
                     decision_controls(&act.tags, &act.fields, panel.map(|p| p.d_tag.as_str()));
                 let decidable = is_decidable_by(&steps, viewer_pk.as_deref(), is_admin);
-                Some(CaseView {
+                let case = CaseView {
                     act: act.clone(),
                     boundary,
                     chain,
                     controls,
                     decidable: tab == "pending" && decidable,
-                })
+                };
+                let writing = typed.holds(&case.id());
+                (tab == "archive" || listed_pending(&case.boundary, low_ok, writing))
+                    .then_some(case)
             })
             .collect()
     });
@@ -328,7 +376,7 @@ pub fn AgentsView() -> impl IntoView {
             }}
             <div class="tui-stack">
                 <For each=move || cases.get() key=CaseView::id let:first>
-                    <CaseCard case=followed(cases, first) kanban=kanban />
+                    <CaseCard case=followed(cases, first) kanban=kanban typed=typed />
                 </For>
             </div>
         </div>
@@ -339,7 +387,7 @@ pub fn AgentsView() -> impl IntoView {
 /// Made once for a request ([`CaseId`]): only what reads a part of `case` that
 /// changed is drawn again.
 #[component]
-fn CaseCard(case: Memo<CaseView>, kanban: KanbanCases) -> impl IntoView {
+fn CaseCard(case: Memo<CaseView>, kanban: KanbanCases, typed: Typed) -> impl IntoView {
     let receipts = use_receipt_store();
     let auth = use_auth();
     let relay = expect_context::<RelayConnection>();
@@ -353,9 +401,18 @@ fn CaseCard(case: Memo<CaseView>, kanban: KanbanCases) -> impl IntoView {
     let effective = Memo::new(move |_| case.with(|c| c.boundary.effective));
     let calibration = Memo::new(move |_| case.with(|c| c.boundary.calibration_sample));
     let needs_why = move || rationale_required(effective.get());
-    let rationale = RwSignal::new(String::new());
-    let delegate_input = RwSignal::new(String::new());
-    let show_delegate = RwSignal::new(false);
+    let id = StoredValue::new(case.with_untracked(CaseView::id));
+    let before = id.with_value(|id| typed.of(id));
+    let show_delegate = RwSignal::new(!before.delegate.is_empty());
+    let rationale = RwSignal::new(before.rationale);
+    let delegate_input = RwSignal::new(before.delegate);
+    let keep = move || {
+        let words = Words {
+            rationale: rationale.get_untracked(),
+            delegate: delegate_input.get_untracked(),
+        };
+        id.with_value(|id| typed.keep(id, words));
+    };
     let submitting = RwSignal::new(false);
 
     // Load execution receipts for this case on demand
@@ -417,6 +474,8 @@ fn CaseCard(case: Memo<CaseView>, kanban: KanbanCases) -> impl IntoView {
             };
             submitting.set(true);
             let relay = relay.clone();
+            let id = id.get_value();
+            let sent = typed.of(&id);
             wasm_bindgen_futures::spawn_local(async move {
                 match signer.sign_event(unsigned).await {
                     Ok(signed) => {
@@ -424,6 +483,12 @@ fn CaseCard(case: Memo<CaseView>, kanban: KanbanCases) -> impl IntoView {
                             if ok {
                                 toasts
                                     .show("Signed 31403 decision accepted", ToastVariant::Success);
+                                // Sent. What was typed since is not.
+                                if typed.of(&id) == sent {
+                                    typed.keep(&id, Words::default());
+                                    let _ = rationale.try_set(String::new());
+                                    let _ = delegate_input.try_set(String::new());
+                                }
                             } else {
                                 toasts.show(
                                     format!("Relay rejected decision: {msg}"),
@@ -500,7 +565,10 @@ fn CaseCard(case: Memo<CaseView>, kanban: KanbanCases) -> impl IntoView {
                             "Optional decision rationale…"
                         }
                         prop:value=move || rationale.get()
-                        on:input=move |ev| rationale.set(event_target_value(&ev))
+                        on:input=move |ev| {
+                            rationale.set(event_target_value(&ev));
+                            keep();
+                        }
                     />
                     <div class="tui-row">
                         {move || match controls.get() {
@@ -568,7 +636,10 @@ fn CaseCard(case: Memo<CaseView>, kanban: KanbanCases) -> impl IntoView {
                                 type="text"
                                 placeholder="Delegate pubkey (npub1… or 64-char hex)"
                                 prop:value=move || delegate_input.get()
-                                on:input=move |ev| delegate_input.set(event_target_value(&ev))
+                                on:input=move |ev| {
+                                    delegate_input.set(event_target_value(&ev));
+                                    keep();
+                                }
                             />
                             <button
                                 type="button"
@@ -709,8 +780,36 @@ mod tests {
         });
     }
 
+    /// A risk level or another tab takes a card away, never what is typed in it.
+    #[test]
+    fn what_is_typed_stays_with_its_request_and_keeps_it_listed() {
+        Owner::new().with(|| {
+            let (typed, one, two) = (Typed::new(), case("a").id(), case("b").id());
+            let words = |rationale: &str, delegate: &str| Words {
+                rationale: rationale.into(),
+                delegate: delegate.into(),
+            };
+            for typing in [words("because", ""), words("", "npub1"), words("b", "n")] {
+                typed.keep(&one, typing.clone());
+                assert_eq!((typed.of(&one), typed.holds(&one)), (typing, true));
+                assert_eq!((typed.of(&two), typed.holds(&two)), (words("", ""), false));
+            }
+            typed.keep(&one, words(" ", ""));
+            assert!(!typed.holds(&one), "nothing is typed");
+
+            let at = |tier| case("a").boundary.with_relay_tier(Some(tier));
+            assert!(!listed_pending(&at("low"), false, false));
+            assert!(listed_pending(&at("low"), true, false));
+            assert!(listed_pending(&at("low"), false, true));
+            assert!(listed_pending(&at("medium"), false, false));
+            let mut sample = at("low");
+            sample.calibration_sample = true;
+            assert!(listed_pending(&sample, false, false));
+        });
+    }
+
     /// The page needs a browser: hold that the list makes a card once for each
-    /// request, and that what is typed belongs to the card.
+    /// request, and that a card starts from what was typed for that request.
     #[test]
     fn what_is_typed_belongs_to_a_card_made_once() {
         let page = include_str!("governance.rs");
@@ -718,10 +817,14 @@ mod tests {
         let list = "<For each=move || cases.get() key=CaseView::id let:first>";
         assert_eq!(page.matches(list).count(), 1);
         let (list, card) = page.split_once("fn CaseCard(").unwrap();
-        for typed in ["rationale", "delegate_input"] {
-            let made = format!("let {typed} = RwSignal::new(String::new());");
-            assert!(!list.contains(&made) && card.contains(&made), "{typed}");
+        let card = card.split_whitespace().collect::<Vec<_>>().join(" ");
+        for (field, kept) in [("rationale", "rationale"), ("delegate_input", "delegate")] {
+            let made = format!("let {field} = RwSignal::new(before.{kept});");
+            assert!(!list.contains(&made) && card.contains(&made), "{field}");
+            let input = format!("{field}.set(event_target_value(&ev)); keep();");
+            assert!(card.contains(&input), "{field}");
         }
+        assert!(list.contains("let writing = typed.holds(&case.id());"));
         // The card reads its receipts and its case in parts, never whole.
         assert!(!card.contains("case.get()") && !card.contains("receipts.state"));
     }
