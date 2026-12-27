@@ -7,6 +7,14 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 
 ## [Unreleased]
 
+- **What names something the relay cannot place is its author's**, `nostr-bbs-relay-worker`. No schema change.
+  - A reaction or comment on something this relay no longer holds is shown only to its writer, and so is one the relay cannot
+    place for another reason. Admins do not see it. They still read every report.
+  - So once a private message is deleted, what was said about it is shown only to whoever said it.
+  - The lookups for one answer are ordered and bounded.
+  - A card on a board that is not stored, or that its author may not read, is refused as "referenced event unknown", as a
+    comment on that board is. So is an agent intent, approval request or calendar event about one. When the author may read
+    the board, a wrong zone tag is refused as before.
 - **Copy a post's text together with its link**, `nostr-bbs-forum-client`. On a touch screen, swiping right on a post still
   copies its link. Swiping further, past a stretch where the card resists the finger, copies the post's text as a Markdown
   quote with the link under it. With a mouse, hold the post's Link button until "Copy text and link" shows and let go; moving
