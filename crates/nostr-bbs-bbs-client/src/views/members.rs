@@ -301,7 +301,7 @@ pub fn ProfileView(pubkey: String) -> impl IntoView {
                     .unwrap_or_else(|| shorten_pubkey(&pk_view));
                 let about = entry.as_ref().and_then(|e| e.about.clone()).unwrap_or_default();
                 let nip05 = entry.as_ref().and_then(|e| e.nip05.clone());
-                let is_me = auth.pubkey().get().as_deref() == Some(pk_view.as_str());
+                let is_me = auth.member().get().as_deref() == Some(pk_view.as_str());
                 let id = Identity::derive(&pk_view, &pod_api);
                 let is_muted = mute.is_user_muted(&pk_view);
                 let pk_dm = pk_view.clone();

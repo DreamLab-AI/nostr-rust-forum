@@ -1825,7 +1825,7 @@ fn ThreadPost(
     let muted = muted_check.is_user_muted(&post.pubkey);
     let reveal_muted = RwSignal::new(false);
     let author = post.pubkey.clone();
-    let is_mine = move || auth.pubkey().get().as_deref() == Some(author.as_str());
+    let is_mine = move || auth.member().get().as_deref() == Some(author.as_str());
     let post = StoredValue::new(post);
     move || {
         if muted && !reveal_muted.get() {
@@ -2233,7 +2233,7 @@ fn PostCard(
                     type="button"
                     class="bbs-btn bbs-btn-ghost bbs-btn-sm"
                     on:click=move |_| {
-                        let pk = auth.pubkey().get_untracked();
+                        let pk = auth.member().get_untracked();
                         let root_id = topic
                             .get_untracked()
                             .map(|r| r.id)
@@ -2261,7 +2261,7 @@ fn PostCard(
                         let bm_check_id = ev_id.clone();
                         move || {
                             let _ = bm_tick.get();
-                            let pk = auth.pubkey().get();
+                            let pk = auth.member().get();
                             if is_bookmarked(pk.as_deref(), &bm_check_id) {
                                 "★ Saved"
                             } else {

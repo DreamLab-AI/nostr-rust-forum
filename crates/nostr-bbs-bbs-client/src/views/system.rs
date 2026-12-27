@@ -98,6 +98,7 @@ pub fn LandingView() -> impl IntoView {
 #[component]
 pub fn NotificationsView() -> impl IntoView {
     let notifs = use_notification_store();
+    let signed_in = nostr_bbs_client_core::auth::use_auth().is_authenticated();
     let reads = nostr_bbs_client_core::stores::read_state::use_read_state();
     let router = use_router();
     let channels = use_channel_store();
@@ -108,7 +109,7 @@ pub fn NotificationsView() -> impl IntoView {
                 <div>
                     <h1 class="bbs-view-title">"NOTIFICATIONS"</h1>
                     <p class="bbs-view-sub">
-                        {move || format!("{} unread", notifs.unread_count().get())}
+                        {move || signed_in.get().then(|| format!("{} unread", notifs.unread_count().get()))}
                     </p>
                 </div>
                 <div class="bbs-row-gap">
@@ -130,6 +131,14 @@ pub fn NotificationsView() -> impl IntoView {
             </div>
 
             {move || {
+                if !signed_in.get() {
+                    return view! {
+                        <EmptyCard
+                            title="Sign in to see your notifications"
+                            body="Replies, mentions and messages are kept for each member."
+                        />
+                    }.into_any();
+                }
                 let items = notifs.items.get();
                 if items.is_empty() {
                     return view! {
@@ -338,7 +347,7 @@ pub fn SettingsView() -> impl IntoView {
             <section class="bbs-card bbs-stack">
                 <h2 class="bbs-section-title">"ACCOUNT & IDENTITY"</h2>
 
-                {move || match auth.pubkey().get() {
+                {move || match auth.member().get() {
                     Some(pk) => {
                         let sign_out = nostr_bbs_client_core::zone_crypto::sign_out::use_sign_out();
                         let st = auth.get();
@@ -404,7 +413,7 @@ pub fn SettingsView() -> impl IntoView {
                                                         class="bbs-btn bbs-btn-danger bbs-btn-sm"
                                                         on:click=move |_| {
                                                             wasm_bindgen_futures::spawn_local(async move {
-                                                                let me = auth.pubkey().get_untracked().unwrap_or_default();
+                                                                let me = auth.member().get_untracked().unwrap_or_default();
                                                                 match bake::forget_app_key(&me).await {
                                                                     Ok(()) => {
                                                                         is_baked.set(false);
@@ -452,6 +461,11 @@ pub fn SettingsView() -> impl IntoView {
                         let has_ext = nip07::has_nip07_extension();
                         view! {
                             <div class="bbs-stack">
+                                {move || auth.is_locked().get().then(|| view! {
+                                    <p class="bbs-muted" data-testid="account-stored">
+                                        "An account is stored on this device. Sign in to open it."
+                                    </p>
+                                })}
                                 <div class="bbs-row-wrap">
                                     {has_ext.then(|| view! {
                                         <button
@@ -553,8 +567,7 @@ pub fn SettingsView() -> impl IntoView {
                                             let name = gen_name.get_untracked();
                                             let stay = remember_me.get_untracked();
                                             wasm_bindgen_futures::spawn_local(async move {
-                                                let label = if name.trim().is_empty() { "Anon" } else { name.trim() };
-                                                match generate_key(auth, label, stay).await {
+                                                match generate_key(auth, &name, stay).await {
                                                     Ok(hex_sk) => {
                                                         let nsec = nostr_bbs_core::encode_nsec(&hex_sk).unwrap_or(hex_sk);
                                                         generated_secret.set(Some(nsec));
@@ -979,8 +992,8 @@ async fn sign_in_with_key(auth: AuthStore, key: &str, stay_signed_in: bool) -> R
     Ok(())
 }
 
-/// Generate a throwaway keypair named `label`, stored as for
-/// [`sign_in_with_key`]. Returns the secret key hex for the one-time backup.
+/// Generate a throwaway keypair, named `label` as typed (nothing typed: no
+/// name, and the forum asks for one), stored as for [`sign_in_with_key`]. Returns the secret key hex for the one-time backup.
 async fn generate_key(
     auth: AuthStore,
     label: &str,

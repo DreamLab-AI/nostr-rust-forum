@@ -399,7 +399,14 @@ fn the_relay_socket_is_kept_to_the_account_on_the_page() {
     let connect = code(include_str!("pages/connect.rs"));
     assert!(connect.contains("PriorIdentity::None | PriorIdentity::Same => import(),"));
     assert_eq!(connect.matches("import()").count(), 1);
-    assert_eq!(connect.matches("on:click=switch").count(), 1);
+    // The app's key is stored again unless it is known to be this account's.
+    assert!(app.contains("if of.is_some() && of == current { return; }"));
+    assert_eq!(
+        connect
+            .matches("on:click=move |_| switch(agreed.clone())")
+            .count(),
+        1
+    );
 }
 
 #[test]

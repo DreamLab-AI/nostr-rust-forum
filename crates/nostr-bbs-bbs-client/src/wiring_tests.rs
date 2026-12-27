@@ -280,3 +280,31 @@ fn the_question_before_a_key_is_removed_is_on_every_page() {
     assert!(cancel.contains("on:click=move |_| answer_question(false)"));
     assert!(go_on.contains("on:click=move |_| answer_question(true)"));
 }
+
+/// Of an account that is only stored on this device (locked) the BBS shows
+/// nothing, so a page asks for the member who is signed in. `pubkey()` also
+/// names a locked account: it is left to code that shows nothing.
+#[test]
+fn a_page_shows_nothing_of_a_locked_account() {
+    for (page, left) in [
+        (include_str!("shell.rs"), 0),
+        (include_str!("views/system.rs"), 0),
+        (include_str!("views/pod.rs"), 0),
+        (include_str!("views/events.rs"), 0),
+        (include_str!("views/bookmarks.rs"), 0),
+        (include_str!("views/governance.rs"), 0),
+        (include_str!("views/members.rs"), 0),
+        (include_str!("views/wallet.rs"), 0),
+        // With a signer beside it, which a locked account has not.
+        (include_str!("views/dm.rs"), 3),
+        (include_str!("views/games.rs"), 2),
+    ] {
+        assert_eq!(code(page).matches(".pubkey()").count(), left);
+    }
+    let system = code(include_str!("views/system.rs"));
+    assert!(!system.contains("\"Anon\""), "a name nobody typed");
+    assert!(system.contains("if !signed_in.get() { return view! { <EmptyCard"));
+    let shell = code(include_str!("shell.rs"));
+    assert_eq!(shell.matches("if signed_in.get() {").count(), 2);
+    assert!(shell.contains("signed_in.get().then(|| view! { <SubsTopBarButton /> })"));
+}

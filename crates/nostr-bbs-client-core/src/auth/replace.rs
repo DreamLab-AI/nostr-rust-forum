@@ -63,6 +63,10 @@ const OPEN_APP: Question = Question {
 /// Returned when the member cancels.
 pub const NOTHING_CHANGED: &str = "Cancelled. Nothing was changed on this device.";
 
+/// Returned when another window has stored a further account's key since the
+/// member was asked.
+pub(super) const STORED_MEANWHILE: &str = "Another account was stored on this device in the meantime. Nothing was changed. Use the sign-in code again.";
+
 /// The button that goes on, in both clients.
 pub const CONTINUE: &str = "Continue";
 /// The button that changes nothing, in both clients: the first one, and what
@@ -105,16 +109,37 @@ async fn ask(about: About) -> bool {
 }
 
 /// An account whose key this device stores; `None` when that cannot be told.
-pub(super) type Holder = Option<String>;
+pub(crate) type Holder = Option<String>;
 
 /// Whose keys the member has agreed to remove.
-#[derive(Debug, Default)]
-pub(crate) struct Agreed(Vec<Holder>);
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Agreed(Vec<Holder>);
 
 impl Agreed {
+    /// Whether it covers the key of `account` (`None`: whose cannot be told).
+    pub(crate) fn covers(&self, account: Option<&str>) -> bool {
+        self.0.iter().any(|h| match (h.as_deref(), account) {
+            (Some(h), Some(account)) => same(h, account),
+            (None, None) => true,
+            _ => false,
+        })
+    }
+
+    /// The member agrees to the removal of these keys.
+    pub(super) fn to(holders: Vec<Holder>) -> Self {
+        Self(holders)
+    }
+
+    /// Cover the key of `account` too.
+    pub(super) fn add(&mut self, account: Option<String>) {
+        if let Some(account) = account {
+            self.0.push(Some(account));
+        }
+    }
+
     /// Whether this covers everybody but `next` whose key is stored here.
     pub(super) fn covers_all_but(&self, next: Option<&str>) -> bool {
-        holders_but(next).iter().all(|h| self.0.contains(h))
+        holders_but(next).iter().all(|h| self.covers(h.as_deref()))
     }
 }
 
@@ -150,12 +175,23 @@ pub(super) async fn clear_the_way(
 }
 
 /// Whether the installed app's stored key may be replaced or removed by
-/// `account`: it is theirs, there is none, or the member agrees.
-pub(crate) async fn may_take_app_key(account: &str) -> bool {
-    bake::name_account().await;
-    let anothers =
-        bake::boot_profile().is_some_and(|p| !matches!(p.pubkey, Some(of) if same(&of, account)));
-    !anothers || ask(About::Remove).await
+/// `account`: it is theirs, there is none, or the member agrees. What comes back
+/// covers `account` and what they agreed to; `None`: they did not.
+pub(crate) async fn may_take_app_key(account: &str) -> Option<Agreed> {
+    let mut agreed = Agreed(vec![Some(account.to_string())]);
+    loop {
+        bake::name_account().await;
+        let Some(of) = bake::boot_profile().map(|p| p.pubkey) else {
+            return Some(agreed);
+        };
+        if agreed.covers(of.as_deref()) {
+            return Some(agreed);
+        }
+        if !ask(About::Remove).await {
+            return None;
+        }
+        agreed.0.push(of);
+    }
 }
 
 /// Whether the installed app may open as `account`: nobody else signed in last
@@ -173,7 +209,7 @@ mod tests {
     use crate::auth::session::{save_session, StoredSession};
     use crate::auth::{AppOpened, AuthStore, KeyPersistence, PriorIdentity};
     use crate::boot_profile::{BootProfile, BOOTPROFILE_KEY};
-    use crate::utils::bake::for_tests::store as store_app_record;
+    use crate::utils::bake::for_tests::{raw as app_secret, store as store_app_record};
     use crate::utils::host::virtual_time;
     use crate::utils::web_storage::{everything, refuse_writes_at, Area};
     use std::future::Future;
@@ -339,14 +375,17 @@ mod tests {
     fn cancelling_changes_nothing_whatever_the_way_in() {
         each_way(|case, sign_in, auth| {
             let shown = auth.state.get_untracked();
+            let mut before = everything();
             let done = sign_in(auth);
             assert_eq!(asked(), Some(REMOVE), "{case}");
             assert!(done.borrow().is_none(), "{case}");
             assert_eq!(auth.state.get_untracked(), shown, "{case}");
-            let mut before = everything();
             // Naming the installed app's account changes nobody's key.
             before.retain(|((_, key), _)| key != BOOTPROFILE_KEY);
             let profile = bake::boot_profile();
+            let mut waiting = everything();
+            waiting.retain(|((_, key), _)| key != BOOTPROFILE_KEY);
+            assert_eq!(waiting, before, "nothing before the answer: {case}");
             reply(false);
             assert_eq!(*done.borrow(), Some(Err(NOTHING_CHANGED.into())), "{case}");
             assert_eq!(asked(), None, "{case}");
@@ -478,12 +517,113 @@ mod tests {
                 if asks {
                     reply(false);
                 }
-                assert_eq!(*may.borrow(), Some(!asks));
+                assert_eq!(may.borrow().as_ref().map(Option::is_some), Some(!asks));
             }
+            // One that does not say whose it is counts as somebody else's.
             install_app(None, None);
             let may = start(async { may_take_app_key(&account(2)).await });
+            assert_eq!(asked(), Some(REMOVE));
             reply(true);
-            assert_eq!(*may.borrow(), Some(true));
+            assert!(may.borrow().as_ref().unwrap().is_some());
+            // A third account's, stored while the member was asked.
+            install_app(Some(1), None);
+            let may = start(async { may_take_app_key(&account(2)).await });
+            install_app(Some(3), Some(3));
+            reply(true);
+            assert_eq!(asked(), Some(REMOVE), "asked again");
+            reply(false);
+            assert_eq!(*may.borrow(), Some(None));
+        });
+    }
+
+    #[test]
+    fn storing_and_forgetting_the_app_s_key_ask_first() {
+        Owner::new().with(|| {
+            // Member 1's, whether or not it says so, and one that cannot be
+            // read; member 2 is signed in.
+            for (of, named) in [(Some(1), Some(1)), (Some(1), None), (None, None)] {
+                empty_device();
+                save_session(&session_of(2, "key"));
+                install_app(of, named);
+                let stored = start(async { bake::bake(&secret(2), "z").await });
+                assert_eq!(asked(), Some(REMOVE), "store: {of:?} {named:?}");
+                reply(false);
+                let declined = |r: &Option<Result<(), bake::BakeError>>| {
+                    matches!(r, Some(Err(bake::BakeError::Declined)))
+                };
+                assert!(declined(&stored.borrow()));
+                let forgot = start(async { bake::forget_app_key(&account(2)).await });
+                assert_eq!(asked(), Some(REMOVE), "forget: {of:?} {named:?}");
+                reply(false);
+                assert!(declined(&forgot.borrow()));
+                assert!(bake::boot_profile().is_some());
+                assert_eq!(app_secret(), of.map(secret));
+                let forgot = start(async { bake::forget_app_key(&account(2)).await });
+                reply(true);
+                assert!(matches!(*forgot.borrow(), Some(Ok(()))));
+                assert!(bake::boot_profile().is_none() && app_secret().is_none());
+            }
+            // One's own goes without a question.
+            empty_device();
+            install_app(Some(2), Some(2));
+            let forgot = start(async { bake::forget_app_key(&account(2)).await });
+            assert!(asked().is_none() && matches!(*forgot.borrow(), Some(Ok(()))));
+            assert!(app_secret().is_none());
+        });
+    }
+
+    #[test]
+    fn the_question_comes_before_a_passkey_is_made() {
+        Owner::new().with(|| {
+            empty_device();
+            Area::Local.set(KEY, &hexed(1));
+            let auth = page();
+            let made = start(async move { auth.register_with_passkey("Bea").await });
+            assert_eq!(asked(), Some(REMOVE));
+            reply(false);
+            assert_eq!(*made.borrow(), Some(Err(NOTHING_CHANGED.into())));
+        });
+    }
+
+    #[test]
+    fn a_late_delete_takes_no_record_stored_since() {
+        Owner::new().with(|| {
+            for (agreed, how) in [(false, "log-out"), (true, "sign-in")] {
+                empty_device();
+                let auth = member_2_in("passkey");
+                // Member 2's own goes at the log-out, member 1's at the sign-in.
+                install_app(Some(if agreed { 1 } else { 2 }), None);
+                let done = if agreed {
+                    let agreed = Agreed::to(vec![Some(account(1)), None]);
+                    AuthStore::new().make_way_for(&account(2), &agreed).unwrap();
+                    None
+                } else {
+                    Some(auth.clear_session(None))
+                };
+                // Another window stores a third account's key before the delete.
+                install_app(Some(3), Some(3));
+                virtual_time::advance(10);
+                assert_eq!(app_secret(), Some(secret(3)), "{how}");
+                assert_eq!(bake::baked_pubkey(), Some(account(3)), "{how}");
+                drop(done);
+            }
+        });
+    }
+
+    #[test]
+    fn a_log_out_while_the_app_s_key_cannot_be_read_takes_only_a_named_one() {
+        Owner::new().with(|| {
+            for (of, named, stays) in [(1, None, true), (2, None, true), (2, Some(2), false)] {
+                empty_device();
+                let auth = member_2_in("passkey");
+                install_app(Some(of), named);
+                bake::for_tests::unreadable(true);
+                let _ = auth.clear_session(None);
+                virtual_time::advance(10);
+                bake::for_tests::unreadable(false);
+                assert_eq!(app_secret().is_some(), stays, "{of} {named:?}");
+                assert_eq!(bake::boot_profile().is_some(), stays, "{of} {named:?}");
+            }
         });
     }
 
@@ -804,7 +944,7 @@ mod tests {
                 empty_device();
                 assert_eq!(prior(2), PriorIdentity::None);
                 put();
-                assert_eq!(prior(2), PriorIdentity::Other, "{place}");
+                assert!(matches!(prior(2), PriorIdentity::Other(_)), "{place}");
             }
             empty_device();
             Area::Local.set(KEY, &hexed(2));

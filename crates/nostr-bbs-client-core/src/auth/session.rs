@@ -15,6 +15,7 @@ use std::rc::Rc;
 use send_wrapper::SendWrapper;
 
 use super::{AccountStatus, AuthPhase, AuthState, AuthStore, KeyPersistence, STORAGE_KEY};
+use crate::utils::bake::Ending;
 use crate::utils::web_storage::Area;
 use nostr_bbs_core::signer::Signer;
 
@@ -396,26 +397,14 @@ fn account_of(secret_hex: &str) -> Option<String> {
     nostr_bbs_core::keys::pubkey_hex(&secret).ok()
 }
 
-/// Remove the stored keys whose account (`None`: it cannot be told) `goes`.
-fn remove_keys(goes: impl Fn(Option<&str>) -> bool) {
+/// Remove the stored keys that go with `ending`, and no other.
+pub(super) fn remove_keys(ending: &Ending) {
     for area in [Area::Local, Area::Session] {
         let key = area.get(SESSION_PRIVKEY_KEY).map(zeroize::Zeroizing::new);
-        if key.is_some_and(|hex| goes(account_of(&hex).as_deref())) {
+        if key.is_some_and(|hex| ending.takes(account_of(&hex).as_deref())) {
             area.remove(SESSION_PRIVKEY_KEY);
         }
     }
-}
-
-/// `account` signs out: remove its key, and nobody else's. One whose account
-/// cannot be told counts as somebody else's.
-pub(super) fn forget_key_of(account: &str) {
-    remove_keys(|of| of.is_some_and(|of| super::same(of, account)));
-}
-
-/// `account` takes the browser over, and the member has agreed to what goes:
-/// remove every key but its own.
-pub(super) fn forget_keys_but(account: &str) {
-    remove_keys(|of| !of.is_some_and(|of| super::same(of, account)));
 }
 
 // -- Session persistence helpers ----------------------------------------------
