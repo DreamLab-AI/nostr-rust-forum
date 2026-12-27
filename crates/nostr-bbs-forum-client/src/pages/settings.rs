@@ -89,30 +89,6 @@ fn build_label(version: &str, hash: &str) -> String {
     format!("Build {version} ({hash})")
 }
 
-/// Key used to persist muted pubkeys in localStorage.
-const MUTED_STORAGE_KEY: &str = "nostr_bbs_muted";
-
-fn get_local_storage() -> Option<web_sys::Storage> {
-    web_sys::window()
-        .and_then(|w| w.local_storage().ok())
-        .flatten()
-}
-
-fn load_muted_list() -> Vec<String> {
-    get_local_storage()
-        .and_then(|s| s.get_item(MUTED_STORAGE_KEY).ok())
-        .flatten()
-        .and_then(|json| serde_json::from_str::<Vec<String>>(&json).ok())
-        .unwrap_or_default()
-}
-
-fn save_muted_list(list: &[String]) {
-    if let Some(storage) = get_local_storage() {
-        let json = serde_json::to_string(list).unwrap_or_default();
-        let _ = storage.set_item(MUTED_STORAGE_KEY, &json);
-    }
-}
-
 #[component]
 pub fn SettingsPage() -> impl IntoView {
     let auth = use_auth();
@@ -148,7 +124,7 @@ pub fn SettingsPage() -> impl IntoView {
     let real_name_saving = RwSignal::new(false);
 
     // Muted users
-    let muted = RwSignal::new(load_muted_list());
+    let mutes = crate::stores::mute::use_mute_store();
 
     // Devices (ADR-099, gated on window.__ENV__.DEVICE_KEYS_ENABLED).
     // When the flag is off the whole section is hidden and never fetches.
@@ -743,8 +719,7 @@ pub fn SettingsPage() -> impl IntoView {
     // -- Unmute handler --
     let toasts_for_unmute = toasts;
     let on_unmute = move |pk: String| {
-        muted.update(|list| list.retain(|p| p != &pk));
-        save_muted_list(&muted.get_untracked());
+        mutes.toggle_mute_user(&pk);
         toasts_for_unmute.show("User unmuted", ToastVariant::Success);
     };
 
@@ -1071,7 +1046,7 @@ pub fn SettingsPage() -> impl IntoView {
                     <div class="border-t border-gray-700/50"></div>
 
                     {move || {
-                        let list = muted.get();
+                        let list = mutes.muted_user_pubkeys();
                         if list.is_empty() {
                             view! {
                                 <p class="text-gray-500 text-sm">"No muted users."</p>
@@ -2027,7 +2002,7 @@ fn publish_profile_metadata(
                         *c = ProfileHydration::of(&saved);
                     }
                 });
-                auth.set_profile(Some(name), (!pic.is_empty()).then_some(pic));
+                auth.set_profile(&saved.pubkey, Some(name), (!pic.is_empty()).then_some(pic));
                 toasts.show(success_msg, ToastVariant::Success);
             }
             Err(why) => toasts.show(why, ToastVariant::Error),

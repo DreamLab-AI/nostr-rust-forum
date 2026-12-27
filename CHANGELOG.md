@@ -10,10 +10,19 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 - **The relay socket always belongs to the account on the page**, `nostr-bbs-client-core` (both clients) and the forum's
   `/connect` page. No relay or schema change.
   - Switching account signs the first account out, its stored zone keys settled as at any sign-out, and opens a fresh page
-    for the second (`zone_crypto::sign_out::SignOut::switch_to`). No other sign-in replaces an account within a page.
+    for the second (`zone_crypto::sign_out::SignOut::switch_to`). No other sign-in replaces an account that is signed in.
+  - A sign-in over an account that is locked on the device signs that one out: its name, picture, alerts, notification list,
+    last place and installed-app key are removed. Its drafts, read marks, followed topics, mutes and zone keys stay under
+    its own key until it returns.
+  - A stored name and picture belong to one account and are never shown, kept or published for another. A page writes to the
+    stored session of its own account only, and logging out there ends no other account's session. Names stored by earlier
+    versions are read again from the member's profile.
+  - Mutes, recent searches, the cached section list and an administrator's notices of new members are kept per account.
+    Mutes made before this go to the account the browser holds. The muted list in Settings is the one that is applied.
   - The connection checks this itself: on a socket signed in as another account it sends and delivers nothing, closes it and
     signs in again (`RelayConnection::belong_to`). A signature by another account is not sent.
-  - An extension is never asked to sign in unprompted while it still holds a request. After a refusal, a return to the page
+  - An extension is asked to sign in unprompted at most once per connection, and not on a new one while the last request
+    made of it is unanswered. After a refusal, a return to the page
     asks again only when a minute has passed since the extension answered.
   - A signature more than 590 seconds old is not sent, because the relay takes none over ten minutes old. The extension is
     asked once more at that moment. If that does not sign in either, the page says so and only its button asks again.

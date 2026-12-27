@@ -583,7 +583,10 @@ pub fn App() -> impl IntoView {
             };
             looked_for.set_value(Some(pubkey.clone()));
             let content = move || {
-                let nickname = auth.nickname().get_untracked().unwrap_or_default();
+                // Made when it is needed: only while the page is still theirs.
+                let theirs = auth.pubkey().get_untracked().as_ref() == Some(&pubkey);
+                let nickname = auth.nickname().get_untracked().filter(|_| theirs);
+                let nickname = nickname.unwrap_or_default();
                 let claimed = crate::components::onboarding_modal::claimed_username_cached(&pubkey);
                 first_profile(nickname.trim(), claimed.as_deref())
             };
