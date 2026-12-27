@@ -4,7 +4,8 @@
 //! to replace it, not to add another: [`send_once`] keeps the event in memory
 //! until the relay settles it, and sends it again as a newer version under the
 //! same `d`, of which the relay stores one. (The relay does not take the very
-//! same version twice.) [`Waiting`] says what is being waited for, so that a
+//! same version twice.) A post has no `d`: [`send_same`] sends the very same
+//! event, which the relay stores once. [`Waiting`] says what is being waited for, so that a
 //! control can be off meanwhile.
 
 use std::cell::RefCell;
@@ -88,6 +89,44 @@ pub async fn send_once(
         settled(key);
     }
     answer.map(|()| event)
+}
+
+/// Publish the event `build` makes for `key` and wait for the relay's answer.
+/// After silence the event is kept, and the next call for `key` sends it again
+/// as it is, whatever `build` would make: the relay stores one event of an id.
+/// It is kept until the relay accepts it or refuses it for good. Returned are
+/// the event sent and what came of it.
+///
+/// # Errors
+///
+/// What `build` says. Nothing was sent then.
+pub async fn send_same(
+    relay: &RelayConnection,
+    key: &str,
+    build: impl Future<Output = Result<NostrEvent, String>>,
+) -> Result<(NostrEvent, Result<(), NotConfirmed>), String> {
+    let kept = KEPT.with_borrow(|kept| kept.get(key).cloned());
+    let repeat = kept.is_some();
+    let event = match kept {
+        Some(event) => event,
+        None => build.await?,
+    };
+    let answer = relay.publish_and_wait(&event).await;
+    let answer = answer.map_err(|why| match NotConfirmed::from(why) {
+        NotConfirmed::Refused(why) if repeat => NotConfirmed::RepeatRefused(why),
+        why => why,
+    });
+    let open = match &answer {
+        Err(NotConfirmed::NoAnswer) => true,
+        Err(NotConfirmed::RepeatRefused(why)) => !is_final(why),
+        _ => false,
+    };
+    if open {
+        KEPT.with_borrow_mut(|kept| kept.insert(key.to_string(), event.clone()));
+    } else {
+        settled(key);
+    }
+    Ok((event, answer))
 }
 
 /// What `key` asks for is done: the next time is a new request.
@@ -201,6 +240,58 @@ mod tests {
                 let (refused, _) = send(&relay, "a", Some((false, why)));
                 assert_ne!(send(&relay, "a", None).0, refused, "{why}");
             }
+        });
+    }
+
+    /// Send a post for `key`; its id, and what comes of it with `answer`.
+    fn post(
+        relay: &RelayConnection,
+        key: &str,
+        answer: Option<(bool, &str)>,
+    ) -> (String, Result<(), NotConfirmed>) {
+        let done = Rc::new(RefCell::new(None));
+        let (conn, out, key) = (relay.clone(), done.clone(), key.to_string());
+        host::spawn_local(async move {
+            let signer = PrfSigner::new(nostr_bbs_core::generate_keypair().unwrap());
+            *out.borrow_mut() = Some(send_same(&conn, &key, event(&signer)).await);
+        });
+        virtual_time::settle();
+        let frames = relay.test_sent();
+        relay.test_clear_sent();
+        assert_eq!(frames.len(), 1, "{frames:?}");
+        let frame: serde_json::Value = serde_json::from_str(&frames[0]).unwrap();
+        let id = frame[1]["id"].as_str().unwrap().to_string();
+        match answer {
+            Some((ok, why)) => relay.test_feed(&serde_json::json!(["OK", id, ok, why])),
+            None => virtual_time::advance(60_000),
+        }
+        virtual_time::settle();
+        let (event, answer) = done.borrow_mut().take().expect("it ends").unwrap();
+        assert_eq!(event.id, id);
+        (id, answer)
+    }
+
+    #[test]
+    fn a_post_without_an_answer_is_sent_again_as_the_same_event() {
+        virtual_time::install();
+        Owner::new().with(|| {
+            let relay = RelayConnection::for_tests();
+            relay.test_accept_auth();
+            let (first, answer) = post(&relay, "p", None);
+            assert_eq!(answer, Err(NotConfirmed::NoAnswer));
+            assert_ne!(post(&relay, "q", None).0, first, "another post");
+            let (again, answer) = post(&relay, "p", Some((false, "rate-limited: wait")));
+            assert_eq!(again, first);
+            let why = NotConfirmed::RepeatRefused("rate-limited: wait".into());
+            assert_eq!(answer, Err(why), "the first may be stored");
+            assert_eq!(post(&relay, "p", None).0, first);
+            assert_eq!(post(&relay, "p", Some((true, ""))), (first.clone(), Ok(())));
+            let (second, _) = post(&relay, "p", Some((false, "rate-limited: wait")));
+            assert_ne!(second, first, "accepted: the same words are a new post");
+            let (third, _) = post(&relay, "p", None);
+            assert_ne!(third, second, "refused at once: not stored");
+            assert_eq!(post(&relay, "p", Some((false, "blocked: x"))).0, third);
+            assert_ne!(post(&relay, "p", Some((true, ""))).0, third);
         });
     }
 

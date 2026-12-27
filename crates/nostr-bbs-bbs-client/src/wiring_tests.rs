@@ -163,7 +163,7 @@ fn a_refused_post_edit_or_event_keeps_its_text() {
     assert!(yes.contains("editing.try_set(false)") && yes.contains("\"Edit published\""));
     let post = between(&thread, "let submit = {", "let on_pick_file = {");
     let (before, after) = post
-        .split_once("match writer.publish(&relay, &signed).await { Ok(()) => {")
+        .split_once("match writer.publish_once(&relay, &key, build).await { Ok(signed) => {")
         .expect("waits for the relay");
     assert!(!before.contains("text.set(") && !before.contains("text.try_set("));
     let (yes, no) = after.split_once("Err(why) =>").unwrap();
@@ -205,17 +205,25 @@ fn a_form_that_waits_for_the_relay_can_be_left_and_sends_once() {
     }
     assert!(post.contains(
         "if !sending.is_disposed() { on_sent.run(()); } \
-         else if load_draft(Some(&me), &cid).trim() == sent { save_draft(Some(&me), &cid, \"\"); } \
+         else if same_post(&load_draft(Some(&me), &cid)) == sent { save_draft(Some(&me), &cid, \"\"); } \
          note_accepted(&me, &cid, sent);"
     ));
     // A box opened meanwhile with the same text is emptied, and only that one.
     let composer = between(&thread, "fn PostComposer(", "let submit = {");
     assert!(composer.contains(
         "if key == draft_key(&me, &cid_accepted) \
-         && text.try_with_untracked(|t| t.trim() == sent) == Some(true) { \
+         && text.try_with_untracked(|t| same_post(t) == sent) == Some(true) { \
          let _ = text.try_set(String::new()); }"
     ));
     assert_eq!(post.matches(".run(").count(), 1);
+    // Send is off for a text that is on its way, in whatever box, and a text
+    // the relay was silent about goes out as the same event.
+    assert!(post.contains("let Some(on_its_way) = posts.start(&me, &cid, &body) else { return; };"));
+    assert!(post.contains("match writer.publish_once(&relay, &key, build).await {"));
+    assert!(post.contains("drop(on_its_way); let _ = sending.try_set(false); });"));
+    assert!(thread.contains("disabled=move || { on_its_way() ||"));
+    let app = code(include_str!("app.rs"));
+    assert!(app.contains("provide_context(crate::views::thread::PostsWaiting::default());"));
     assert!(events.contains("prop:disabled=move || publishing.try_get().unwrap_or(false)"));
     assert!(thread.contains("prop:disabled=move || saving.try_get().unwrap_or(false)"));
 }
