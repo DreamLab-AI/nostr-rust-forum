@@ -11,7 +11,7 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
   client. No relay or schema change.
   - Read marks and followed topics are read from the relay and written back at the end of a run the member starts ("Check
     my keys", or the button that opens messages), whose number of requests includes them. With "Open new messages
-    automatically on this device" on, they sync by themselves as before. With neither, they stay on the device.
+    automatically on this device" on, they sync by themselves. With neither, they stay on the device.
   - A failed read of the case list or of receipts, on the governance page and the BBS agents page, is made once and has a
     "Try again" button. An extension is asked for one case's receipts at a time.
   - With an extension, an administrator's member list is read by itself only when that choice is on. Otherwise one read is
