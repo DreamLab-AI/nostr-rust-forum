@@ -30,7 +30,7 @@ use leptos_router::NavigateOptions;
 use zeroize::Zeroizing;
 
 use crate::app::base_href;
-use crate::auth::{use_auth, PriorIdentity, CANCEL, CONTINUE, REMOVE_QUESTION};
+use crate::auth::{use_auth, Agreed, PriorIdentity, CANCEL, CONTINUE, REMOVE_QUESTION};
 use crate::components::welcome_onboarding::WelcomeOnboarding;
 use crate::utils::connect_link;
 
@@ -43,6 +43,8 @@ enum ConnectState {
     Confirm {
         /// Short form of the npub the code signs in as.
         incoming: String,
+        /// What going on removes.
+        agreed: Agreed,
     },
     /// Signed in: the onboarding screen.
     Welcome,
@@ -116,24 +118,28 @@ pub fn ConnectPage() -> impl IntoView {
         });
     };
 
-    // Sign the other account out, its stored keys settled as at any sign-out,
-    // and sign this one in on a fresh page (see `on mount`). A member who
-    // stays signed in is left with the question still open.
+    // Over an account that is only locked, sign in as any other sign-in does.
+    // One that is signed in is signed out, and this one opens on a fresh page
+    // (see `on mount`). Nothing more is said about the other account.
     let sign_out = crate::zone_crypto::sign_out::use_sign_out();
-    let switch = move |_: web_sys::MouseEvent| {
-        let Some(key) = pending.get_value() else {
+    let switch = move |agreed: Agreed| {
+        let Some(key) = pending.try_update_value(Option::take).flatten() else {
             state.set(ConnectState::Error(CODE_EXPIRED.into()));
             return;
         };
-        sign_out.switch_to(key, base_href("/connect"), move |went| {
-            pending.set_value(None);
-            match went {
-                Ok(()) => {
-                    connect_link::mark_switched();
-                    state.set(ConnectState::Working);
+        state.set(ConnectState::Working);
+        if !auth.is_authenticated().get_untracked() {
+            leptos::task::spawn_local(async move {
+                match auth.login_as_agreed(&key, agreed).await {
+                    Ok(()) => welcome(),
+                    Err(e) => state.set(ConnectState::Error(e)),
                 }
-                Err(e) => state.set(ConnectState::Error(e)),
-            }
+            });
+            return;
+        }
+        sign_out.switch_to(key, agreed, base_href("/connect"), move |went| match went {
+            Ok(()) => connect_link::mark_switched(),
+            Err(e) => state.set(ConnectState::Error(e)),
         });
     };
 
@@ -169,8 +175,9 @@ pub fn ConnectPage() -> impl IntoView {
         leptos::task::spawn_local(async move {
             match auth.prior_identity(&incoming).await {
                 PriorIdentity::None | PriorIdentity::Same => import(),
-                PriorIdentity::Other => state.set(ConnectState::Confirm {
+                PriorIdentity::Other(agreed) => state.set(ConnectState::Confirm {
                     incoming: short_npub(&incoming),
+                    agreed,
                 }),
             }
         });
@@ -196,7 +203,7 @@ pub fn ConnectPage() -> impl IntoView {
                         </div>
                     }.into_any(),
 
-                    ConnectState::Confirm { incoming } => view! {
+                    ConnectState::Confirm { incoming, agreed } => view! {
                         <div class="bg-gray-800/30 border border-amber-600/60 rounded-2xl p-6 space-y-5" data-testid="connect-confirm">
                             <h1 class="text-xl font-bold text-white">{REMOVE_QUESTION.title}</h1>
                             <p class="text-sm text-gray-300">
@@ -213,7 +220,7 @@ pub fn ConnectPage() -> impl IntoView {
                                     data-testid="connect-keep"
                                 >{CANCEL}</button>
                                 <button
-                                    on:click=switch
+                                    on:click=move |_| switch(agreed.clone())
                                     class="w-full border border-gray-600 text-gray-200 hover:bg-gray-700/50 py-3 rounded-xl text-sm"
                                     data-testid="connect-switch"
                                 >{CONTINUE}</button>

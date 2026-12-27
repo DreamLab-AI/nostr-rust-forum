@@ -10,7 +10,7 @@
 use leptos::prelude::*;
 use std::rc::Rc;
 
-use super::session::{save_privkey_session, StoredSession};
+use super::session::StoredSession;
 use crate::auth::{AccountStatus, AuthStore, KeyPersistence};
 use crate::dm::DMMessage;
 use nostr_bbs_core::keys::{Keypair, SecretKey};
@@ -126,7 +126,6 @@ pub fn dev_login(store: &AuthStore, identity_index: usize) {
     store
         .privkey
         .set_value(Some(keypair.secret.as_bytes().to_vec()));
-    save_privkey_session(&privkey_hex, &pubkey, KeyPersistence::RememberFlag);
 
     // Build and store signer
     let signer: Rc<dyn Signer> = Rc::new(PrfSigner::new(keypair));
@@ -134,7 +133,7 @@ pub fn dev_login(store: &AuthStore, identity_index: usize) {
 
     // Persist session so it survives page reloads (and isn't hijacked by
     // NIP-07 extension detection on restore).
-    store.open_session(StoredSession {
+    let stored = StoredSession {
         public_key: Some(pubkey),
         is_local_key: true,
         nickname: Some(identity.name.to_string()),
@@ -142,7 +141,8 @@ pub fn dev_login(store: &AuthStore, identity_index: usize) {
         nsec_backed_up: true,
         profile_is_own: true,
         ..StoredSession::default()
-    });
+    };
+    store.open_session(stored, Some((&privkey_hex, KeyPersistence::RememberFlag)));
 }
 
 /// Apply dev zone access flags, bypassing the relay API call.

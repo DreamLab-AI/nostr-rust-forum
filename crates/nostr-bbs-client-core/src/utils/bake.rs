@@ -98,7 +98,7 @@ fn js_err(v: JsValue) -> BakeError {
 pub async fn bake(secret: &[u8; 32], zone_id: &str) -> Result<(), BakeError> {
     let account =
         nostr_bbs_core::keys::pubkey_hex(secret).map_err(|e| BakeError::Storage(e.to_string()))?;
-    if !crate::auth::may_take_app_key(&account).await {
+    if crate::auth::may_take_app_key(&account).await.is_none() {
         return Err(BakeError::Declined);
     }
     if !crate::auth::may_store_for(&account) {
@@ -164,29 +164,95 @@ pub async fn bake(secret: &[u8; 32], zone_id: &str) -> Result<(), BakeError> {
 /// "Forget this device", for `account`: remove the installed app's key. When it
 /// is another account's, the member is asked first.
 pub async fn forget_app_key(account: &str) -> Result<(), BakeError> {
-    if !crate::auth::may_take_app_key(account).await {
+    let Some(agreed) = crate::auth::may_take_app_key(account).await else {
         return Err(BakeError::Declined);
-    }
-    unbake().await
+    };
+    let ending = Ending::Agreed(agreed);
+    let named = forget_boot_profile(&ending);
+    forget_record(&ending, named).await
 }
 
-/// Delete the baked IndexedDB record and the localStorage BootProfile. BootProfile is removed first so a mid-failure never
-/// leaves the app booting one-shot with no key to adopt.
-pub(crate) async fn unbake() -> Result<(), BakeError> {
-    // Remove the boot trigger first (best-effort, sync).
-    LocalStorage::delete(BOOTPROFILE_KEY);
+/// Delete the key record after [`forget_boot_profile`], which gave `named`.
+///
+/// Another window can store somebody else's key at any moment, so the record is
+/// read first: it goes only when its key is one that goes with `ending`, and
+/// only while it is still that record. One that cannot be read counts as the
+/// account's its boot profile named.
+pub(crate) async fn forget_record(
+    ending: &Ending,
+    mut named: Option<String>,
+) -> Result<(), BakeError> {
+    let Some(record) = record_id().await? else {
+        return Ok(());
+    };
+    let secret = adopt_baked_secret().await;
+    let of = secret.and_then(|s| nostr_bbs_core::keys::pubkey_hex(&s).ok());
+    if of.is_some() {
+        named = of;
+    }
+    if !ending.takes(named.as_deref()) {
+        return Ok(());
+    }
+    // An app that did not say whose it is, and is one that goes.
+    if boot_profile().is_some_and(|p| p.pubkey.is_none()) {
+        Area::Local.remove(BOOTPROFILE_KEY);
+    }
+    delete_record(&record).await
+}
 
-    let db = open_baked_db().await.map_err(js_err)?;
-    let tx = db
-        .transaction_with_str_and_mode(BAKED_STORE, IdbTransactionMode::Readwrite)
-        .map_err(js_err)?;
-    let store = tx.object_store(BAKED_STORE).map_err(js_err)?;
-    let req = store
-        .delete(&JsValue::from_str(BAKED_RECORD_ID))
-        .map_err(js_err)?;
-    idb_await(&req).await.map_err(js_err)?;
-    db.close();
-    Ok(())
+/// What tells one stored record from the next: its initialisation vector.
+/// `None` when there is no record. Empty for one without.
+async fn record_id() -> Result<Option<String>, BakeError> {
+    #[cfg(not(target_arch = "wasm32"))]
+    return Ok(for_tests::id());
+    #[cfg(target_arch = "wasm32")]
+    {
+        let db = open_baked_db().await.map_err(js_err)?;
+        let tx = db.transaction_with_str(BAKED_STORE).map_err(js_err)?;
+        let store = tx.object_store(BAKED_STORE).map_err(js_err)?;
+        let id = stored_id(&store).await;
+        db.close();
+        id.map_err(js_err)
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn stored_id(store: &web_sys::IdbObjectStore) -> Result<Option<String>, JsValue> {
+    let record = idb_await(&store.get(&JsValue::from_str(BAKED_RECORD_ID))?).await?;
+    if record.is_undefined() || record.is_null() {
+        return Ok(None);
+    }
+    let iv = js_sys::Reflect::get(&record, &REC_ENVELOPE.into())
+        .and_then(|envelope| js_sys::Reflect::get(&envelope, &ENV_IV_HEX.into()))
+        .ok()
+        .and_then(|iv| iv.as_string());
+    Ok(Some(iv.unwrap_or_default()))
+}
+
+/// Delete the record if it is still `record`. In one transaction: no other
+/// window writes between the look and the delete.
+async fn delete_record(record: &str) -> Result<(), BakeError> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        for_tests::delete(record);
+        Ok(())
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let db = open_baked_db().await.map_err(js_err)?;
+        let tx = db
+            .transaction_with_str_and_mode(BAKED_STORE, IdbTransactionMode::Readwrite)
+            .map_err(js_err)?;
+        let store = tx.object_store(BAKED_STORE).map_err(js_err)?;
+        if stored_id(&store).await.map_err(js_err)?.as_deref() == Some(record) {
+            let req = store
+                .delete(&JsValue::from_str(BAKED_RECORD_ID))
+                .map_err(js_err)?;
+            idb_await(&req).await.map_err(js_err)?;
+        }
+        db.close();
+        Ok(())
+    }
 }
 
 /// Whether this origin currently carries a valid bake.
@@ -233,33 +299,37 @@ pub fn baked_pubkey() -> Option<String> {
     boot_profile().and_then(|p| p.pubkey)
 }
 
-/// How the browser's session ends, for the installed app's key.
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum Ending<'a> {
-    /// `account` signs out. The app of another account is left alone.
-    SignOut(Option<&'a str>),
-    /// This account takes the browser over, and the member has agreed to what
-    /// goes.
-    TakenBy(&'a str),
+/// How the browser's session ends, for the keys stored here.
+#[derive(Clone, Debug)]
+pub(crate) enum Ending {
+    /// This account signs out: its keys go.
+    SignOut(Option<String>),
+    /// Another account takes over: the keys go that the member agreed to.
+    Agreed(crate::auth::Agreed),
 }
 
-/// Remove the boot trigger of the installed app when the browser's session
-/// ends, at once: a tab closed before the key itself is gone must not boot into
-/// the account. Returns whether the key is to be removed too ([`unbake`]).
-pub(crate) fn forget_for(ending: Ending) -> bool {
-    let named = baked_pubkey();
-    let stays = match ending {
-        Ending::SignOut(me) => {
-            named.is_some_and(|of| !me.is_some_and(|me| of.eq_ignore_ascii_case(me)))
+impl Ending {
+    /// Whether the key of `account` goes. This is asked before any stored key is
+    /// removed. `None`: whose it is cannot be told, so it is somebody else's.
+    pub(crate) fn takes(&self, account: Option<&str>) -> bool {
+        match (self, account) {
+            (Self::SignOut(Some(me)), Some(account)) => me.eq_ignore_ascii_case(account),
+            (Self::SignOut(_), _) => false,
+            (Self::Agreed(agreed), account) => agreed.covers(account),
         }
-        Ending::TakenBy(next) => {
-            boot_profile().is_none() || named.is_some_and(|of| of.eq_ignore_ascii_case(next))
-        }
-    };
-    if !stays {
-        Area::Local.remove(BOOTPROFILE_KEY);
     }
-    !stays
+}
+
+/// Remove the boot trigger of the installed app if its key goes with `ending`,
+/// at once: a tab closed before the key itself is gone must not boot into the
+/// account. Returns the account it named. [`forget_record`] does the rest.
+pub(crate) fn forget_boot_profile(ending: &Ending) -> Option<String> {
+    let of = boot_profile()?.pubkey;
+    if !ending.takes(of.as_deref()) {
+        return None;
+    }
+    Area::Local.remove(BOOTPROFILE_KEY);
+    of
 }
 
 /// Decrypt and return the baked 32-byte secret, or `None` when nothing usable
@@ -280,9 +350,32 @@ pub(crate) mod for_tests {
     use std::cell::Cell;
     thread_local! {
         static RECORD: Cell<Option<[u8; 32]>> = const { Cell::new(None) };
+        /// The key cannot be read, though there is a record.
+        static UNREADABLE: Cell<bool> = const { Cell::new(false) };
     }
     pub(super) fn secret() -> Option<zeroize::Zeroizing<[u8; 32]>> {
+        if UNREADABLE.with(Cell::get) {
+            return None;
+        }
         RECORD.with(Cell::get).map(zeroize::Zeroizing::new)
+    }
+    pub(super) fn id() -> Option<String> {
+        RECORD.with(Cell::get).map(hex::encode)
+    }
+    pub(super) fn delete(record: &str) {
+        if id().as_deref() == Some(record) {
+            RECORD.with(|r| r.set(None));
+        }
+    }
+    /// The stored key, readable or not.
+    #[cfg(test)]
+    pub(crate) fn raw() -> Option<[u8; 32]> {
+        RECORD.with(Cell::get)
+    }
+    /// Let reading the key fail, or work again.
+    #[cfg(test)]
+    pub(crate) fn unreadable(is: bool) {
+        UNREADABLE.with(|u| u.set(is));
     }
     /// Make `secret` the stored key.
     #[cfg(test)]

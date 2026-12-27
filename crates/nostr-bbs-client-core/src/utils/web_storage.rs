@@ -6,8 +6,8 @@
 
 use serde::{de::DeserializeOwned, Serialize};
 
-/// A storage area. Both outlive a reload; a failure to write is not an error
-/// here (the browser may refuse storage altogether).
+/// A storage area. Both outlive a reload. The browser may refuse to store (it is
+/// full, or storage is off): a write says whether it was kept.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Area {
     /// `localStorage`: shared by every window, kept until removed.
@@ -33,11 +33,10 @@ impl Area {
         self.storage()?.get_item(key).ok().flatten()
     }
 
-    /// Store `value` at `key`.
-    pub fn set(self, key: &str, value: &str) {
-        if let Some(storage) = self.storage() {
-            let _ = storage.set_item(key, value);
-        }
+    /// Store `value` at `key`. `false`: refused, and what was there stays.
+    pub fn set(self, key: &str, value: &str) -> bool {
+        self.storage()
+            .is_some_and(|storage| storage.set_item(key, value).is_ok())
     }
 
     /// Remove `key`.
@@ -52,6 +51,13 @@ impl Area {
 thread_local! {
     static AREAS: std::cell::RefCell<std::collections::HashMap<(Area, String), String>> =
         std::cell::RefCell::default();
+    static REFUSED: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+}
+
+/// Refuse every write at `key`, as a full storage does; `None`: none.
+#[cfg(test)]
+pub(crate) fn refuse_writes_at(key: Option<&'static str>) {
+    REFUSED.with(|r| r.set(key));
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -61,12 +67,16 @@ impl Area {
         AREAS.with(|a| a.borrow().get(&(self, key.to_string())).cloned())
     }
 
-    /// Store `value` at `key`.
-    pub fn set(self, key: &str, value: &str) {
+    /// Store `value` at `key`. `false`: refused, and what was there stays.
+    pub fn set(self, key: &str, value: &str) -> bool {
+        if REFUSED.with(std::cell::Cell::get) == Some(key) {
+            return false;
+        }
         AREAS.with(|a| {
             a.borrow_mut()
                 .insert((self, key.to_string()), value.to_string())
         });
+        true
     }
 
     /// Remove `key`.
@@ -89,10 +99,9 @@ impl Area {
         serde_json::from_str(&self.get(key)?).ok()
     }
 
-    /// Store `value` at `key` as JSON (as `gloo::storage` writes it).
-    pub fn set_json<T: Serialize + ?Sized>(self, key: &str, value: &T) {
-        if let Ok(json) = serde_json::to_string(value) {
-            self.set(key, &json);
-        }
+    /// Store `value` at `key` as JSON (as `gloo::storage` writes it). `false`:
+    /// refused, and what was there stays.
+    pub fn set_json<T: Serialize + ?Sized>(self, key: &str, value: &T) -> bool {
+        serde_json::to_string(value).is_ok_and(|json| self.set(key, &json))
     }
 }
