@@ -3,8 +3,8 @@
 //! Powered by [`nostr_bbs_client_core::wallet`] (`DREAM` on `sidestr:dreamlab`,
 //! `BLAKES7` on `sidestr:dreamlab-txbt4`, etc.). Validates every block against
 //! compiled-in chain pins, displays balances & incoming change, generates
-//! in-WASM receive QR codes, requests starter packs from the chain faucet, and
-//! signs/publishes `kind:23500` transfers.
+//! in-WASM receive QR codes, requests starter packs from the chain faucet
+//! (on a chain that has one), and signs/publishes `kind:23500` transfers.
 
 use leptos::prelude::*;
 use nostr_bbs_client_core::auth::use_auth;
@@ -113,6 +113,13 @@ pub fn WalletView() -> impl IntoView {
                     .zip(my_script.as_ref())
                     .map(|(s, sc)| s.balances(sc, &held))
                     .unwrap_or_default();
+                // Every coin the chain shows for the key, those a pending
+                // transfer spends included; only once the chain has been read.
+                let pending_count = store.pending.with(Vec::len);
+                let nothing_held = snap
+                    .as_ref()
+                    .zip(my_script.as_ref())
+                    .is_some_and(|(s, sc)| holds_nothing(s.balances(sc, &[]), pending_count));
                 let incoming_asset = my_script
                     .as_ref()
                     .and_then(|sc| store.asset_now_and_incoming(sc))
@@ -174,26 +181,33 @@ pub fn WalletView() -> impl IntoView {
                                     >
                                         {move || if show_qr.get() { "HIDE QR" } else { "SHOW QR" }}
                                     </button>
-                                    <button
-                                        type="button"
-                                        class="bbs-btn bbs-btn-sm"
-                                        disabled=move || faucet_busy.get()
-                                        on:click=move |_| {
-                                            let pk_f = pk_faucet.clone();
-                                            faucet_busy.set(true);
-                                            wasm_bindgen_futures::spawn_local(async move {
-                                                match store.request_faucet(&pk_f).await {
-                                                    Ok(n) => toast.show(format!("Faucet request sent to {n} relay(s). Check back in ~30s."), ToastVariant::Success),
-                                                    Err(e) => toast.show(e, ToastVariant::Error),
-                                                }
-                                                faucet_busy.set(false);
-                                            });
-                                        }
-                                    >
-                                        {move || if faucet_busy.get() { "REQUESTING..." } else { "FAUCET" }}
-                                    </button>
+                                    // a chain without a faucet has no button to ask one
+                                    {store.profile.faucet.then(|| view! {
+                                        <button
+                                            type="button"
+                                            class="bbs-btn bbs-btn-sm"
+                                            disabled=move || faucet_busy.get()
+                                            on:click=move |_| {
+                                                let pk_f = pk_faucet.clone();
+                                                faucet_busy.set(true);
+                                                wasm_bindgen_futures::spawn_local(async move {
+                                                    match store.request_faucet(&pk_f).await {
+                                                        Ok(n) => toast.show(format!("Faucet request sent to {n} relay(s). Check back in ~30s."), ToastVariant::Success),
+                                                        Err(e) => toast.show(e, ToastVariant::Error),
+                                                    }
+                                                    faucet_busy.set(false);
+                                                });
+                                            }
+                                        >
+                                            {move || if faucet_busy.get() { "REQUESTING..." } else { "FAUCET" }}
+                                        </button>
+                                    })}
                                 </div>
                             </div>
+
+                            {(!store.profile.faucet && nothing_held).then(|| view! {
+                                <p class="bbs-muted">{nothing_held_text(store.profile.id, ticker, has_asset)}</p>
+                            })}
 
                             <div class="bbs-kv-list">
                                 <div class="bbs-kv-row">
@@ -452,4 +466,67 @@ pub fn WalletView() -> impl IntoView {
         </div>
     }
     .into_any()
+}
+
+/// Whether a wallet holds nothing at all: `on_chain` is every coin the
+/// chain shows for the key, with no coin left out for a pending transfer,
+/// and `pending` is how many of the member's transfers the chain has not
+/// shown yet. A member whose coins are all in flight still holds something.
+fn holds_nothing(on_chain: chain::Balances, pending: usize) -> bool {
+    pending == 0 && on_chain.asset == 0 && on_chain.plain == 0 && on_chain.carrier_sats == 0
+}
+
+/// What a member with an empty wallet reads on a chain that has no faucet:
+/// who can send them some. It never names a faucet.
+fn nothing_held_text(chain_id: &str, ticker: &str, has_asset: bool) -> String {
+    let what = if has_asset { ticker } else { "sats" };
+    format!(
+        "Nothing hands out {what} on {chain_id}. A member who holds {what} can send you some to the npub or address below."
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{holds_nothing, nothing_held_text};
+    use nostr_bbs_client_core::wallet::chain::Balances;
+
+    /// Coins a pending transfer spends still count, and so does a transfer
+    /// the chain has not shown: only a wallet with neither holds nothing.
+    #[test]
+    fn a_wallet_with_coins_in_flight_does_not_hold_nothing() {
+        let none = Balances::default();
+        assert!(holds_nothing(none, 0));
+        assert!(!holds_nothing(none, 1), "a transfer is still pending");
+        let plain = Balances {
+            plain: 1_500,
+            ..none
+        };
+        let asset = Balances {
+            asset: 40,
+            carrier_sats: 330,
+            ..none
+        };
+        let carrier = Balances {
+            carrier_sats: 330,
+            ..none
+        };
+        for held in [plain, asset, carrier] {
+            assert!(!holds_nothing(held, 0), "{held:?}");
+            assert!(!holds_nothing(held, 1), "{held:?}");
+        }
+    }
+
+    #[test]
+    fn an_empty_wallet_on_a_chain_without_a_faucet_is_told_who_can_send() {
+        let text = nothing_held_text("sidestr:dream", "DREAM", true);
+        assert_eq!(
+            text,
+            "Nothing hands out DREAM on sidestr:dream. A member who holds DREAM can send you some to the npub or address below."
+        );
+        let bare = nothing_held_text("sidestr:dream", "DREAM", false);
+        assert!(bare.contains("holds sats"), "{bare}");
+        for t in [text, bare] {
+            assert!(!t.to_lowercase().contains("faucet"), "{t}");
+        }
+    }
 }

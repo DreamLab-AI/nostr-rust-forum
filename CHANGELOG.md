@@ -7,6 +7,31 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 
 ## [Unreleased]
 
+- **DREAM on `sidestr:dream` beside testnet5: a third pinned wallet chain**
+  ([ADR-2054](docs/adr/ADR-2054-dream-moves-to-sidestr-dream-beside-testnet5-as-a-third-pinned-chain.md)),
+  `nostr-bbs-client-core`, both clients. DREAM is issued again on `sidestr:dream` (parent `tbtc5`, supply
+  1,000,000,000, asset id `8580a27d…a97c`, addresses `dream1…`). The wallet pins it beside the two older chains, which
+  are unchanged; nothing is offered until a deployment names it in `SIDESTR_CHAINS`, and absent that key the wallet is
+  still `sidestr:dreamlab` alone. To move, list `sidestr:dream` and leave `sidestr:dreamlab` out; to go back, edit the
+  list. DREAM held on the old chain is a different asset and does not move. New constants `TBTC5_*` and the pin
+  `DREAM_TBTC5` in `wallet/chain.rs`; `CHAIN_ID`, `DREAM_ASSET_ID`, `DEFAULT_MIRROR` and `DREAMLAB` keep their
+  meaning.
+- **A chain without a faucet shows none.** `Pin` and `ChainProfile` gain `faucet: bool` (code that builds a `Pin` by hand
+  must now set it): `true` for the two older chains, `false` for `sidestr:dream`. There the wallet page, the BBS
+  wallet, the tip panel and the poker table offer no faucet and say that a member who holds the asset can send some,
+  and `WalletStore::request_faucet` refuses without publishing. `sidestr:dream` has no poker house seat either:
+  `nostr-bbs-poker-citizen` and `nostr-bbs-sidestr-admin` still pin the two older chains.
+- **The explorer link is shown only for chains the explorer can show.** `Pin` and `ChainProfile` also gain
+  `explorer: bool`: `true` for the two older chains, `false` for `sidestr:dream`, because sidestr.com/explorer has no
+  testnet5 in its parent table and reports `unknown parent "tbtc5"` for it. There the wallet page's "How this works"
+  links to the chain's document on its mirror instead. Set `DREAM_TBTC5.explorer` to `true` when the explorer knows
+  testnet5.
+- **A deployment that stops offering `sidestr:dreamlab`** no longer shows what was read from it: balances, DREAM tip
+  totals on posts, wallet activity, pending transfers and unsettled hands there. The data stays on the old chain and
+  in each browser, and returns if the chain is offered again.
+- **`sidestr-core` 0.4.4, `sidestr-wallet` 0.5.4, `sidestr-agent` 0.6.1** are required by `nostr-bbs-client-core`,
+  `nostr-bbs-forum-client`, `nostr-bbs-poker-citizen` and `nostr-bbs-sidestr-admin`: the first versions that read a
+  chain beside `tbtc5`.
 - **Every kanban board has a Backlog column**, `nostr-bbs-client-core`, both clients. The clients show one, first, on a board
   that declares none, so boards that exist need no change; a Backlog the owner declared stays where it is. Boards made in
   the forum client declare it. A new card starts in the first column that is neither the Backlog nor approval-gated,
