@@ -239,6 +239,18 @@ fn render_description(text: &str) -> impl IntoView {
         .collect_view()
 }
 
+/// Unix seconds -> `YYYY-MM-DD`, local time.
+fn day(ts: u64) -> String {
+    let d = js_sys::Date::new_0();
+    d.set_time((ts as f64) * 1000.0);
+    format!(
+        "{:04}-{:02}-{:02}",
+        d.get_full_year(),
+        d.get_month() + 1,
+        d.get_date()
+    )
+}
+
 /// Unix seconds -> `datetime-local` input value (`YYYY-MM-DDTHH:MM`, local time).
 fn due_to_input_value(ts: u64) -> String {
     let d = js_sys::Date::new_0();
@@ -846,16 +858,8 @@ fn CardView(
     let request_id = card.pending_move.as_ref().map(|(_, r)| r.clone());
     let pending_target = card.pending_move.as_ref().map(|(t, _)| t.clone());
 
-    let due_label = due.map(|ts| {
-        let d = js_sys::Date::new_0();
-        d.set_time((ts as f64) * 1000.0);
-        format!(
-            "Due {:04}-{:02}-{:02}",
-            d.get_full_year(),
-            d.get_month() + 1,
-            d.get_date()
-        )
-    });
+    let due_label = due.map(|ts| format!("Due {}", day(ts)));
+    let expires_on = StoredValue::new(card.expires_at().map(day));
 
     // Republish a card version. Shared by move/claim/finalise below.
     let publish_card = {
@@ -1460,6 +1464,11 @@ fn CardView(
                                 on:input=move |ev| edit_due.set(event_target_value(&ev))
                                 class="w-full bg-gray-900 border border-gray-600 rounded px-2 py-1 text-xs text-white za-focus"
                             />
+                            {expires_on.get_value().map(|day| view! {
+                                <p class="text-[11px] text-amber-300">
+                                    "This card expires on " {day} ". Editing it does not change that."
+                                </p>
+                            })}
                             <div class="flex gap-1.5">
                                 <button
                                     class="text-[11px] bg-amber-500 hover:bg-amber-400 text-gray-900 font-semibold rounded px-2 py-1"

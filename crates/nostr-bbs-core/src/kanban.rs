@@ -437,6 +437,16 @@ impl KanbanCard {
         }
     }
 
+    /// When the relay stops keeping this card (NIP-40), if its author said so: its
+    /// first `expiration` tag, when that is a number. Every new version keeps it.
+    pub fn expires_at(&self) -> Option<u64> {
+        let tag = self
+            .tags
+            .iter()
+            .find(|t| t.len() >= 2 && t[0] == "expiration")?;
+        tag[1].parse().ok()
+    }
+
     /// The stable multi-author identity of this card.
     pub fn key(&self) -> (String, String) {
         (self.board.clone(), self.d_tag.clone())
@@ -3426,6 +3436,26 @@ mod tests {
         let foreign = foreign_tags();
         let kept = card.tags.iter().filter(|t| foreign.contains(t));
         kept.cloned().collect()
+    }
+
+    #[test]
+    fn an_edited_card_keeps_its_expiry() {
+        let mut input = CardInput {
+            board: format!("30301:{}:b", "ab".repeat(32)),
+            title: "Card".into(),
+            column: "todo".into(),
+            ..CardInput::default()
+        };
+        let card = |input: &CardInput| {
+            KanbanCard::from_event(&create_card(&[2; 32], input).unwrap()).unwrap()
+        };
+        assert_eq!(card(&input).expires_at(), None);
+        input.tags = vec![vec!["expiration".into(), "1800000000".into()]];
+        let mut edited = card(&input).to_input();
+        edited.title = "Another title".into();
+        assert_eq!(card(&edited).expires_at(), Some(1_800_000_000));
+        input.tags[0][1] = "soon".into();
+        assert_eq!(card(&input).expires_at(), None);
     }
 
     #[test]
