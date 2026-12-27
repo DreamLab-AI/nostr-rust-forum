@@ -144,7 +144,7 @@ pub(crate) fn target_shape(targets: &[NostrEvent]) -> Result<TargetShape, ()> {
 
 /// The channels an id's readers must be able to read, or why there are none:
 /// it cannot be placed, or could not be looked up. The two are never mixed up:
-/// an admin may write about the first and not about the second.
+/// only the second can be tried again.
 pub(crate) type Placement = Result<Vec<String>, TargetLookupError>;
 
 /// What [`resolve_batch`] found for one id.

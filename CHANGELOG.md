@@ -7,13 +7,14 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 
 ## [Unreleased]
 
+- **A reaction, comment or report is judged by every post it names, whoever writes it**, `nostr-bbs-relay-worker`. A readable
+  comment is refused when any post it names is encrypted. All three are refused when any post named is not on the relay, or
+  when more than eight are named. No schema change.
 - **The encrypted-post lookups no longer depend on planner statistics**, `nostr-bbs-relay-worker`. Results are unchanged. No
   schema change.
   - Statistics taken on a nearly empty relay could make SQLite read every post to find one. Each lookup by an original id
     (a reply or reaction, a member's or moderator's deletion, a topic's root) now names its indexes and their order.
-  - Behaviour change: when the relay cannot look a post up, nobody can act on it, and the refusal says "try again". A
-    moderator's deletion was accepted before and the encrypted copy could stay; an admin's reaction, comment or report was
-    accepted, so a readable comment on an encrypted post could be stored.
+  - Behaviour change: when the relay cannot look a post up, nobody can act on it, and the refusal says "try again".
   - For operators, before deploying: these lookups need `idx_event_tags_lookup` and `idx_event_tags_event`. Section 4 of
     `docs/runbooks/applying-pending-relay-schema-changes.md` has a read-only check and the statement that puts each one back.
     The relay logs that statement when one is missing. Do not run migration `0004` on a relay in use.

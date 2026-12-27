@@ -3,7 +3,7 @@
 # rules the unit tests cover (event shape, bans and their cache, the first
 # decision gate, a card's zone, the form of an approval request in both gate
 # modes, the admin routes' 404s, epoch recording, a deletion while an index is
-# missing).
+# missing, every post a comment names).
 #
 # Runs the relay with `wrangler dev --local` (workerd and miniflare, a local D1
 # under a throwaway directory, no remote binding, no credentials) and four
@@ -161,14 +161,21 @@ gate_log_names_nothing
 RELAY_SEALED_ORIGINAL="$(openssl rand -hex 32)"
 export RELAY_SEALED_ORIGINAL
 envelope="$(openssl rand -hex 32)"
-d1 nostr-bbs-relay "INSERT INTO events (id, pubkey, created_at, kind, tags, content, sig) VALUES ('$envelope', '$admin_pk', $now, 42, \
-  '[[\"e\",\"$(printf 'c%.0s' $(seq 1 64))\",\"\",\"root\"],[\"zk\",\"sealed\",\"1\",\"$admin_pk\"],[\"sealed\",\"$RELAY_SEALED_ORIGINAL\",\"1\"]]', 'x', '$(printf '0%.0s' $(seq 1 128))'); \
+late="$(openssl rand -hex 32)"
+stored_post() { # <id> <tags>
+  printf "INSERT INTO events (id, pubkey, created_at, kind, tags, content, sig) VALUES ('%s', '%s', %s, 42, '%s', 'x', '%s');" \
+    "$1" "$admin_pk" "$now" "$2" "$(printf '0%.0s' $(seq 1 128))"
+}
+sealed_tags="[[\"e\",\"$(printf 'c%.0s' $(seq 1 64))\",\"\",\"root\"],[\"zk\",\"sealed\",\"1\",\"$admin_pk\"],[\"sealed\",\"$RELAY_SEALED_ORIGINAL\",\"1\"]]"
+open_tags="[[\"e\",\"$(printf 'b%.0s' $(seq 1 64))\",\"\",\"root\"]]"
+open_posts="$(for i in $(seq 1 9); do stored_post "$(printf "${i}d%.0s" $(seq 1 32))" "$open_tags"; done)"
+d1 nostr-bbs-relay "$(stored_post "$envelope" "$sealed_tags") $open_posts \
   INSERT INTO channel_zones (channel_id, zone) VALUES ('$(printf 'c%.0s' $(seq 1 64))', 'sealed'); \
   UPDATE whitelist SET trust_level = 1 WHERE pubkey = '$writer_pk'; \
   DROP INDEX idx_event_tags_lookup; DROP INDEX idx_event_tags_event;"
-# copies <count>: whether so many of that post are stored.
+# copies <count>: whether so many copies of that post are stored.
 copies() {
-  d1 nostr-bbs-relay "SELECT 'copies' || '=' || COUNT(*) AS found FROM events WHERE id = '$envelope';"
+  d1 nostr-bbs-relay "SELECT 'copies' || '=' || COUNT(*) AS found FROM events WHERE id IN ('$envelope', '$late');"
   grep -qF "copies=$1" "$state/d1.log"
 }
 kill "$wrangler_pid"
@@ -186,11 +193,18 @@ repair="$(sed -n 's/\x1b\[[0-9;]*m//g; s/^.*schema check: missing index .* Run: 
 d1 nostr-bbs-relay "$repair"
 # The relay remembers a failed lookup for 5 seconds.
 sleep 6
+run_test every_post_named_counts_whoever_writes
+d1 nostr-bbs-relay "SELECT 'refused' || '=' || COUNT(*) AS found FROM events WHERE kind IN (7, 1111, 1984) AND instr(tags, '$RELAY_SEALED_ORIGINAL') > 0;"
+grep -qF 'refused=0' "$state/d1.log" || { log "a refused event is stored"; exit 1; }
+# A second copy, stored at the moment the deletion is.
+d1 nostr-bbs-relay "CREATE TRIGGER late_copy AFTER INSERT ON events WHEN NEW.kind = 5 BEGIN $(stored_post "$late" "$sealed_tags") END;"
 run_test a_moderators_deletion_of_an_encrypted_post_is_accepted
-# The copy goes just after the answer.
+# Both copies go just after the answer.
 for _ in $(seq 1 20); do
   if copies 0; then break; fi
   sleep 1
 done
-copies 0 || { log "the encrypted copy is still stored"; exit 1; }
+copies 0 || { log "an encrypted copy is still stored"; exit 1; }
+d1 nostr-bbs-relay "SELECT 'late' || '=' || COUNT(*) AS found FROM deleted_events WHERE id = '$late';"
+grep -qF 'late=1' "$state/d1.log" || { log "the second copy was never stored"; exit 1; }
 log "passed against $url"
