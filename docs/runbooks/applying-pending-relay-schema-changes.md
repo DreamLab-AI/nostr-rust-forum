@@ -252,13 +252,13 @@ if one is missing. The first two are for encrypted posts. Nothing is then let th
 - a reply, edit, reaction, comment or report about an encrypted post, or about one the relay does not have, whoever sends it;
 - every topic page.
 
-The refusals say `try again`. Stored reactions, comments and reports on encrypted posts are shown to their authors and admins
-only. With `idx_event_tags_event` alone missing, members' deletions and topic pages still work. Each new isolate logs
+The refusals say `try again`. Stored reactions and comments on encrypted posts are shown to their authors only, reports to
+admins too. With `idx_event_tags_event` alone missing, members' deletions and topic pages still work. Each new isolate logs
 `schema check: missing index …` with the statement that puts it back.
 
 `idx_events_replaceable` finds what is named by address. Without it a reaction, comment or report that names a board, card,
 calendar event or anything else by its address is refused with `try again`, and stored ones that name a board or card, in any
-way, are shown to their authors and admins only. The schema pass creates this one, so it is missing only if someone dropped it.
+way, are shown to their authors only (reports to admins too). The schema pass creates this one, so it is missing only if someone dropped it.
 
 Check before a deploy. The query is read-only and looks at the names only:
 

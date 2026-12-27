@@ -1858,10 +1858,11 @@ impl NostrRelayDO {
                 return;
             }
         } else if nostr_bbs_core::is_kanban_kind(event.kind) {
-            // A card's zone is its board's and a board keeps its zone, whoever
-            // signs (`kanban_zone.rs`); writing there needs that zone's
-            // effective write cohorts, except for admins.
-            let zone = match self.kanban_write_zone(&event, is_admin).await {
+            // A card's board is one its author can see, and its zone is that
+            // board's; a board keeps its zone, whoever signs
+            // (`kanban_zone.rs`). Writing there needs that zone's effective
+            // write cohorts, except for admins.
+            let zone = match self.kanban_write_zone(&event, &principal, is_admin).await {
                 Ok(zone) => zone,
                 Err(reason) => {
                     Self::send_ok(ws, &event.id, false, reason);
@@ -3071,7 +3072,7 @@ pub(crate) enum RefScope {
     Within(Vec<Limit>),
     /// A target is not stored, or is itself for its author and admins only, or
     /// there are too many targets: gated (F4, fail closed). Read by the author
-    /// and admins only, written about by nobody.
+    /// only, written about by nobody.
     Unknown,
     /// A lookup failed, so nothing is known about the targets: as
     /// [`RefScope::Unknown`], but the write can be tried again.
@@ -3144,8 +3145,10 @@ pub(crate) const REFERENCE_LOOKUP_REFUSAL: &str =
 /// live: unscoped is delivered; zone targets need read access to every zone
 /// (the kind-42 rule, `channel_read_decision`), and a calendar event must be
 /// shown in full; a private message must be to or from the reader, admin or not,
-/// and a moderation event takes whoever may read it; an unknown target, or one
-/// that could not be looked up, is served only to its author and admins.
+/// and a moderation event takes whoever may read it. About a target that is
+/// unknown, or could not be looked up, nobody can say whom it was for: it may
+/// have been a private message. So the reference is served to its author only.
+/// (Admins read every report before this is asked.)
 pub(crate) fn reference_read_decision(
     scope: &RefScope,
     zones: &ZoneConfig,
@@ -3155,7 +3158,7 @@ pub(crate) fn reference_read_decision(
     match scope {
         RefScope::Unscoped => ReadDecision::Deliver,
         RefScope::Unknown | RefScope::Unavailable => {
-            if ctx.is_admin || is_author {
+            if is_author {
                 ReadDecision::Deliver
             } else {
                 ReadDecision::Withhold
@@ -9982,25 +9985,26 @@ mod reference_kind_gate_tests {
     }
 
     #[test]
-    fn an_unknown_target_is_gated_except_for_its_author_and_admins() {
-        let u = RefScope::Unknown;
-        assert!(matches!(
-            reference_read_decision(&u, &zones(), &viewer(&["m"], true), false),
-            ReadDecision::Withhold
-        ));
-        assert!(
-            matches!(
-                reference_read_decision(&u, &zones(), &viewer(&[], true), true),
-                ReadDecision::Deliver
-            ),
-            "author"
-        );
-        let mut admin = viewer(&[], true);
-        admin.is_admin = true;
-        assert!(matches!(
-            reference_read_decision(&u, &zones(), &admin, false),
-            ReadDecision::Deliver
-        ));
+    fn what_names_an_unknown_target_is_read_by_its_author_only() {
+        for u in [RefScope::Unknown, RefScope::Unavailable] {
+            assert!(matches!(
+                reference_read_decision(&u, &zones(), &viewer(&["m"], true), false),
+                ReadDecision::Withhold
+            ));
+            assert!(
+                matches!(
+                    reference_read_decision(&u, &zones(), &viewer(&[], true), true),
+                    ReadDecision::Deliver
+                ),
+                "author"
+            );
+            let mut admin = viewer(&[], true);
+            admin.is_admin = true;
+            assert!(matches!(
+                reference_read_decision(&u, &zones(), &admin, false),
+                ReadDecision::Withhold
+            ));
+        }
     }
 
     #[test]
@@ -10093,7 +10097,7 @@ mod reference_kind_gate_tests {
                 }
             }
         }
-        // Read as an unknown target is: by its author and admins.
+        // Read as an unknown target is: by its author.
         let read = |admin: bool, author: bool| {
             let mut ctx = viewer(&["m"], true);
             ctx.is_admin = admin;
@@ -10101,7 +10105,7 @@ mod reference_kind_gate_tests {
             matches!(d, ReadDecision::Deliver)
         };
         assert!(!read(false, false));
-        assert!(read(true, false) && read(false, true));
+        assert!(!read(true, false) && read(false, true));
     }
 
     #[test]

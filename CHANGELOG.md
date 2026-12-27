@@ -7,6 +7,16 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 
 ## [Unreleased]
 
+- **What names something the relay cannot place is its author's**, `nostr-bbs-relay-worker`. No schema change.
+  - A reaction or comment on something this relay no longer holds is shown only to its writer, and so is one the relay cannot
+    place for another reason. Admins do not see it. They still read every report.
+  - So once a private message is deleted, what was said about it is shown only to whoever said it.
+  - The lookups for one answer go first to what asks for least: each author's events share one turn, and the shortest go first.
+    What an ordinary comment names is looked up before what a very large one names.
+  - A card on a board that is not stored, or that its author may not read, is refused as "referenced event unknown", as a
+    comment on that board is. So is an agent intent, approval request or calendar event about one. When the author may read
+    the board, a wrong zone tag is refused as before.
+
 ## [1.0.0-beta.28] — 2026-12-27
 
 `nostr-bbs-core`, `-config`, `-mesh` and `-rate-limit` are published at this version. `-core` gains two public items,
