@@ -223,8 +223,8 @@ registered inbox key judged by its owner's membership (only with `RECIPIENT_KEYS
 otherwise the recipient itself must be a whitelisted member. With both flags off, as the
 templates ship, that is ingress or whitelist. A suspension, silence,
 ban or mute holds for an event's author, a device key's owner and whoever is signed in on the
-connection; a banned or muted member may still publish only their own lists and settings
-(`relay_do/sanctions.rs`).
+connection, for every kind, gift-wraps included (ADR-2055); a banned or muted member may still
+publish only their own lists and settings (`relay_do/sanctions.rs`).
 
 ## Known divergences & open items
 
@@ -528,7 +528,7 @@ ADR names it. Add a row in the same change as any ADR that introduces or reuses 
 
 | Kind | Use | Status | Owner |
 |---|---|---|---|
-| 13, 14, 1059 | NIP-59 seal, rumor, gift wrap (`nostr-bbs-core/src/gift_wrap.rs:30,33`) | live | ADR-2005, ADR-2025 |
+| 13, 14, 1059 | NIP-59 seal, rumor, gift wrap (`nostr-bbs-core/src/gift_wrap.rs:30,33`) | live | ADR-2005, ADR-2025, ADR-2055 |
 | 40, 41, 42 | NIP-28 channels, ban gate at `nip_handlers.rs:69` | live | legacy, no ledger record (ADR-2029 context lists the call sites) |
 | 21453 | zone-key grant rumor | live (staged) | ADR-2016; replaced by 1014 in ADR-2028 |
 | 9, 9000-9022 | NIP-29 chat and moderation: only the admin gate exists; zone-backed groups route membership events through the cohort | partial | ADR-2030 (proposed) |

@@ -23,6 +23,12 @@ lineage: distils legacy ADR-104 (gift-wrap recipient admission); cross-refs the 
 > `recipient_keys::admit_recipient`, tested for each of these, a stranger and a missing `p` tag in
 > `relay_do/nip17_adoption_tests.rs`. The line numbers below are out of date.
 
+> **Note 2026-12-27.** Admission still keys on the recipient, never on the one-time author. What this record says of
+> ban-gating is superseded by [ADR-2055](ADR-2055-sanctions-hold-for-gift-wraps.md): a suspension, silence, ban or mute also
+> holds for gift wraps. The relay judges the wrap's author, the owner of a device key, and whoever is signed in on the
+> connection. A one-time author has no sanction of its own, so for an ordinary gift wrap the connection decides. The passages
+> this replaces are marked below.
+
 ## Context
 
 NIP-17/59 gift-wraps (kind 1059) are signed by a fresh ephemeral key per message, so the
@@ -36,7 +42,8 @@ Gift-wrap admission keys on the **recipient** carried in the first `["p", <hex>]
 accepts only if that recipient is a whitelisted member — the ephemeral author is never used
 for the decision. Gift-wraps are consequently **excluded from ban-gating** (which covers
 user-authored content kinds), because the recipient-whitelist gate already bounds them to
-messages addressed to existing members. Recipient extraction is a pure function over the
+messages addressed to existing members. *(Superseded on 2026-12-27: the exclusion no
+longer holds, see ADR-2055.)* Recipient extraction is a pure function over the
 event so the routing decision is unit-testable without a D1 lookup.
 
 ## Consequences
@@ -47,13 +54,15 @@ event so the routing decision is unit-testable without a D1 lookup.
 - Non-members can never receive gift-wrapped DMs through this relay — an invite-to-outsider
   DM flow would need an explicit exception to this gate, not an incremental tweak.
 - Ban-gating deliberately does not cover kind 1059; a future reviewer must not "fix" that
-  omission, as the recipient gate is the intended bound.
+  omission, as the recipient gate is the intended bound. *(Superseded on 2026-12-27: kind
+  1059 is covered, by the owner's decision, see ADR-2055.)*
 
 ## Verification
 
 - Recipient extracted from first `p` tag, not author: `crates/nostr-bbs-relay-worker/src/relay_do/nip_handlers.rs:103-110`.
 - Whitelist-gated admission: `nip_handlers.rs:510-518`.
-- Gift-wraps excluded from ban-gating: `nip_handlers.rs:58-64`.
+- Gift-wraps excluded from ban-gating: `nip_handlers.rs:58-64`. *(Until 2026-12-27; since then
+  `relay_do/sanctions.rs`, see ADR-2055.)*
 - Established at `verified_commit` 7795af5 (`git rev-parse --short HEAD`).
 
 ## Closeout extension — 2026-09-04
@@ -62,6 +71,6 @@ Work packages: CP-04/05. Accountable owner: the existing owner above, with forum
 
 The relay extracts the recipient and checks membership for gift-wrap admission. Admission of a signed envelope is separate from recipient read visibility, decryption and user acknowledgement.
 
-**Acceptance condition:** Test missing/multiple recipient tags, member/non-member recipients, authenticated read visibility, replay and recipient delivery under the pinned client/relay versions. Preserve the explicit ban-gating exception and document its abuse-control boundary.
+**Acceptance condition:** Test missing/multiple recipient tags, member/non-member recipients, authenticated read visibility, replay and recipient delivery under the pinned client/relay versions. Preserve the explicit ban-gating exception and document its abuse-control boundary. *(Superseded on 2026-12-27: there is no exception to preserve. The condition is now that a sanction holds for gift wraps as ADR-2055 says.)*
 
 Dependencies: CP-01 release identity and the relevant identity, governance and recovery journeys. Reopen when the governed source, dependency, deployment profile or consumer contract changes. See the [estate forum review](../../../VisionFlow/docs/estate-review/forum-decisions.md) and [current source/test receipt](../../../VisionFlow/docs/estate-review/evidence/forum-closeout-snapshot.json).

@@ -28,7 +28,7 @@ governing document **in the same change**, and regenerate this index
 
 The [historical closeout map](../adr-history-closeout.md) resolves each frozen record to its current governing surface and remaining acceptance work. [ADR-2010](ADR-2010-durable-governance-outcome-receipts.md) is a proposed governance receipt contract; its presence in this index does not ratify it.
 
-_52 record(s). Regenerate with_ `node scripts/adr-index-gen.js docs/adr`.
+_53 record(s). Regenerate with_ `node scripts/adr-index-gen.js docs/adr`.
 
 | ID | Title | Date | Decision | Impl | Activation | Supersedes | Superseded by | Owner | Repo |
 |----|-------|------|----------|------|------------|------------|---------------|-------|------|
@@ -84,3 +84,4 @@ _52 record(s). Regenerate with_ `node scripts/adr-index-gen.js docs/adr`.
 | [ADR-2052](ADR-2052-attachments-in-encrypted-zones-are-age-files-keyed-by-the-message.md) | Attachments in encrypted zones are age files whose key travels inside the encrypted message | 2026-12-22 | proposed | complete | inactive | — | — | jjohare | nostr-rust-forum |
 | [ADR-2053](ADR-2053-a-forum-agent-signs-through-a-policy-enforcing-remote-signer.md) | A forum agent signs through a policy-enforcing remote signer | 2026-12-22 | proposed | complete | inactive | — | — | jjohare | nostr-rust-forum |
 | [ADR-2054](ADR-2054-dream-moves-to-sidestr-dream-beside-testnet5-as-a-third-pinned-chain.md) | DREAM moves to sidestr:dream beside testnet5, pinned as a third chain with no faucet | 2026-12-26 | proposed | complete | inactive | — | — | jjohare | nostr-rust-forum |
+| [ADR-2055](ADR-2055-sanctions-hold-for-gift-wraps.md) | A sanction holds for gift wraps, by who signs them and who is signed in | 2026-12-27 | accepted | complete | inactive | — | — | jjohare | nostr-rust-forum |
