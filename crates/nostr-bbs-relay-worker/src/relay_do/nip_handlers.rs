@@ -1193,7 +1193,13 @@ impl NostrRelayDO {
         // and supersession checks, NIP-09 own-event scope and moderation
         // mirroring stay on the raw signing key.
         let principal = if needs_owner_lookup(event.kind) {
-            self.effective_pubkey(&event.pubkey).await
+            match self.effective_pubkey(&event.pubkey).await {
+                Ok(principal) => principal,
+                Err(trust::LookupFailed) => {
+                    Self::send_ok(ws, &event.id, false, nip42::LOOKUP_FAILED_REASON);
+                    return;
+                }
+            }
         } else {
             event.pubkey.clone()
         };
@@ -1858,10 +1864,11 @@ impl NostrRelayDO {
                 return;
             }
         } else if nostr_bbs_core::is_kanban_kind(event.kind) {
-            // A card's zone is its board's and a board keeps its zone, whoever
-            // signs (`kanban_zone.rs`); writing there needs that zone's
-            // effective write cohorts, except for admins.
-            let zone = match self.kanban_write_zone(&event, is_admin).await {
+            // A card's board is one its author can see, and its zone is that
+            // board's; a board keeps its zone, whoever signs
+            // (`kanban_zone.rs`). Writing there needs that zone's effective
+            // write cohorts, except for admins.
+            let zone = match self.kanban_write_zone(&event, &principal, is_admin).await {
                 Ok(zone) => zone,
                 Err(reason) => {
                     Self::send_ok(ws, &event.id, false, reason);
@@ -3071,7 +3078,7 @@ pub(crate) enum RefScope {
     Within(Vec<Limit>),
     /// A target is not stored, or is itself for its author and admins only, or
     /// there are too many targets: gated (F4, fail closed). Read by the author
-    /// and admins only, written about by nobody.
+    /// only, written about by nobody.
     Unknown,
     /// A lookup failed, so nothing is known about the targets: as
     /// [`RefScope::Unknown`], but the write can be tried again.
@@ -3144,8 +3151,10 @@ pub(crate) const REFERENCE_LOOKUP_REFUSAL: &str =
 /// live: unscoped is delivered; zone targets need read access to every zone
 /// (the kind-42 rule, `channel_read_decision`), and a calendar event must be
 /// shown in full; a private message must be to or from the reader, admin or not,
-/// and a moderation event takes whoever may read it; an unknown target, or one
-/// that could not be looked up, is served only to its author and admins.
+/// and a moderation event takes whoever may read it. About a target that is
+/// unknown, or could not be looked up, nobody can say whom it was for: it may
+/// have been a private message. So the reference is served to its author only.
+/// (Admins read every report before this is asked.)
 pub(crate) fn reference_read_decision(
     scope: &RefScope,
     zones: &ZoneConfig,
@@ -3155,7 +3164,7 @@ pub(crate) fn reference_read_decision(
     match scope {
         RefScope::Unscoped => ReadDecision::Deliver,
         RefScope::Unknown | RefScope::Unavailable => {
-            if ctx.is_admin || is_author {
+            if is_author {
                 ReadDecision::Deliver
             } else {
                 ReadDecision::Withhold
@@ -3499,7 +3508,7 @@ impl NostrRelayDO {
         session_pubkey: Option<String>,
     ) -> ViewerContext {
         let access_pubkey: Option<String> = match &session_pubkey {
-            Some(pk) => Some(self.effective_pubkey(pk).await),
+            Some(pk) => Some(self.reading_principal(pk).await),
             None => None,
         };
         let is_admin = match &access_pubkey {
@@ -3827,15 +3836,18 @@ impl NostrRelayDO {
 
     /// `device_keys` owner lookup through the 60s per-DO memo. Both outcomes
     /// are cached: a non-device pubkey is the common case and must not cost a
-    /// read per frame.
-    pub(crate) async fn cached_device_owner(&self, pubkey: &str) -> Option<String> {
+    /// read per frame. A failed lookup is never remembered.
+    pub(crate) async fn cached_device_owner(
+        &self,
+        pubkey: &str,
+    ) -> std::result::Result<Option<String>, trust::LookupFailed> {
         let now = auth::js_now_secs();
         if let Some(hit) = self.device_owner_cache.get(pubkey, now) {
-            return hit;
+            return Ok(hit);
         }
-        let fresh = self.device_owner(pubkey).await;
+        let fresh = trust::device_owner(pubkey, &self.env).await?;
         self.device_owner_cache.insert(pubkey, fresh.clone(), now);
-        fresh
+        Ok(fresh)
     }
 
     /// The gift-wrap recipient gate: [`crate::recipient_keys::admit_recipient`]
@@ -3968,7 +3980,7 @@ impl NostrRelayDO {
         if rows.is_empty() {
             return Vec::new();
         }
-        let access = self.effective_pubkey(pk).await;
+        let access = self.reading_principal(pk).await;
         let (cohorts, cohort_admin) = self.cached_viewer_cohorts(&access).await;
         let is_admin = self.admin_cache.is_admin(&access, &self.env).await || cohort_admin;
         crate::zone_groups::epoch_keys_for_viewer(
@@ -5409,46 +5421,31 @@ impl NostrRelayDO {
         )
     }
 
-    /// ADR-099 (read-only here; the auth-worker owns writes): resolve the OWNER
-    /// account for a registered, non-revoked device key.
-    ///
-    /// Returns `Some(owner_pubkey)` for a `device_keys` row whose `revoked = 0`,
-    /// else `None`. Fail-safe: a missing `device_keys` table (not provisioned
-    /// yet) or any D1 error yields `None` — a device key then resolves to no
-    /// owner and is treated as an ordinary unknown pubkey.
-    pub(crate) async fn device_owner(&self, pubkey: &str) -> Option<String> {
-        let db = self.env.d1("DB").ok()?;
-
-        #[derive(serde::Deserialize)]
-        struct OwnerRow {
-            owner_pubkey: String,
-        }
-
-        let stmt = db.prepare(
-            "SELECT owner_pubkey FROM device_keys WHERE device_pubkey = ?1 AND revoked = 0 LIMIT 1",
-        );
-        // A missing table surfaces as a prepare/bind/exec error; `.ok()?` maps it
-        // to `None` (fail-safe), so the relay behaves as if no device exists.
-        let bound = stmt.bind(&[JsValue::from_str(pubkey)]).ok()?;
-        match bound.first::<OwnerRow>(None).await {
-            Ok(Some(row)) => Some(row.owner_pubkey),
-            _ => None,
-        }
-    }
-
     /// ADR-099: resolve the EFFECTIVE principal for `pubkey`, applied to read
     /// scope (cohorts/zone access) and the write-gate allowlist check.
     ///
     /// Gated by `DEVICE_KEYS_ENABLED`. When off, this is a pure identity
     /// passthrough (no D1 read at all) — guaranteeing zero behaviour change. When
     /// on, a registered non-revoked device key resolves to its OWNER; otherwise
-    /// the input pubkey is returned unchanged.
-    pub(crate) async fn effective_pubkey(&self, pubkey: &str) -> String {
+    /// the input pubkey is returned unchanged. What writes is refused when the
+    /// lookup fails.
+    pub(crate) async fn effective_pubkey(
+        &self,
+        pubkey: &str,
+    ) -> std::result::Result<String, trust::LookupFailed> {
         if !self.device_keys_enabled() {
-            return pubkey.to_string();
+            return Ok(pubkey.to_string());
         }
-        let owner = self.cached_device_owner(pubkey).await;
-        effective_principal(pubkey, owner.as_deref(), true)
+        let owner = self.cached_device_owner(pubkey).await?;
+        Ok(effective_principal(pubkey, owner.as_deref(), true))
+    }
+
+    /// [`effective_pubkey`](Self::effective_pubkey) for what is read. When the
+    /// lookup fails the key reads as itself, which for a device key is less than
+    /// its owner.
+    async fn reading_principal(&self, pubkey: &str) -> String {
+        let principal = self.effective_pubkey(pubkey).await;
+        principal.unwrap_or_else(|_| pubkey.to_string())
     }
 
     pub(crate) async fn is_registered_agent(&self, pubkey: &str) -> bool {
@@ -9982,25 +9979,26 @@ mod reference_kind_gate_tests {
     }
 
     #[test]
-    fn an_unknown_target_is_gated_except_for_its_author_and_admins() {
-        let u = RefScope::Unknown;
-        assert!(matches!(
-            reference_read_decision(&u, &zones(), &viewer(&["m"], true), false),
-            ReadDecision::Withhold
-        ));
-        assert!(
-            matches!(
-                reference_read_decision(&u, &zones(), &viewer(&[], true), true),
-                ReadDecision::Deliver
-            ),
-            "author"
-        );
-        let mut admin = viewer(&[], true);
-        admin.is_admin = true;
-        assert!(matches!(
-            reference_read_decision(&u, &zones(), &admin, false),
-            ReadDecision::Deliver
-        ));
+    fn what_names_an_unknown_target_is_read_by_its_author_only() {
+        for u in [RefScope::Unknown, RefScope::Unavailable] {
+            assert!(matches!(
+                reference_read_decision(&u, &zones(), &viewer(&["m"], true), false),
+                ReadDecision::Withhold
+            ));
+            assert!(
+                matches!(
+                    reference_read_decision(&u, &zones(), &viewer(&[], true), true),
+                    ReadDecision::Deliver
+                ),
+                "author"
+            );
+            let mut admin = viewer(&[], true);
+            admin.is_admin = true;
+            assert!(matches!(
+                reference_read_decision(&u, &zones(), &admin, false),
+                ReadDecision::Withhold
+            ));
+        }
     }
 
     #[test]
@@ -10093,7 +10091,7 @@ mod reference_kind_gate_tests {
                 }
             }
         }
-        // Read as an unknown target is: by its author and admins.
+        // Read as an unknown target is: by its author.
         let read = |admin: bool, author: bool| {
             let mut ctx = viewer(&["m"], true);
             ctx.is_admin = admin;
@@ -10101,7 +10099,7 @@ mod reference_kind_gate_tests {
             matches!(d, ReadDecision::Deliver)
         };
         assert!(!read(false, false));
-        assert!(read(true, false) && read(false, true));
+        assert!(!read(true, false) && read(false, true));
     }
 
     #[test]

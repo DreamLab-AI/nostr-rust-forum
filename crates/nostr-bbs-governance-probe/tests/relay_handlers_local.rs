@@ -264,7 +264,7 @@ async fn events(url: &str, admin: &Identity, member: &Identity) {
     }
 
     // Nor does a suspended or silenced admin change what others see by a request
-    // that is no event. They can lift their own state.
+    // that is no event. This is the only admin, so they can lift their own state.
     let channel = "c5".repeat(32);
     for (path, on, off, why) in [
         (
@@ -359,17 +359,32 @@ async fn cards(url: &str, [admin, member, writer, reader]: [&Identity; 4]) {
     for zone in [None, Some("other")] {
         let later = card(member, now + 1, zone);
         let answer = m.publish(&later, member).await.unwrap();
-        refused(&answer, "kanban_card_zone_mismatch");
+        refused(&answer, "referenced event unknown");
         let later = card(admin, now + 1, zone);
         let answer = a.publish(&later, admin).await.unwrap();
         refused(&answer, "kanban_card_zone_mismatch");
         let answer = w.publish(&board(now + 1, zone), writer).await.unwrap();
         refused(&answer, "kanban_board_zone_fixed");
     }
-    // The right tag takes write access to that zone.
+    // To the member, who cannot read that zone, the board is not there, whatever
+    // the tag; one that is not there is there for nobody.
     let later = card(member, now + 1, Some("plain"));
     let answer = m.publish(&later, member).await.unwrap();
-    refused(&answer, "zone access denied");
+    refused(&answer, "referenced event unknown");
+    let gone = format!("30301:{}:gone", writer.pubkey());
+    let t: &[&[&str]] = &[
+        &["d", "lost"],
+        &["a", &gone],
+        &["title", "T"],
+        &["s", "todo"],
+    ];
+    for zone in [None, Some("other"), Some("plain")] {
+        for (session, who) in [(&mut m, member), (&mut a, admin), (&mut w, writer)] {
+            let lost = zoned(who, 30302, now, t, zone);
+            let answer = session.publish(&lost, who).await.unwrap();
+            refused(&answer, "referenced event unknown");
+        }
+    }
     accepted(
         &a.publish(&card(admin, now + 1, Some("plain")), admin)
             .await
@@ -401,9 +416,30 @@ async fn cards(url: &str, [admin, member, writer, reader]: [&Identity; 4]) {
         let untagged = about(writer, kind, d, admin.pubkey(), None);
         let answer = w.publish(&untagged, writer).await.unwrap();
         refused(&answer, "kanban_reference_zone_mismatch");
-        let outside = about(member, kind, d, admin.pubkey(), Some("plain"));
-        let answer = m.publish(&outside, member).await.unwrap();
-        refused(&answer, "zone access denied");
+        // A board its author cannot read, and one that is not there: one answer.
+        let gone = format!("30301:{}:gone", writer.pubkey());
+        let card = format!("30302:{}:gone", writer.pubkey());
+        let t: &[&[&str]] = &[
+            &["d", d],
+            &["k", "30302"],
+            &["a", &card],
+            &["board", &gone],
+            &["card_d", "gone"],
+            &["target_col", "todo"],
+            &["card_text", "digest"],
+            &["p", admin.pubkey()],
+        ];
+        for zone in [None, Some("plain")] {
+            let outside = about(member, kind, d, admin.pubkey(), zone);
+            let answer = m.publish(&outside, member).await.unwrap();
+            refused(&answer, "referenced event unknown");
+            let absent = zoned(member, kind, now, t, zone);
+            let answer = m.publish(&absent, member).await.unwrap();
+            refused(&answer, "referenced event unknown");
+            let absent = zoned(admin, kind, now, t, zone);
+            let answer = a.publish(&absent, admin).await.unwrap();
+            refused(&answer, "referenced event unknown");
+        }
     }
     let to_admin = about(writer, 38000, "a", admin.pubkey(), Some("plain"));
     let to_member = about(writer, 38000, "m", member.pubkey(), Some("plain"));
@@ -1116,11 +1152,85 @@ async fn routes(base: &str, admin: &Identity, member: &Identity) {
         assert_eq!(known, already, "{}", answer.body);
     }
 
+    sanctioned_admins(base, admin, member).await;
+
     // Last: the member is gone, and a second delete says so.
     let gone = json!({ "pubkey": member.pubkey() });
     let path = "/api/admin/user/delete";
     assert_eq!(post(path, gone.clone()).await.status, 200);
     assert_eq!(post(path, gone).await.status, 404);
+}
+
+/// With a second admin, one who is suspended or silenced is refused every request
+/// that writes, the lifting of their own state too, until no admin is in good
+/// standing. `other` is an admin only meanwhile.
+async fn sanctioned_admins(base: &str, admin: &Identity, other: &Identity) {
+    let http = Http::new().unwrap();
+    // As in `routes`: no two requests carry the same token.
+    let sent = std::cell::Cell::new(0);
+    let post = |who: &'static str, path: &'static str, mut body: Value| {
+        let http = &http;
+        sent.set(sent.get() + 1);
+        body["n"] = json!(format!("s{}", sent.get()));
+        let signer = if who == "admin" { admin } else { other };
+        async move {
+            let url = format!("{base}{path}");
+            let answer = http.post_signed(signer, &url, &body).await.unwrap();
+            (answer.status, answer.body["error"].clone())
+        }
+    };
+    let (one, two) = (admin.pubkey(), other.pubkey());
+    let flag = |key: &str, on: bool| json!({ "pubkey": key, "is_admin": on });
+    let set = "/api/whitelist/set-admin";
+    assert_eq!(post("admin", set, flag(two, true)).await.0, 200);
+
+    let suspend = |key: &str, on: bool| {
+        let duration = if on { "1d" } else { "clear" };
+        json!({ "pubkey": key, "duration": duration })
+    };
+    let silence = |key: &str, on: bool| json!({ "pubkey": key, "silenced": on });
+    let (suspending, silencing) = ("/api/admin/suspend", "/api/admin/silence");
+    for (path, state, why) in [
+        (
+            suspending,
+            &suspend as &dyn Fn(&str, bool) -> Value,
+            "blocked: account suspended",
+        ),
+        (silencing, &silence, "blocked: account silenced (read-only)"),
+    ] {
+        assert_eq!(post("other", path, state(one, true)).await.0, 200);
+        let stranger = "0e".repeat(32);
+        for (route, body) in [
+            (suspending, suspend(two, true)),
+            (suspending, suspend(one, false)),
+            (silencing, silence(two, true)),
+            (silencing, silence(one, false)),
+            (set, flag(two, false)),
+            (set, flag(&stranger, true)),
+            ("/api/whitelist/add", json!({ "pubkey": stranger })),
+            (
+                "/api/whitelist/update-cohorts",
+                json!({ "pubkey": two, "remove": ["plain"] }),
+            ),
+            ("/api/admin/notes", json!({ "pubkey": two, "notes": "n" })),
+            ("/api/admin/user/delete", json!({ "pubkey": two })),
+            ("/api/admin/profiles/backfill", json!({})),
+            ("/api/admin/zone-rotation/dismiss", json!({})),
+            ("/api/admin/zone-rotation/record", json!({})),
+        ] {
+            let refused = post("admin", route, body.clone()).await;
+            assert_eq!(refused, (403, json!(why)), "{route} {body}");
+        }
+        // Both now: each lifts their own state, and not the other's.
+        assert_eq!(post("other", path, state(two, true)).await.0, 200);
+        assert_eq!(post("admin", path, state(two, false)).await.0, 403);
+        assert_eq!(post("other", path, state(one, false)).await.0, 403);
+        assert_eq!(post("other", path, state(two, false)).await.0, 200);
+        // One is in good standing again, so the other waits for them.
+        assert_eq!(post("admin", path, state(one, false)).await.0, 403);
+        assert_eq!(post("other", path, state(one, false)).await.0, 200);
+    }
+    assert_eq!(post("admin", set, flag(two, false)).await.0, 200);
 }
 
 /// A member's card straight into an approval column, and a deletion that would
@@ -1410,7 +1520,7 @@ fn every_form_of_reference_is_judged_by_where_it_leads() {
 
 /// Only its sender and recipients write or read about a private message, and
 /// whoever may read a moderation event about that. A recipient's report reaches
-/// the admins.
+/// the admins. Once the message is deleted, what was said of it is its author's.
 #[test]
 #[ignore = "needs a local relay: scripts/tests/relay-handlers-local-relay.sh"]
 fn what_someone_cannot_read_they_cannot_write_about() {
@@ -1425,7 +1535,7 @@ fn what_someone_cannot_read_they_cannot_write_about() {
         }
         let to: &[&str] = &["p", recipient.pubkey()];
         let mut targets = Vec::new();
-        for kind in [4, 1059] {
+        for kind in [4, 13, 14, 1059] {
             let message = signed(&sender, kind, now_secs(), &[to], "secret");
             accepted(&sessions[1].publish(&message, &sender).await.unwrap());
             targets.push((message.id, [false, true, true, false]));
@@ -1433,8 +1543,9 @@ fn what_someone_cannot_read_they_cannot_write_about() {
         let t: &[&[&str]] = &[&["d", "about"], to, &["reason", "test"]];
         let warning = signed(&admin, 30912, now_secs(), t, "test");
         accepted(&sessions[0].publish(&warning, &admin).await.unwrap());
-        targets.push((warning.id, [true; 4]));
+        targets.push((warning.id.clone(), [true; 4]));
 
+        let mut said_of = Vec::new();
         for (id, reads) in &targets {
             for kind in [7, 1111, 1984] {
                 for (writer, who) in people.into_iter().enumerate() {
@@ -1450,6 +1561,40 @@ fn what_someone_cannot_read_they_cannot_write_about() {
                         let seen = session.query(asked).await.unwrap().len();
                         let sees = reads[reader] || (kind == 1984 && reader == 0);
                         assert_eq!(seen, usize::from(sees), "kind {kind}, reader {reader}");
+                    }
+                    if *id != warning.id {
+                        said_of.push((said.id, kind, writer));
+                    }
+                }
+            }
+        }
+
+        // The messages go. A few seconds later the relay remembers none.
+        for (id, _) in targets.iter().filter(|(id, _)| *id != warning.id) {
+            let deletion = signed(&sender, 5, now_secs(), &[&["e", id]], "");
+            accepted(&sessions[1].publish(&deletion, &sender).await.unwrap());
+            // The rows go just after the answer.
+            let mut left = 1;
+            for _ in 0..50 {
+                left = sessions[2].query(json!({"ids": [id]})).await.unwrap().len();
+                if left == 0 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            assert_eq!(left, 0, "deleted");
+        }
+        for wait in [0, 12] {
+            tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
+            for (id, kind, writer) in &said_of {
+                for (reader, session) in sessions.iter_mut().enumerate() {
+                    let seen = session.query(json!({"ids": [id]})).await.unwrap().len();
+                    let sees = reader == *writer || (*kind == 1984 && reader == 0);
+                    let party = reader == 1 || reader == 2;
+                    // Its parties may read it until the relay forgets where it was.
+                    if wait > 0 || !party || sees {
+                        let what = format!("deleted, {wait} s: kind {kind}, reader {reader}");
+                        assert_eq!(seen, usize::from(sees), "{what}");
                     }
                 }
             }

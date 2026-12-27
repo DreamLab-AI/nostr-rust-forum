@@ -7,6 +7,21 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 
 ## [Unreleased]
 
+- **A suspended or silenced admin changes nothing on the relay**, `nostr-bbs-relay-worker`. No schema change.
+  - Every request of theirs that writes is refused, as their events are: who is a member or an admin, groups, suspending and
+    silencing, notes, zone keys, topics, and what is shown.
+  - The one exception: when no other admin is in good standing, an admin can lift their own suspension or silence. The admins
+    of `ADMIN_PUBKEYS` count as admins here. So a relay always has an admin who can act.
+  - When the relay cannot look up a suspension, a silence or the owner of a device key, it refuses with "try again", as it does
+    for a ban. The admin routes then answer `503`.
+- **What names something the relay cannot place is its author's**, `nostr-bbs-relay-worker`. No schema change.
+  - A reaction or comment on something this relay no longer holds is shown only to its writer, and so is one the relay cannot
+    place for another reason. Admins do not see it. They still read every report.
+  - So once a private message is deleted, what was said about it is shown only to whoever said it.
+  - The lookups for one answer are ordered and bounded.
+  - A card on a board that is not stored, or that its author may not read, is refused as "referenced event unknown", as a
+    comment on that board is. So is an agent intent, approval request or calendar event about one. When the author may read
+    the board, a wrong zone tag is refused as before.
 - **Copy a post's text together with its link**, `nostr-bbs-forum-client`. On a touch screen, swiping right on a post still
   copies its link. Swiping further, past a stretch where the card resists the finger, copies the post's text as a Markdown
   quote with the link under it. With a mouse, hold the post's Link button until "Copy text and link" shows and let go; moving

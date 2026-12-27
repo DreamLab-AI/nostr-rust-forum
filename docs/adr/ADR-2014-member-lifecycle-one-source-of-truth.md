@@ -384,3 +384,16 @@ In source and tested; not deployed, and the fold has not been run. No header fie
   signed id. The runbook says so and counts them before anything is deployed.
 - **An unfinished deletion stays on the admin page.** When the relay removed a member but the pod or the auth record could
   not be cleared, the page reported success and the member left the list. It now says what is left and offers to try again.
+
+## Status note, 2026-12-27: an admin's own suspension
+
+In source and tested. No header field changes.
+
+- **A suspended or silenced admin changes nothing on the relay.** Every admin route that writes, and topic groups, refuse them
+  with the reason their events are refused with (`admin_standing.rs`). Admin routes that only read stay open to them.
+- **One exception, so that a relay is never left without an admin.** An admin lifts their own suspension or silence when no
+  other admin is in good standing: neither suspended nor silenced, and for a device key nor is its owner. The admins of
+  `ADMIN_PUBKEYS` count. Lifting another's state is no exception, or two sanctioned admins could free each other.
+- **A failed lookup refuses.** When a suspension, a silence or a device key's owner cannot be looked up, a write is refused with
+  "try again", as for a ban. A relay on which no device key was ever registered has no table of them, and that is no failure.
+  What is read under a failed owner lookup is what the device key itself may read.

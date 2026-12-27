@@ -13,6 +13,7 @@ match it.
 | `blocked: kanban_card_zone_mismatch` | the card version's zone is not its stored board's |
 | `blocked: kanban_board_zone_fixed` | the board version's zone is not the stored one's (an admin's own boards are exempt) |
 | `blocked: kanban_reference_zone_mismatch` | an intent, approval request or calendar event about a board does not carry that board's zone |
+| `blocked: referenced event unknown` | a card, intent, approval request or calendar event names a board that is not stored, or that its author may not read |
 | `blocked: kanban_zone_empty` | a board's or card's zone tag names no zone: its value is empty or missing (admins included) |
 | `blocked: kanban_request_unclear_tag` | an approval request says something twice, or leaves it blank |
 | `blocked: kanban_request_missing_tag` | an approval request lacks a tag every card move has |
@@ -63,7 +64,9 @@ wrangler d1 execute <RELAY_DB_NAME> --remote --config <CONFIG> --json \
   "delete"; `relay-deletion-and-tombstones.md`). Delete ids from the list only.
 - A row whose board was moved by its admin author: publish the cards again with the new zone.
 
-A card whose board is not stored is not listed; it is judged by its own zone tag until the board exists.
+A card whose board is not stored is not listed. A stored one is read by its own zone tag, and takes no new version until the
+board is stored again (`blocked: referenced event unknown`, administrators included). To remove one, use a kind-5 that
+names its event id.
 
 The file names members' keys and private zones: delete it afterwards.
 

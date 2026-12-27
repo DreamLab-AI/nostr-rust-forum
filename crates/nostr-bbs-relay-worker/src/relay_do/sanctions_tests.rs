@@ -91,7 +91,7 @@ fn each_state_is_refused_each_kind_but_the_members_own() {
 }
 
 /// The row's sanctions, as the relay reads them.
-fn suspension(db: &Connection, who: &str) -> (bool, bool) {
+fn suspension(db: &Connection, who: &str) -> Result<(bool, bool), LookupFailed> {
     db.query_row(SUSPENSION_SQL, [who], |r| {
         Ok(SuspensionRow {
             suspended_until: r.get(0)?,
@@ -100,7 +100,7 @@ fn suspension(db: &Connection, who: &str) -> (bool, bool) {
     })
     .map(|row| row.standing(NOW as u64))
     // A one-time key has no row.
-    .unwrap_or_default()
+    .or(Ok((false, false)))
 }
 
 /// Suspension and silence, set and lifted as an admin does, each refuse every
@@ -222,7 +222,19 @@ struct Relay {
     banned: Vec<&'static str>,
     admins: Vec<&'static str>,
     /// Owners looked up now, not from memory.
-    looked_up: std::cell::Cell<usize>,
+    lookups: std::cell::Cell<usize>,
+    /// The lookups that fail: `owner`, `owner now`, or a member's suspension.
+    failing: Vec<&'static str>,
+}
+
+impl Relay {
+    fn looked_up(&self, what: &str) -> Result<(), LookupFailed> {
+        if self.failing.contains(&what) {
+            Err(LookupFailed)
+        } else {
+            Ok(())
+        }
+    }
 }
 
 impl Standings for Relay {
@@ -230,19 +242,22 @@ impl Standings for Relay {
         self.signed_in.map(str::to_string)
     }
 
-    async fn owner(&self, key: &str) -> Option<String> {
+    async fn owner(&self, key: &str) -> Result<Option<String>, LookupFailed> {
+        self.looked_up("owner")?;
         let known = |(device, _, known): &&(&str, _, bool)| *device == key && *known;
-        self.devices.iter().find(known).map(|d| d.1.to_string())
+        Ok(self.devices.iter().find(known).map(|d| d.1.to_string()))
     }
 
-    async fn owner_now(&self, key: &str) -> Option<String> {
-        self.looked_up.set(self.looked_up.get() + 1);
+    async fn owner_now(&self, key: &str) -> Result<Option<String>, LookupFailed> {
+        self.lookups.set(self.lookups.get() + 1);
+        self.looked_up("owner now")?;
         let device = self.devices.iter().find(|d| d.0 == key);
-        device.map(|d| d.1.to_string())
+        Ok(device.map(|d| d.1.to_string()))
     }
 
-    async fn suspension(&self, key: &str) -> (bool, bool) {
-        (self.suspended.contains(&key), self.silenced.contains(&key))
+    async fn suspension(&self, key: &str) -> Result<(bool, bool), LookupFailed> {
+        self.looked_up(key)?;
+        Ok((self.suspended.contains(&key), self.silenced.contains(&key)))
     }
 
     async fn standing(&self, key: &str) -> Block {
@@ -274,7 +289,8 @@ fn answer(relay: &Relay, kind: u64, author: &str) -> Option<&'static str> {
         sig: String::new(),
     };
     // As the handler does: the owner of a gift wrap's author is not looked up.
-    let owner = block_on(relay.owner(author)).filter(|_| needs_owner_lookup(kind));
+    let owner = block_on(relay.owner(author)).ok().flatten();
+    let owner = owner.filter(|_| needs_owner_lookup(kind));
     let owner = owner.as_deref().unwrap_or(author);
     let subjects = super::super::nip_handlers::sanction_subjects(author, owner);
     block_on(refusal(relay, 1, &event, &subjects))
@@ -365,9 +381,9 @@ fn an_ordinary_post_looks_no_owner_up() {
         ..Relay::default()
     };
     assert_eq!(answer(&relay, 42, "member"), None);
-    assert_eq!(relay.looked_up.get(), 0);
+    assert_eq!(relay.lookups.get(), 0);
     assert_eq!(answer(&relay, 1059, "one-time"), None);
-    assert_eq!(relay.looked_up.get(), 2);
+    assert_eq!(relay.lookups.get(), 2);
 }
 
 /// A banned admin still publishes; a suspended or silenced one does not, and
@@ -389,66 +405,68 @@ fn only_a_ban_exempts_admins() {
     }
 }
 
-/// Requests that are no event and change what others see are refused to a
-/// suspended or silenced admin. The others are listed with the reason they are
-/// not: a new admin route has to be put in one of the two lists. The routes of
-/// `zone_rotation_api` are not held either: they record a zone's keys, and to
-/// put that off would leave a removed member reading.
+/// A suspension or an owner that could not be looked up refuses every kind, and
+/// can be tried again. A sanction that is known is said as it is.
 #[test]
-fn an_admins_other_requests_are_held_to_the_same() {
-    let groups = include_str!("topic_groups.rs");
-    let groups = &groups[groups.find("async fn change_groups(").unwrap()..];
-    let asked = groups.find("suspension_refusal(&standings)").unwrap();
-    assert!(asked < groups.find("self.groups_for(channel)").unwrap());
-
-    let active = "auth::require_nip98_active_admin(";
-    let any = "auth::require_nip98_admin(";
-    let sources = [
-        include_str!("../admin_events.rs"),
-        include_str!("../moderation.rs"),
-        include_str!("../user_admin.rs"),
-        include_str!("../whitelist.rs"),
-        include_str!("../lib.rs"),
-    ];
-    let held = [
-        "handle_delete_events",
-        "handle_resolve_report",
-        "handle_delete_user",
-        "handle_alias_set",
-        "handle_alias_delete",
-        "handle_reset_db",
-        "handle_channel_zone_upsert",
-    ];
-    let not_held = [
-        // How a state is lifted, an admin's own too.
-        "handle_suspend",
-        "handle_silence",
-        // Who belongs and what they may open; nothing is shown or taken down.
-        "handle_whitelist_add",
-        "handle_set_admin",
-        "handle_whitelist_update_cohorts",
-        // Seen by admins only.
-        "handle_notes_set",
-        // Rebuilt from the members' own stored profiles.
-        "handle_profiles_backfill",
-    ];
-    for (names, check) in [(&held[..], active), (&not_held[..], any)] {
-        for name in names {
-            let body = sources
-                .iter()
-                .find_map(|src| src.split_once(&format!("async fn {name}(")))
-                .unwrap_or_else(|| panic!("{name}"))
-                .1;
-            let body = &body[..body.find("\n}\n").unwrap()];
-            assert!(body.contains(check), "{name}");
-        }
-    }
-    let posts = |src: &&str| {
-        let calls = src.split("auth::require_nip98_").skip(1);
-        calls
-            .filter(|call| call[..call.len().min(200)].contains("\"POST\""))
-            .count()
+fn a_failed_suspension_or_owner_lookup_refuses() {
+    let relay = |failing| Relay {
+        signed_in: Some("me"),
+        failing: vec![failing],
+        ..Relay::default()
     };
-    let all: usize = sources.iter().map(posts).sum();
-    assert_eq!(all, held.len() + not_held.len());
+    for (failing, kind, author) in [
+        ("me", 1, "me"),
+        ("me", 3, "me"),
+        ("me", 1059, "one-time"),
+        ("another", 1, "another"),
+        ("owner", 1, "me"),
+        ("owner now", 1059, "one-time"),
+        ("owner now", 1, "another"),
+    ] {
+        let said = answer(&relay(failing), kind, author);
+        assert_eq!(said, Some(nip42::LOOKUP_FAILED_REASON), "{failing}, {kind}");
+    }
+    assert_eq!(answer(&relay("owner now"), 1, "me"), None, "not asked");
+    let known = Relay {
+        suspended: vec!["me"],
+        ..relay("owner")
+    };
+    assert_eq!(answer(&known, 1, "me"), Some(SUSPENDED));
+}
+
+/// The relay reads who is signed in from the connection the event came on.
+#[test]
+fn who_is_signed_in_is_read_from_the_connection() {
+    use super::super::session::{signed_in_on, SessionInfo};
+    use wasm_bindgen::JsCast;
+    let session = |who: Option<&str>| SessionInfo {
+        ws: wasm_bindgen::JsValue::NULL
+            .unchecked_into::<worker::web_sys::WebSocket>()
+            .into(),
+        ip: String::new(),
+        subscriptions: Default::default(),
+        authed_pubkey: who.map(str::to_string),
+        challenge: String::new(),
+    };
+    let sessions = [(1, session(Some("me"))), (2, session(None))];
+    let sessions = sessions.into_iter().collect();
+    assert_eq!(signed_in_on(&sessions, 1).as_deref(), Some("me"));
+    assert_eq!(signed_in_on(&sessions, 2), None);
+    assert_eq!(signed_in_on(&sessions, 3), None);
+
+    let src: String = include_str!("sanctions.rs").split_whitespace().collect();
+    assert!(src.contains(
+        "fnsigned_in(&self,session_id:u64)->Option<String>{\
+         signed_in_on(&self.sessions.borrow(),session_id)}"
+    ));
+}
+
+/// Topic groups refuse by the answer they get, before they read or change any.
+#[test]
+fn topic_groups_refuse_by_the_answer() {
+    let src: String = include_str!("topic_groups.rs").split_whitespace().collect();
+    let refused =
+        "ifletSome(refusal)=admin_refusal(author,None,&self.env).await{returnErr(refusal);}";
+    let asked = src.find(refused).unwrap();
+    assert!(asked < src.find("self.groups_for(channel).await?;").unwrap());
 }

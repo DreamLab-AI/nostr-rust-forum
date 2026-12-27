@@ -27,6 +27,11 @@ pub(crate) struct SessionInfo {
     pub challenge: String,
 }
 
+/// Whoever is signed in on the connection `id`.
+pub(crate) fn signed_in_on(sessions: &HashMap<u64, SessionInfo>, id: u64) -> Option<String> {
+    sessions.get(&id).and_then(|s| s.authed_pubkey.clone())
+}
+
 // ---------------------------------------------------------------------------
 // Session management methods on NostrRelayDO
 // ---------------------------------------------------------------------------

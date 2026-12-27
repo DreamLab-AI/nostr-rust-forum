@@ -60,8 +60,8 @@ pub(crate) use kanban_gate::{KANBAN_MOVE_APPROVALS_CREATE_SQL, KANBAN_MOVE_APPRO
 pub(crate) mod mod_cache;
 #[cfg(test)]
 mod nip17_adoption_tests;
-mod nip42;
-mod nip_handlers;
+pub(crate) mod nip42;
+pub(crate) mod nip_handlers;
 #[cfg(test)]
 mod panel_action_tests;
 mod panel_binding;

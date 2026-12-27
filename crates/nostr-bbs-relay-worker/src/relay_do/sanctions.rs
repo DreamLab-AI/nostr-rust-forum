@@ -8,23 +8,26 @@
 //!
 //! - A suspended or silenced member publishes nothing, of any kind, and an admin
 //!   is not exempt (`trust::check_suspension`, ADR-2014). Nor does such an admin
-//!   change what others see by a request that is no event: topic groups
-//!   (`topic_groups`), and the admin routes that ask
-//!   `auth::require_nip98_active_admin`.
+//!   change anything by a request that is no event (`crate::admin_standing`).
 //! - A banned or muted member keeps their own lists and settings. A kind is
 //!   refused unless [`allowed_while_sanctioned`] names it, so a kind this relay
 //!   does not know yet is refused too. Admins are exempt.
 //!
 //! A suspension and a mute may have an end time; a mute without one is a ban
 //! until it is lifted (`resolve_block`).
+//!
+//! A sanction or an owner that could not be looked up refuses, and the refusal
+//! says that it can be tried again.
 
 use nostr_bbs_core::event::NostrEvent;
 use nostr_bbs_core::BANNED_OR_MUTED_REFUSAL;
 
 use super::mod_cache::Block;
 use super::nip_handlers::needs_owner_lookup;
+use super::session::signed_in_on;
 use super::{nip42, NostrRelayDO};
-use crate::{auth, trust};
+use crate::auth;
+use crate::trust::{self, LookupFailed};
 
 /// Whether a banned or muted member may publish `kind`:
 ///
@@ -42,12 +45,17 @@ const SUSPENDED: &str = "blocked: account suspended";
 const SILENCED: &str = "blocked: account silenced (read-only)";
 
 /// Why every event is refused to those with these standings, each `(suspended,
-/// silenced)`, if it is.
-pub(crate) fn suspension_refusal(standings: &[(bool, bool)]) -> Option<&'static str> {
-    if standings.iter().any(|(suspended, _)| *suspended) {
+/// silenced)`, if it is. One that could not be looked up refuses as well, but can
+/// be tried again.
+pub(crate) fn suspension_refusal(
+    standings: &[Result<(bool, bool), LookupFailed>],
+) -> Option<&'static str> {
+    if standings.iter().any(|s| matches!(s, Ok((true, _)))) {
         Some(SUSPENDED)
-    } else if standings.iter().any(|(_, silenced)| *silenced) {
+    } else if standings.iter().any(|s| matches!(s, Ok((_, true)))) {
         Some(SILENCED)
+    } else if standings.contains(&Err(LookupFailed)) {
+        Some(nip42::LOOKUP_FAILED_REASON)
     } else {
         None
     }
@@ -91,11 +99,11 @@ pub(crate) trait Standings {
     /// Whoever is signed in on the connection.
     fn signed_in(&self, session_id: u64) -> Option<String>;
     /// The owner of a device key, remembered for a minute.
-    async fn owner(&self, key: &str) -> Option<String>;
+    async fn owner(&self, key: &str) -> Result<Option<String>, LookupFailed>;
     /// The owner of a device key, looked up now.
-    async fn owner_now(&self, key: &str) -> Option<String>;
+    async fn owner_now(&self, key: &str) -> Result<Option<String>, LookupFailed>;
     /// Whether the member is `(suspended, silenced)`.
-    async fn suspension(&self, key: &str) -> (bool, bool);
+    async fn suspension(&self, key: &str) -> Result<(bool, bool), LookupFailed>;
     /// Whether the member is banned or muted.
     async fn standing(&self, key: &str) -> Block;
     async fn is_admin(&self, key: &str) -> bool;
@@ -120,26 +128,32 @@ async fn refusal<S: Standings>(
     let wrap = !needs_owner_lookup(event.kind);
     let signed_in = relay.signed_in(session_id);
     let mut connection: Vec<String> = Vec::new();
+    let mut standings = Vec::new();
+    let mut known = |owner: Result<Option<String>, LookupFailed>| {
+        owner.unwrap_or_else(|failed| {
+            standings.push(Err(failed));
+            None
+        })
+    };
     if let Some(key) = &signed_in {
         let mut owner = relay.owner(key).await;
-        if owner.is_none() && (wrap || *key != event.pubkey) {
+        if owner == Ok(None) && (wrap || *key != event.pubkey) {
             owner = relay.owner_now(key).await;
         }
-        connection.extend(owner);
+        connection.extend(known(owner));
         connection.push(key.clone());
     }
     let connection: Vec<&str> = connection.iter().map(String::as_str).collect();
     // The author of a gift wrap is nearly always a one-time key, so its owner is
     // not looked up before this.
     let wrapped_by = if wrap && signed_in.as_ref() != Some(&event.pubkey) {
-        relay.owner_now(&event.pubkey).await
+        known(relay.owner_now(&event.pubkey).await)
     } else {
         None
     };
     let mut author = author.to_vec();
     author.extend(wrapped_by.as_deref());
 
-    let mut standings = Vec::new();
     for key in answerable((&author, false), (&connection, false)) {
         standings.push(relay.suspension(key).await);
     }
@@ -164,25 +178,19 @@ async fn refusal<S: Standings>(
 
 impl Standings for NostrRelayDO {
     fn signed_in(&self, session_id: u64) -> Option<String> {
-        let sessions = self.sessions.borrow();
-        sessions
-            .get(&session_id)
-            .and_then(|s| s.authed_pubkey.clone())
+        signed_in_on(&self.sessions.borrow(), session_id)
     }
 
-    async fn owner(&self, key: &str) -> Option<String> {
-        let owner = self.effective_pubkey(key).await;
-        (owner != key).then_some(owner)
+    async fn owner(&self, key: &str) -> Result<Option<String>, LookupFailed> {
+        let owner = self.effective_pubkey(key).await?;
+        Ok((owner != key).then_some(owner))
     }
 
-    async fn owner_now(&self, key: &str) -> Option<String> {
-        if !self.device_keys_enabled() {
-            return None;
-        }
-        self.device_owner(key).await
+    async fn owner_now(&self, key: &str) -> Result<Option<String>, LookupFailed> {
+        trust::device_owner_if_enabled(key, &self.env).await
     }
 
-    async fn suspension(&self, key: &str) -> (bool, bool) {
+    async fn suspension(&self, key: &str) -> Result<(bool, bool), LookupFailed> {
         trust::check_suspension(key, &self.env).await
     }
 
