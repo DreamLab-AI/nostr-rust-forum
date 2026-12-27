@@ -8,7 +8,7 @@
 //! never "none".
 
 use crate::dm::opening::{in_time, offer_extra, withdraw_extra, Extra};
-use crate::relay::{Filter, OneShot, RelayConnection};
+use crate::relay::{not_done, Filter, OneShot, RelayConnection};
 use crate::utils::host;
 use nostr_bbs_core::{
     governance::extract_d_tag, signer::Signer, verify_event_strict, NostrEvent, UnsignedEvent,
@@ -84,8 +84,60 @@ pub async fn read_current(
 /// `created_at` for the event that replaces `current`: later than it, even
 /// when its clock ran ahead of this one.
 pub fn created_after(current: Option<&NostrEvent>) -> u64 {
+    later_than(current.map(|c| c.created_at))
+}
+
+fn later_than(created_at: Option<u64>) -> u64 {
     let now = (host::now_ms() / 1000.0) as u64;
-    current.map_or(now, |c| now.max(c.created_at.saturating_add(1)))
+    created_at.map_or(now, |at| now.max(at.saturating_add(1)))
+}
+
+/// The part of an event that the one replacing it takes over whatever it
+/// changes: every tag as it is, in order, known here or not, and the time it
+/// has to be later than. The default is for a member who has none yet.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Carried {
+    tags: Vec<Vec<String>>,
+    created_at: Option<u64>,
+}
+
+impl From<&NostrEvent> for Carried {
+    fn from(event: &NostrEvent) -> Self {
+        Self {
+            tags: event.tags.clone(),
+            created_at: Some(event.created_at),
+        }
+    }
+}
+
+impl Carried {
+    /// The event by `author` that replaces the one this came from, with
+    /// `content` in place of what that said.
+    pub fn into_event(self, author: &str, kind: u64, content: String) -> UnsignedEvent {
+        UnsignedEvent {
+            pubkey: author.to_string(),
+            created_at: later_than(self.created_at),
+            kind,
+            tags: self.tags,
+            content,
+        }
+    }
+}
+
+/// Sign `event`, publish it, and wait until the relay has taken it. The error
+/// is what to tell the member: `failed` with the reason, or that there was no
+/// answer.
+pub async fn publish_replacement(
+    relay: &RelayConnection,
+    signer: &dyn Signer,
+    event: UnsignedEvent,
+    failed: &str,
+) -> Result<NostrEvent, String> {
+    let signed = signer.sign_event(event).await;
+    let signed = signed.map_err(|e| format!("{failed}: {e}"))?;
+    let answer = relay.publish_and_wait(&signed).await;
+    answer.map_err(|why| not_done(failed, &why))?;
+    Ok(signed)
 }
 
 /// The member's first event of `kind`, signed, or `None` when they have one,
@@ -360,5 +412,73 @@ mod tests {
         let current = out.borrow_mut().take().unwrap().unwrap().unwrap();
         assert_eq!(current.content, "new");
         assert_eq!(created_after(Some(&current)), ahead + 1);
+    }
+
+    /// A replacement on its way to the relay: the connection, its id and what
+    /// comes of it.
+    fn replacing() -> (RelayConnection, String, Outcome) {
+        let (relay, out) = (RelayConnection::for_tests(), Outcome::default());
+        relay.test_accept_auth();
+        let (conn, done) = (relay.clone(), out.clone());
+        host::spawn_local(async move {
+            let me = member();
+            let event = Carried::from(&signed(0, 5, "old"));
+            let event = event.into_event(me.public_key(), 0, "new".into());
+            let sent = publish_replacement(&conn, &me, event, "Not saved").await;
+            *done.borrow_mut() = Some(sent.map(Some));
+        });
+        settle();
+        let sent = relay.test_sent();
+        let sent = sent.iter().map(|f| serde_json::from_str(f).unwrap());
+        let mut events = sent.filter(|f: &serde_json::Value| f[0] == "EVENT");
+        let id = events.next().expect("sent")[1]["id"]
+            .as_str()
+            .map(String::from);
+        let id = id.unwrap();
+        assert!(out.borrow().is_none(), "not told before the answer");
+        (relay, id, out)
+    }
+
+    #[test]
+    fn a_replacement_is_done_only_when_the_relay_has_taken_it() {
+        let (relay, id, out) = replacing();
+        relay.test_feed(&serde_json::json!(["OK", id, true, ""]));
+        settle();
+        let event = out.borrow_mut().take().unwrap().unwrap().unwrap();
+        assert_eq!((event.id, event.content.as_str()), (id, "new"));
+
+        let (relay, id, out) = replacing();
+        relay.test_feed(&serde_json::json!(["OK", id, false, "blocked: no"]));
+        settle();
+        let why = out.borrow_mut().take().unwrap().unwrap_err();
+        assert_eq!(why, "Not saved: blocked: no");
+
+        let (_relay, _, out) = replacing();
+        advance(crate::relay::ANSWER_WAIT_MS as u64);
+        let why = out.borrow_mut().take().unwrap().unwrap_err();
+        assert_eq!(why, crate::relay::NO_ANSWER);
+    }
+
+    #[test]
+    fn a_replacement_carries_every_tag_and_is_later() {
+        let tags = |all: &[&[&str]]| -> Vec<Vec<String>> {
+            let tag = |t: &&[&str]| t.iter().map(|v| v.to_string()).collect();
+            all.iter().map(tag).collect()
+        };
+        let mut held = signed(0, created_after(None) + 400, "old");
+        held.tags = tags(&[&["x", "1", "2"], &["i", "a"], &["x", "1", "2"], &[]]);
+        let next = Carried::from(&held).into_event("me", 0, "new".into());
+        assert_eq!(next.tags, held.tags);
+        assert_eq!(next.created_at, held.created_at + 1);
+        assert_eq!((next.pubkey.as_str(), next.content.as_str()), ("me", "new"));
+
+        held.created_at = 5;
+        let next = Carried::from(&held).into_event("me", 0, String::new());
+        assert_eq!(next.created_at, created_after(None), "now, not 6");
+        let first = Carried::default().into_event("me", 0, String::new());
+        assert_eq!(
+            (first.tags.len(), first.created_at),
+            (0, created_after(None))
+        );
     }
 }

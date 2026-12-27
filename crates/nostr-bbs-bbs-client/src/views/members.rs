@@ -7,6 +7,7 @@ use std::rc::Rc;
 use leptos::prelude::*;
 use nostr_bbs_client_core::auth::use_auth;
 use nostr_bbs_client_core::relay::{Filter, RelayConnection};
+use nostr_bbs_client_core::replaceable::{publish_replacement, Carried};
 use nostr_bbs_client_core::stores::badges::{badge_def, use_badges};
 use nostr_bbs_client_core::stores::mute::use_mute_store;
 use nostr_bbs_client_core::stores::profile_cache::try_use_profile_cache;
@@ -172,7 +173,7 @@ pub fn ProfileView(pubkey: String) -> impl IntoView {
                             let (name, about) = form_values(&obj);
                             let _ = edit_name.try_set(name);
                             let _ = edit_about.try_set(about);
-                            ProfileBase::Loaded(obj)
+                            ProfileBase::Loaded(obj, (&ev).into())
                         }
                         None => ProfileBase::Unreadable(
                             "your current profile on the relay is not valid JSON".into(),
@@ -237,9 +238,9 @@ pub fn ProfileView(pubkey: String) -> impl IntoView {
             toasts.show("You can only edit your own profile", ToastVariant::Error);
             return;
         }
-        let existing = match base.get_untracked() {
-            ProfileBase::Loaded(obj) => Some(obj),
-            ProfileBase::NotFound => None,
+        let from = base.get_untracked();
+        match &from {
+            ProfileBase::Loaded(..) | ProfileBase::NotFound => {}
             ProfileBase::Idle | ProfileBase::Loading => {
                 toasts.show(
                     "Still reading your current profile; try again in a moment",
@@ -257,37 +258,31 @@ pub fn ProfileView(pubkey: String) -> impl IntoView {
                 );
                 return;
             }
-        };
-        let merged = merge_profile_edit(
-            existing,
+        }
+        let unsigned = edited_event(
+            &pk_save,
+            from,
             &edit_name.get_untracked(),
             &edit_about.get_untracked(),
         );
-        let content = Value::Object(merged.clone()).to_string();
-
-        let unsigned = UnsignedEvent {
-            pubkey: signer.public_key().to_string(),
-            created_at: (js_sys::Date::now() / 1000.0) as u64,
-            kind: 0,
-            tags: vec![],
-            content: content.clone(),
-        };
         saving.set(true);
         let relay = relay.clone();
         let pk_up = pk_save.clone();
+        let generation = load_generation.get_value();
         wasm_bindgen_futures::spawn_local(async move {
-            match signer.sign_event(unsigned).await {
-                Ok(signed) => {
-                    let ts = signed.created_at;
-                    relay.publish(&signed);
+            // The form stays open, with what was typed, until the relay has it.
+            match publish_replacement(&relay, &*signer, unsigned, "Profile not saved").await {
+                Ok(saved) => {
                     if let Some(pc) = profile_cache {
-                        pc.upsert_from_kind0(&pk_up, &content, ts);
+                        pc.upsert_from_kind0(&pk_up, &saved.content, saved.created_at);
                     }
-                    let _ = base.try_set(ProfileBase::Loaded(merged));
-                    let _ = editing.try_set(false);
+                    // A later opening of the editor reads for itself.
+                    if load_generation.try_get_value() == Some(generation) {
+                        let _ = editing.try_set(false);
+                    }
                     toasts.show("Profile updated (kind-0)", ToastVariant::Success);
                 }
-                Err(e) => toasts.show(format!("Profile sign failed: {e}"), ToastVariant::Error),
+                Err(why) => toasts.show(why, ToastVariant::Error),
             }
             let _ = saving.try_set(false);
         });
@@ -397,7 +392,7 @@ pub fn ProfileView(pubkey: String) -> impl IntoView {
                                         on:click=move |_| load_base.with_value(|load| load())
                                     >"Retry loading"</button>
                                 }.into_any(),
-                                ProfileBase::Loaded(_) | ProfileBase::NotFound => view! {
+                                ProfileBase::Loaded(..) | ProfileBase::NotFound => view! {
                                     <p class="tui-muted" style="font-size:0.8rem">
                                         "Only the display name and bio change; every other profile field is kept."
                                     </p>
@@ -470,8 +465,8 @@ enum ProfileBase {
     Idle,
     /// Waiting for the relay.
     Loading,
-    /// The member's newest kind-0 content.
-    Loaded(Map<String, Value>),
+    /// The member's newest kind-0: its content, and its tags and time.
+    Loaded(Map<String, Value>, Carried),
     /// The relay answered with no kind-0: the member has none yet.
     NotFound,
     /// The current kind-0 could not be read (timeout, refusal, bad JSON).
@@ -482,7 +477,7 @@ enum ProfileBase {
 impl ProfileBase {
     /// Whether a save may proceed: only from a known starting point.
     fn may_save(&self) -> bool {
-        matches!(self, ProfileBase::Loaded(_) | ProfileBase::NotFound)
+        matches!(self, ProfileBase::Loaded(..) | ProfileBase::NotFound)
     }
 }
 
@@ -529,9 +524,20 @@ fn merge_profile_edit(
     obj
 }
 
+/// The kind-0 a save publishes in place of `from`.
+fn edited_event(author: &str, from: ProfileBase, display_name: &str, about: &str) -> UnsignedEvent {
+    let (existing, carried) = match from {
+        ProfileBase::Loaded(obj, carried) => (Some(obj), carried),
+        _ => (None, Carried::default()),
+    };
+    let merged = merge_profile_edit(existing, display_name, about);
+    carried.into_event(author, 0, Value::Object(merged).to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nostr_bbs_core::NostrEvent;
 
     fn obj(json: &str) -> Map<String, Value> {
         parse_kind0(json).expect("object")
@@ -585,10 +591,39 @@ mod tests {
     }
 
     #[test]
+    fn a_save_keeps_every_tag_and_field_and_is_later() {
+        let tag = |t: &[&str]| t.iter().map(|v| v.to_string()).collect::<Vec<_>>();
+        let held = NostrEvent {
+            id: String::new(),
+            pubkey: "me".into(),
+            created_at: 9_000_000_000,
+            kind: 0,
+            tags: vec![
+                tag(&["x", "1", "2"]),
+                tag(&["i", "a"]),
+                tag(&["x", "1", "2"]),
+            ],
+            content: r#"{"name":"old","lud16":"a@b"}"#.into(),
+            sig: String::new(),
+        };
+        let from = ProfileBase::Loaded(obj(&held.content), (&held).into());
+        let event = edited_event("me", from, "Mem", "");
+        assert_eq!((event.kind, event.pubkey.as_str()), (0, "me"));
+        assert_eq!(event.tags, held.tags);
+        assert_eq!(event.created_at, held.created_at + 1);
+        assert_eq!(
+            Value::Object(obj(&event.content)),
+            serde_json::json!({"name": "old", "display_name": "Mem", "lud16": "a@b"})
+        );
+        let first = edited_event("me", ProfileBase::NotFound, "Mem", "");
+        assert!(first.tags.is_empty() && first.created_at < held.created_at);
+    }
+
+    #[test]
     fn only_a_known_starting_point_may_be_saved_over() {
         assert!(parse_kind0("not json").is_none());
         assert!(parse_kind0("[1]").is_none());
-        assert!(ProfileBase::Loaded(Map::new()).may_save());
+        assert!(ProfileBase::Loaded(Map::new(), Carried::default()).may_save());
         assert!(ProfileBase::NotFound.may_save());
         assert!(!ProfileBase::Idle.may_save());
         assert!(!ProfileBase::Loading.may_save());

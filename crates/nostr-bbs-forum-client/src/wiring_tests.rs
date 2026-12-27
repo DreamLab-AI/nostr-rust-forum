@@ -271,7 +271,11 @@ fn a_profile_is_read_before_it_is_changed() {
     let read = save
         .find("read_current(&relay, &pubkey_hex, 0, None)")
         .unwrap();
-    assert!(read < save.find("named_profile(held, &trimmed, &bio)").unwrap());
+    assert!(
+        read < save
+            .find("named_event(&pubkey_hex, current.as_ref(), &trimmed, &bio)")
+            .unwrap()
+    );
     let settings = code(include_str!("pages/settings.rs"));
     let load = between(
         &settings,

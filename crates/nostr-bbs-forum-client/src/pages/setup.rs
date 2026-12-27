@@ -6,13 +6,13 @@
 use leptos::prelude::*;
 use leptos_router::hooks::{use_navigate, use_query_map};
 use leptos_router::NavigateOptions;
-use nostr_bbs_core::UnsignedEvent;
+use nostr_bbs_core::{NostrEvent, UnsignedEvent};
 
 use crate::app::safe_return_to;
 use crate::auth::use_auth;
 use crate::components::copy_key::CopyKey;
 use crate::relay::RelayConnection;
-use crate::replaceable::{created_after, read_current};
+use crate::replaceable::{read_current, Carried};
 
 // -- Validation ---------------------------------------------------------------
 
@@ -50,6 +50,18 @@ fn named_profile(current: Option<&str>, name: &str, about: &str) -> Option<Strin
         profile.insert("about".into(), about.into());
     }
     Some(serde_json::Value::Object(profile).to_string())
+}
+
+/// The event that sets this name over `current`, the profile the relay holds.
+fn named_event(
+    author: &str,
+    current: Option<&NostrEvent>,
+    name: &str,
+    about: &str,
+) -> Option<UnsignedEvent> {
+    let content = named_profile(current.map(|e| e.content.as_str()), name, about)?;
+    let carried = current.map(Carried::from).unwrap_or_default();
+    Some(carried.into_event(author, 0, content))
 }
 
 // -- Component ----------------------------------------------------------------
@@ -140,21 +152,14 @@ pub fn SetupPage() -> impl IntoView {
                     return;
                 }
             };
-            let held = current.as_ref().map(|e| e.content.as_str());
-            let Some(content) = named_profile(held, &trimmed, &bio) else {
+            let event = named_event(&pubkey_hex, current.as_ref(), &trimmed, &bio);
+            let Some(unsigned) = event else {
                 let _ = is_submitting.try_set(false);
                 let _ = error.try_set(Some(
                     "Not saved: your current profile on the relay cannot be read, and saving would replace it."
                         .into(),
                 ));
                 return;
-            };
-            let unsigned = UnsignedEvent {
-                pubkey: pubkey_hex,
-                created_at: created_after(current.as_ref()),
-                kind: 0,
-                tags: current.map(|e| e.tags).unwrap_or_default(),
-                content,
             };
             match auth.sign_event_async(unsigned).await {
                 Ok(signed) => {
@@ -320,7 +325,7 @@ fn shield_icon_svg() -> impl IntoView {
 
 #[cfg(test)]
 mod tests {
-    use super::named_profile;
+    use super::*;
     use serde_json::{from_str, json, Value};
 
     #[test]
@@ -348,5 +353,35 @@ mod tests {
             )
         );
         assert_eq!(is(Some("not json"), ""), None);
+    }
+
+    #[test]
+    fn the_name_is_set_with_every_tag_of_the_profile_and_a_later_time() {
+        let tag = |t: &[&str]| t.iter().map(|v| v.to_string()).collect::<Vec<_>>();
+        let mut held = NostrEvent {
+            id: String::new(),
+            pubkey: "me".into(),
+            created_at: 9_000_000_000,
+            kind: 0,
+            tags: vec![
+                tag(&["x", "1", "2"]),
+                tag(&["i", "a"]),
+                tag(&["x", "1", "2"]),
+            ],
+            content: r#"{"name":"old","lud16":"a@b"}"#.into(),
+            sig: String::new(),
+        };
+        let event = named_event("me", Some(&held), "Mem", "").unwrap();
+        assert_eq!((event.kind, event.pubkey.as_str()), (0, "me"));
+        assert_eq!(event.tags, held.tags);
+        assert_eq!(event.created_at, held.created_at + 1);
+        assert_eq!(
+            from_str::<Value>(&event.content).unwrap()["lud16"],
+            json!("a@b")
+        );
+        let first = named_event("me", None, "Mem", "").unwrap();
+        assert!(first.tags.is_empty() && first.created_at < held.created_at);
+        held.content = "not json".into();
+        assert!(named_event("me", Some(&held), "Mem", "").is_none());
     }
 }

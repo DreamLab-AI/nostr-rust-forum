@@ -7,7 +7,7 @@ use std::rc::Rc;
 
 use leptos::prelude::*;
 use leptos_router::components::A;
-use nostr_bbs_core::UnsignedEvent;
+use nostr_bbs_core::{NostrEvent, UnsignedEvent};
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::JsFuture;
 
@@ -21,6 +21,7 @@ use crate::components::onboarding_modal::{
 };
 use crate::components::toast::{use_toasts, ToastVariant};
 use crate::relay::{ConnectionState, Filter, RelayConnection};
+use crate::replaceable::{publish_replacement, Carried};
 use crate::stores::preferences::{
     save_preferences, use_preferences, Density, FontSize, NotificationLevel, Theme,
 };
@@ -429,11 +430,7 @@ pub fn SettingsPage() -> impl IntoView {
                     if let Ok(obj) = serde_json::from_str::<serde_json::Value>(&event.content) {
                         // Keep the whole object so a save preserves fields
                         // Settings does not manage (see `merge_profile_fields`).
-                        base_sig.set(if obj.is_object() {
-                            ProfileHydration::Loaded(obj.clone())
-                        } else {
-                            ProfileHydration::Unreadable
-                        });
+                        base_sig.set(ProfileHydration::of(&event));
                         // The nickname is the DISPLAY name — prefer
                         // `display_name`, falling back to `name` for events
                         // published before the username/nickname split.
@@ -599,7 +596,8 @@ pub fn SettingsPage() -> impl IntoView {
             about.get_untracked().trim().to_string(),
             avatar_url.get_untracked().trim().to_string(),
             birthday.get_untracked().trim().to_string(),
-            profile_base.get_untracked().into_base(),
+            profile_base,
+            profile_base.get_untracked(),
             "Profile updated",
         );
     };
@@ -665,7 +663,7 @@ pub fn SettingsPage() -> impl IntoView {
         let claimed = claimed_username.get_untracked();
         let bio = about.get_untracked().trim().to_string();
         let bday = birthday.get_untracked().trim().to_string();
-        let base = profile_base.get_untracked().into_base();
+        let base = profile_base.get_untracked();
         let input_reset = input.clone();
         wasm_bindgen_futures::spawn_local(async move {
             let filename = avatar_filename(&file.type_());
@@ -702,6 +700,7 @@ pub fn SettingsPage() -> impl IntoView {
                         bio,
                         url,
                         bday,
+                        profile_base,
                         base,
                         "Profile picture updated",
                     );
@@ -735,7 +734,8 @@ pub fn SettingsPage() -> impl IntoView {
             about.get_untracked().trim().to_string(),
             String::new(),
             birthday.get_untracked().trim().to_string(),
-            profile_base.get_untracked().into_base(),
+            profile_base,
+            profile_base.get_untracked(),
             "Profile picture removed",
         );
     };
@@ -1858,8 +1858,8 @@ fn spawn_local_release(
 enum ProfileHydration {
     /// The relay has not answered yet.
     Pending,
-    /// The existing kind-0 object.
-    Loaded(serde_json::Value),
+    /// The existing kind-0: its object, and its tags and time.
+    Loaded(serde_json::Value, Carried),
     /// The relay signalled end-of-stored-events without a kind-0. A timeout
     /// never produces this: silence is not proof of absence. Neither does an
     /// answer from before the relay signed the member in.
@@ -1869,11 +1869,19 @@ enum ProfileHydration {
 }
 
 impl ProfileHydration {
+    /// What `event`, the member's kind-0, says.
+    fn of(event: &NostrEvent) -> Self {
+        match serde_json::from_str::<serde_json::Value>(&event.content) {
+            Ok(obj) if obj.is_object() => Self::Loaded(obj, event.into()),
+            _ => Self::Unreadable,
+        }
+    }
+
     /// Whether a save may proceed now.
     fn may_save(&self) -> bool {
         matches!(
             self,
-            ProfileHydration::Loaded(_) | ProfileHydration::NotFound
+            ProfileHydration::Loaded(..) | ProfileHydration::NotFound
         )
     }
 
@@ -1883,13 +1891,14 @@ impl ProfileHydration {
         wait_elapsed && !self.may_save()
     }
 
-    /// The object to merge managed fields into: the loaded kind-0, or an empty
-    /// object when none exists.
-    fn into_base(self) -> serde_json::Value {
-        match self {
-            ProfileHydration::Loaded(v) => v,
-            _ => serde_json::Value::Object(serde_json::Map::new()),
-        }
+    /// The kind-0 that replaces this one, with the managed fields changed.
+    fn into_event(self, author: &str, managed: ManagedFields<'_>) -> UnsignedEvent {
+        let (existing, carried) = match self {
+            ProfileHydration::Loaded(obj, carried) => (obj, carried),
+            _ => (serde_json::json!({}), Carried::default()),
+        };
+        let merged = merge_profile_fields(existing, managed);
+        carried.into_event(author, 0, merged.to_string())
     }
 }
 
@@ -1987,21 +1996,18 @@ fn publish_profile_metadata(
     bio: String,
     pic: String,
     bday: String,
-    base: serde_json::Value,
+    current: RwSignal<ProfileHydration>,
+    base: ProfileHydration,
     success_msg: &'static str,
 ) {
-    let pubkey_hex = match auth.pubkey().get_untracked() {
-        Some(pk) => pk,
-        None => {
-            toasts.show("Not authenticated", ToastVariant::Error);
-            return;
-        }
+    let Some(signer) = auth.get_signer() else {
+        toasts.show("Not authenticated", ToastVariant::Error);
+        return;
     };
 
     saving.set(true);
-
-    let merged = merge_profile_fields(
-        base,
+    let unsigned = base.clone().into_event(
+        signer.public_key(),
         ManagedFields {
             display_name: &name,
             claimed: claimed.as_deref(),
@@ -2011,47 +2017,22 @@ fn publish_profile_metadata(
         },
     );
 
-    let content = serde_json::to_string(&merged).unwrap_or_default();
-
-    let unsigned = UnsignedEvent {
-        pubkey: pubkey_hex,
-        created_at: (js_sys::Date::now() / 1000.0) as u64,
-        kind: 0,
-        tags: vec![],
-        content,
-    };
-
     wasm_bindgen_futures::spawn_local(async move {
-        match auth.sign_event_async(unsigned).await {
-            Ok(signed) => {
-                let name_for_ack = name.clone();
-                let avatar_for_ack = if pic.is_empty() {
-                    None
-                } else {
-                    Some(pic.clone())
-                };
-                let ack = Rc::new(move |accepted: bool, message: String| {
-                    saving.set(false);
-                    if accepted {
-                        auth.set_profile(Some(name_for_ack.clone()), avatar_for_ack.clone());
-                        toasts.show(success_msg, ToastVariant::Success);
-                    } else {
-                        toasts.show(
-                            format!("Profile rejected: {}", message),
-                            ToastVariant::Error,
-                        );
+        // The page may be left before the relay answers: `try_`.
+        match publish_replacement(&relay, &*signer, unsigned, "Profile not saved").await {
+            Ok(saved) => {
+                // The next save starts from this one.
+                let _ = current.try_update(|c| {
+                    if *c == base {
+                        *c = ProfileHydration::of(&saved);
                     }
                 });
-                if let Err(e) = relay.publish_with_ack(&signed, Some(ack)) {
-                    saving.set(false);
-                    toasts.show(format!("Publish failed: {}", e), ToastVariant::Error);
-                }
+                auth.set_profile(Some(name), (!pic.is_empty()).then_some(pic));
+                toasts.show(success_msg, ToastVariant::Success);
             }
-            Err(e) => {
-                saving.set(false);
-                toasts.show(format!("Failed to sign: {}", e), ToastVariant::Error);
-            }
+            Err(why) => toasts.show(why, ToastVariant::Error),
         }
+        let _ = saving.try_set(false);
     });
 }
 
@@ -2526,16 +2507,42 @@ mod tests {
         assert!(ProfileHydration::Pending.show_load_notice(true));
         assert!(!ProfileHydration::Pending.show_load_notice(false));
         assert!(!ProfileHydration::NotFound.show_load_notice(true));
-        assert!(ProfileHydration::Loaded(serde_json::json!({"lud16": "a@b"})).may_save());
-        // NotFound merges into an empty object; Loaded keeps the fields
+    }
+
+    #[test]
+    fn a_save_keeps_every_tag_and_unmanaged_field_and_is_later() {
+        let tag = |t: &[&str]| t.iter().map(|v| v.to_string()).collect::<Vec<_>>();
+        let mut held = NostrEvent {
+            id: String::new(),
+            pubkey: "me".into(),
+            created_at: 9_000_000_000,
+            kind: 0,
+            tags: vec![
+                tag(&["x", "1", "2"]),
+                tag(&["i", "a"]),
+                tag(&["x", "1", "2"]),
+            ],
+            content: r#"{"name":"old","lud16":"a@b"}"#.into(),
+            sig: String::new(),
+        };
+        let of = ProfileHydration::of(&held);
+        assert!(of.may_save());
+        let event = of.into_event("me", managed("Mem", ""));
+        assert_eq!((event.kind, event.pubkey.as_str()), (0, "me"));
+        assert_eq!(event.tags, held.tags);
+        assert_eq!(event.created_at, held.created_at + 1);
+        let said: serde_json::Value = serde_json::from_str(&event.content).unwrap();
         assert_eq!(
-            ProfileHydration::NotFound.into_base(),
-            serde_json::json!({})
+            said,
+            serde_json::json!({"name": "Mem", "display_name": "Mem", "lud16": "a@b"})
         );
-        assert_eq!(
-            ProfileHydration::Loaded(serde_json::json!({"lud16": "a@b"})).into_base(),
-            serde_json::json!({"lud16": "a@b"})
-        );
+
+        let first = ProfileHydration::NotFound.into_event("me", managed("Mem", ""));
+        assert!(first.tags.is_empty() && first.created_at < held.created_at);
+        for bad in ["not json", "[1]"] {
+            held.content = bad.into();
+            assert_eq!(ProfileHydration::of(&held), ProfileHydration::Unreadable);
+        }
     }
 
     #[test]
