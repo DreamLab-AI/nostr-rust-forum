@@ -488,6 +488,12 @@ fn a_refused_topic_edit_or_event_keeps_its_text() {
         "match zone_writer.publish(&relay, &signed).await { \
          Ok(()) => on_own_reply(signed, reply_root), Err(why) => put_back(why, original), }"
     ));
+    assert!(reply.contains(
+        "let on_its_way = unsettled(); spawn_local(async move { let _on_its_way = on_its_way;"
+    ));
+    let main = code(include_str!("main.rs"));
+    let reload = "once_settled(move || reload_once(&window));";
+    assert!(main.contains(reload) && main.matches("reload_once(").count() == 2);
     let put_back = between(reply, "let put_back =", "spawn_local(");
     let (here, gone) = put_back.split_once("return; }").unwrap();
     assert!(here.contains(

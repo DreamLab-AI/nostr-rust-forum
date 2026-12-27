@@ -191,29 +191,37 @@ fn install_controllerchange_reload(sw_container: &web_sys::ServiceWorkerContaine
         let Some(window) = web_sys::window() else {
             return;
         };
-        // Reload at most once: bail if a previous controllerchange already did.
-        let key = wasm_bindgen::JsValue::from_str("__sw_reloaded__");
-        if js_sys::Reflect::get(&window, &key)
-            .map(|v| v.is_truthy())
-            .unwrap_or(false)
-        {
-            return;
-        }
-        let _ = js_sys::Reflect::set(&window, &key, &wasm_bindgen::JsValue::TRUE);
-        web_sys::console::log_1(&"[PWA] New build active — reloading once".into());
-        if let Ok(loc) = js_sys::Reflect::get(&window, &"location".into()) {
-            if let Ok(reload) = js_sys::Reflect::get(&loc, &"reload".into()) {
-                if let Ok(func) = reload.dyn_into::<js_sys::Function>() {
-                    let _ = func.call0(&loc);
-                }
-            }
-        }
+        // A reply on its way is only in this page's memory.
+        components::draft_indicator::once_settled(move || reload_once(&window));
     });
 
     let _ = sw_container
         .add_event_listener_with_callback("controllerchange", closure.as_ref().unchecked_ref());
     // Leak the closure: it must outlive this fn for the lifetime of the page.
     closure.forget();
+}
+
+/// Reload the page, unless something set the sentinel before.
+fn reload_once(window: &web_sys::Window) {
+    use wasm_bindgen::JsCast;
+
+    // Reload at most once: bail if a previous controllerchange already did.
+    let key = wasm_bindgen::JsValue::from_str("__sw_reloaded__");
+    if js_sys::Reflect::get(window, &key)
+        .map(|v| v.is_truthy())
+        .unwrap_or(false)
+    {
+        return;
+    }
+    let _ = js_sys::Reflect::set(window, &key, &wasm_bindgen::JsValue::TRUE);
+    web_sys::console::log_1(&"[PWA] New build active — reloading once".into());
+    if let Ok(loc) = js_sys::Reflect::get(window, &"location".into()) {
+        if let Ok(reload) = js_sys::Reflect::get(&loc, &"reload".into()) {
+            if let Ok(func) = reload.dyn_into::<js_sys::Function>() {
+                let _ = func.call0(&loc);
+            }
+        }
+    }
 }
 
 /// A `controllerchange` reloads the page only when it replaces a worker that

@@ -52,7 +52,7 @@ use crate::components::breadcrumb::{Breadcrumb, BreadcrumbItem};
 use crate::components::canonical_address::keep_address_canonical;
 use crate::components::confirm_dialog::ConfirmDialog;
 use crate::components::copy_key::KeyName;
-use crate::components::draft_indicator::return_unsent;
+use crate::components::draft_indicator::{return_unsent, unsettled};
 use crate::components::link_preview::LinkPreview;
 use crate::components::media_embed::{is_embed_url, MediaEmbed};
 use crate::components::mention_text::{normalise_mention_pubkey, MentionText};
@@ -1391,7 +1391,10 @@ pub fn ThreadPage() -> impl IntoView {
                 };
                 toasts.show(said, ToastVariant::Error);
             };
+            // The box is empty: a new build waits with its reload.
+            let on_its_way = unsettled();
             spawn_local(async move {
+                let _on_its_way = on_its_way;
                 // Encrypted zone (ADR-2016): encrypt to the zone key, or refuse
                 // without one and hand the draft back.
                 let unsigned = match zone_writer.prepare(&cid, auth.get_signer(), unsigned).await {
