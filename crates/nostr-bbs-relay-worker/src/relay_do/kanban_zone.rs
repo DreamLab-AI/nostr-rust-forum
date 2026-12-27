@@ -1145,6 +1145,7 @@ mod tests {
             viewer_cohorts: cohorts.iter().map(|c| c.to_string()).collect(),
             viewer_is_admin: false,
             recipient_keys: vec![],
+            reads_reports: Default::default(),
         }
     }
 

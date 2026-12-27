@@ -31,8 +31,8 @@
 // `coerce_required_mode_for_acl` below) funnels through one module and cannot
 // drift from upstream.
 use solid_pod_rs::wac::{
-    classify_policy_read, parse_jsonld_acl_at, InvalidPolicyReason, PolicyOutcome, PolicyRead,
-    PolicyStep,
+    classify_policy_read, parse_jsonld_acl_at, AclAuthorization, IdOrIds, IdRef,
+    InvalidPolicyReason, PolicyOutcome, PolicyRead, PolicyStep,
 };
 pub use solid_pod_rs::wac::{
     effective_acl_target, method_to_mode, wac_allow_header, AccessMode, AclDocument,
@@ -248,6 +248,25 @@ pub fn owner_may_repair(
 /// The rule at a pod's root.
 pub const ROOT_ACL: &str = "/.acl";
 
+/// What a pod's root container and the rule there answer about themselves: the
+/// methods they take, and what they take with those. `None` for anything else.
+///
+/// Solid Protocol, "Reading Resources" and "Deleting Resources": `Allow`, and an
+/// `Accept-` header for each method that sends something; neither takes `DELETE`.
+pub fn root_headers(resource_path: &str) -> Option<[(&'static str, &'static str); 2]> {
+    match resource_path {
+        "/" => Some([
+            ("Allow", "GET, HEAD, OPTIONS, POST"),
+            ("Accept-Post", "*/*"),
+        ]),
+        ROOT_ACL => Some([
+            ("Allow", "GET, HEAD, OPTIONS, PUT"),
+            ("Accept-Put", "application/ld+json"),
+        ]),
+        _ => None,
+    }
+}
+
 /// Where the older key-value store keeps a pod's rule: in force only where no rule is
 /// stored in the bucket ([`find_effective_acl`]).
 pub fn old_rule_key(owner: &str) -> String {
@@ -271,9 +290,11 @@ pub fn owner_may_start_over(
 }
 
 /// Whether [`find_effective_acl`] gets nothing out of the rule `stored` at `key`,
-/// because it is broken or refused: no document, or, for JSON that its own parser
-/// refused, a document without a rule from the second attempt, as Turtle.
+/// because it is broken or refused: no document, or one that grants nobody anything
+/// made of text that is no document. The resolver tries whatever its JSON parser
+/// refused as Turtle, and that reading passes over what it does not understand.
 ///
+/// Broken text that still grants somebody something is in force, and so it stands.
 /// A Turtle rule from before [`parse_acl_with_cap`] can be read. So can a document
 /// that says nothing, such as `{}`: it lets nobody in, and that is what it says.
 fn cannot_be_read(key: &str, stored: &[u8]) -> bool {
@@ -284,12 +305,44 @@ fn cannot_be_read(key: &str, stored: &[u8]) -> bool {
     match classify_kit_policy(key, read, false) {
         PolicyStep::Settled(PolicyOutcome::Invalid { .. }) => true,
         PolicyStep::Settled(PolicyOutcome::Found(doc)) => {
-            let json = matches!(stored.trim_ascii_start().first(), Some(b'{' | b'['));
-            json && doc.graph.is_none_or(|rules| rules.is_empty())
+            !doc.graph.iter().flatten().any(may_grant)
                 && parse_jsonld_acl_at(stored, key).is_err()
+                && !is_turtle(stored)
         }
         _ => false,
     }
+}
+
+/// Whether a rule names somebody, something and a mode there is. One without any of
+/// these grants nothing.
+fn may_grant(rule: &AclAuthorization) -> bool {
+    let somebody = [
+        &rule.agent,
+        &rule.agent_class,
+        &rule.agent_group,
+        &rule.origin,
+    ];
+    let known = |mode: &IdRef| {
+        let modes = ["Read", "Write", "Append", "Control"];
+        modes.iter().any(|name| mode.id.ends_with(name))
+    };
+    somebody.iter().any(|who| who.is_some())
+        && (rule.access_to.is_some() || rule.default.is_some())
+        && match &rule.mode {
+            None => false,
+            Some(IdOrIds::Single(mode)) => known(mode),
+            Some(IdOrIds::Multiple(modes)) => modes.iter().any(known),
+        }
+}
+
+/// Whether `text` is Turtle from beginning to end, by a parser that passes over
+/// nothing. A byte-order mark before it is no part of it.
+fn is_turtle(text: &[u8]) -> bool {
+    let text = text.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(text);
+    // Only so that relative names are names: none of them is looked at.
+    oxttl::TurtleParser::new()
+        .with_base_iri("https://pod.invalid/")
+        .is_ok_and(|parser| parser.for_slice(text).all(|triple| triple.is_ok()))
 }
 
 /// Same as [`parse_acl_with_cap`] but operates on a `&str`.
@@ -1912,8 +1965,18 @@ mod tests {
         };
         let cut = &grant(&did)[..200];
         assert!(cut.contains("acl:Authorization"));
-        let unreadable = ["{nope", "", &deep, &reserved, &large, cut];
-        // Readable: the owner's own, one that leaves the owner out, one of nobody.
+        let prefix = "@prefix acl: <http://www.w3.org/ns/auth/acl#> .";
+        // Text that names the term and is neither JSON nor Turtle.
+        let own = grant(&did);
+        let no_document = [
+            format!("\u{feff}{own}"),
+            format!("// acl:Authorization\n{own}"),
+            format!("# acl:Authorization\n{own}"),
+            "<!doctype html><p>acl:Authorization</p>".to_string(),
+            format!("{prefix}\nacl:Authorization"),
+            format!("{prefix}\n<#x> a acl:Author"),
+            "@prefix acl: <http://www.w3.org/ns/au".to_string(),
+        ];
         let turtle = |modes: &str| {
             format!(
                 "@prefix acl: <http://www.w3.org/ns/auth/acl#> .\n\
@@ -1921,6 +1984,12 @@ mod tests {
                  acl:accessTo </box/> ."
             )
         };
+        let whole = turtle("acl:mode acl:Control ;");
+        let cuts = [&whole[..75], &whole[..110], &whole[..whole.len() - 25]];
+        let mut unreadable = vec!["{nope", "", &deep, &reserved, &large, cut];
+        unreadable.extend(no_document.iter().map(String::as_str));
+        unreadable.extend(cuts);
+        // Readable: the owner's own, one that leaves the owner out, one of nobody.
         let readable = [
             grant(&did),
             grant(&format!("did:nostr:{other}")),
@@ -1929,7 +1998,17 @@ mod tests {
             r#"{"a":1}"#.to_string(),
             turtle("acl:mode acl:Control ;"),
             turtle(""),
-            "@prefix acl: <http://www.w3.org/ns/auth/acl#> .".to_string(),
+            // Broken after a rule that is in force.
+            format!("{whole}\n<#y> a acl:Author"),
+            // Turtle without a rule says that nobody is let in, as `{}` does.
+            prefix.to_string(),
+            format!("\u{feff}{prefix}"),
+            format!("{prefix}\n# acl:Authorization\n<#x> a <./other> ."),
+            format!("\u{feff}{}", turtle("acl:mode acl:Control ;")),
+            format!(
+                "{prefix}\n[] a acl:Authorization ; acl:agent <did:nostr:{other}> ; \
+                 acl:accessTo </box/> ; acl:mode acl:Read ."
+            ),
         ];
         for (path, protected) in [
             ("/box/.acl", "/box/"),
@@ -1940,8 +2019,8 @@ mod tests {
             let may = |who: Option<&str>, stored: &str| {
                 owner_may_repair(&owner, who, path, protected, stored.as_bytes())
             };
-            for stored in unreadable {
-                let start = &stored[..stored.len().min(20)];
+            for &stored in &unreadable {
+                let start: String = stored.chars().take(20).collect();
                 assert!(may(Some(&owner), stored), "{path} {start}");
                 for who in [None, Some(other.as_str()), Some(""), Some(did.as_str())] {
                     assert!(!may(who, stored), "{path} {who:?} {start}");

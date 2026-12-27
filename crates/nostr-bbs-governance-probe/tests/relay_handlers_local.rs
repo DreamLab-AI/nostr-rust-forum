@@ -1478,9 +1478,13 @@ fn every_form_of_reference_is_judged_by_where_it_leads() {
                             let said = naming(who, kind, tag, target);
                             accepted(&session.publish(&said, who).await.unwrap());
                             let asked = json!({"ids": [said.id]});
-                            for (reads, sees) in
-                                [(&mut m, false), (&mut r, *reader_sees), (&mut w, true)]
-                            {
+                            // Of these three, only its writer reads a report.
+                            let others = kind != 1984;
+                            for (reads, sees) in [
+                                (&mut m, false),
+                                (&mut r, *reader_sees && others),
+                                (&mut w, others || who.pubkey() == me),
+                            ] {
                                 let seen = reads.query(asked.clone()).await.unwrap().len();
                                 assert_eq!(seen, usize::from(sees), "{what} by {tag}, kind {kind}");
                             }
@@ -1570,7 +1574,10 @@ fn what_someone_cannot_read_they_cannot_write_about() {
                     for (reader, session) in sessions.iter_mut().enumerate() {
                         let asked = json!({"ids": [said.id]});
                         let seen = session.query(asked).await.unwrap().len();
-                        let sees = reads[reader] || (kind == 1984 && reader == 0);
+                        let sees = match kind {
+                            1984 => reader == 0 || reader == writer,
+                            _ => reads[reader],
+                        };
                         assert_eq!(seen, usize::from(sees), "kind {kind}, reader {reader}");
                     }
                     if *id != warning.id {
@@ -1610,6 +1617,106 @@ fn what_someone_cannot_read_they_cannot_write_about() {
                 }
             }
         }
+    });
+}
+
+/// A report about a post everybody reads is read by its writer and, while
+/// `RELAY_ADMIN_READS` is `yes`, by the admin: asked for, counted and as it
+/// arrives. The script suspends and silences the admin.
+#[test]
+#[ignore = "needs a local relay: scripts/tests/relay-handlers-local-relay.sh"]
+fn a_report_is_read_by_its_writer_and_an_admin_in_good_standing() {
+    let url = local_relay();
+    let admin_reads = std::env::var("RELAY_ADMIN_READS").unwrap() == "yes";
+    let people = ["ADMIN", "WRITER", "READER", "MEMBER"]
+        .map(|who| Identity::from_env(&format!("RELAY_{who}_SK")).unwrap());
+    let sees = [admin_reads, true, false, false, false];
+    let post = "1d".repeat(32);
+    on_one_thread(async {
+        let mut sessions = Vec::new();
+        for who in &people {
+            sessions.push(RelaySession::connect(&url, who).await.unwrap());
+        }
+        // And somebody who has not signed in.
+        sessions.push(RelaySession::open(&url).await.unwrap());
+        let writer = &people[1];
+        let said = |kind: u64, n: &str| {
+            let about: &[&[&str]] = &[&["e", &post], &["p", writer.pubkey(), "spam"]];
+            signed(writer, kind, now_secs(), about, n)
+        };
+        let n = now_secs().to_string();
+        let (report, reaction) = (said(1984, &n), said(7, "+"));
+        let ids = json!({ "ids": [report.id, reaction.id] });
+
+        for session in &mut sessions {
+            session.send(json!(["REQ", "live", ids])).await.unwrap();
+        }
+        for event in [&report, &reaction] {
+            let mut publisher = RelaySession::connect(&url, writer).await.unwrap();
+            accepted(&publisher.publish(event, writer).await.unwrap());
+            // The report goes out before the reaction, which all are sent.
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        }
+        for (at, session) in sessions.iter_mut().enumerate() {
+            let mut arrived = Vec::new();
+            while !arrived.contains(&reaction.id) {
+                let wait = std::time::Duration::from_secs(10);
+                let frame = tokio::time::timeout(wait, session.recv()).await;
+                let frame = frame.expect("the reaction arrives").unwrap().unwrap();
+                if frame[0] == "EVENT" && frame[1] == "live" {
+                    arrived.push(frame[2]["id"].as_str().unwrap().to_string());
+                }
+            }
+            assert_eq!(arrived.contains(&report.id), sees[at], "live, {at}");
+            session.send(json!(["CLOSE", "live"])).await.unwrap();
+
+            for asked in [ids.clone(), json!({ "kinds": [1984], "limit": 500 })] {
+                let found = session.query(asked).await.unwrap();
+                let found = found.iter().any(|event| event.id == report.id);
+                assert_eq!(found, sees[at], "asked for, {at}");
+            }
+            let asked = json!(["COUNT", "count", { "ids": [report.id] }]);
+            session.send(asked).await.unwrap();
+            let count = loop {
+                let frame = session.recv().await.unwrap().unwrap();
+                if frame[0] == "COUNT" {
+                    break frame[2]["count"].clone();
+                }
+            };
+            assert_eq!(count, json!(u64::from(sees[at])), "counted, {at}");
+        }
+    });
+}
+
+/// The script made the admin flags unreadable: what takes an admin is refused for
+/// now, not for want of one.
+#[test]
+#[ignore = "needs a local relay: scripts/tests/relay-handlers-local-relay.sh"]
+fn what_takes_an_admin_can_be_tried_again_while_nobody_knows_who_is_one() {
+    let url = local_relay();
+    let admin = Identity::from_env("RELAY_ADMIN_SK").unwrap();
+    let again = "error: the relay is busy and could not check membership; try again";
+    on_one_thread(async {
+        let mut session = RelaySession::connect(&url, &admin).await.unwrap();
+        let content = json!({ "action_id": "approve", "reasoning": "r" }).to_string();
+        for (kind, tags, content) in [
+            (31403, &[&["d", "a-case"][..]][..], content.as_str()),
+            (9002, &[&["h", "a-group"]], ""),
+        ] {
+            let event = signed(&admin, kind, now_secs(), tags, content);
+            let answer = session.publish(&event, &admin).await.unwrap();
+            refused(&answer, again);
+        }
+        let body = json!({ "op": "add", "channel": "b".repeat(64), "revision": 0 });
+        let asked = json!(["TOPIC-GROUPS", "groups", body]);
+        session.send(asked).await.unwrap();
+        let why = loop {
+            let frame = session.recv().await.unwrap().unwrap();
+            if frame[0] == "CLOSED" {
+                break frame[2].clone();
+            }
+        };
+        assert_eq!(why, json!(again));
     });
 }
 

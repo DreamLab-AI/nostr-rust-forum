@@ -13,10 +13,23 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
     the root's.
   - Where a pod has no rule at its root, or only one that cannot be read in the older key-value store, the owner may put one
     there. An older rule that can be read stays in force.
-  - The rule at a pod's root is not deleted, by anybody: `405`. Another is put over it.
+  - A pod's root and the rule there are not deleted, by anybody: `405`. Another rule is put over the old one. Both name the
+    methods they take in `Allow`, and what they take in `Accept-Post` or `Accept-Put`.
   - Nobody else may do any of this, and until then every read and every other write is refused, the owner's too.
   - A rule that can be read stands, also one that leaves the owner out. The new rule must leave the owner in control, as always.
   - A repair goes over what it was let through for. If that has changed meanwhile the answer is `409`.
+- **An admin's standing, further**, `nostr-bbs-relay-worker`, `nostr-bbs-auth-worker`, `nostr-bbs-pod-worker`. No schema
+  change.
+  - A report (kind 1984) is shown to its writer and to admins in good standing, whether it is asked for, counted or sent as
+    it arrives.
+  - Writing or deleting a zone's search files in a pod is refused to whoever is suspended or silenced, an archivist too.
+  - What takes an admin is refused with "try again" when the relay cannot look up who is one: decisions, group actions,
+    topic groups and encrypted originals.
+  - A rationale check on a case that is kept from the caller, and on one that does not exist, have the same answer also while
+    the admin lookup fails.
+- **Each signed request has its own token**, `nostr-bbs-core`, `nostr-bbs-client-core`, `nostr-bbs-zone-migrate`,
+  `nostr-bbs-search-build`. `nip98::create_token` and `sign_request_header` add a `nonce` tag, so the same request sent twice
+  in one second has two tokens; `nip98::create_token_with_nonce` is new. `create_token_at` is unchanged.
 
 ## [1.0.0-beta.29] — 2026-12-27
 

@@ -20,7 +20,7 @@ use worker::*;
 
 use crate::auth;
 use crate::moderation;
-use crate::trust::{self, TrustLevel};
+use crate::trust::{self, LookupFailed, TrustLevel};
 use crate::zone_config::ZoneConfig;
 
 use super::broadcast::{count_answer, event_treatment, EventTreatment};
@@ -300,6 +300,22 @@ impl ResponseAdmission {
                 "blocked: case not delegated to this reviewer"
             }
         }
+    }
+}
+
+/// `reason`, for which an event is refused, or that it can be tried again when
+/// `reason` is that its author is no admin and that could not be looked up.
+pub(crate) fn not_an_admin(flag: Result<bool, LookupFailed>, reason: &'static str) -> &'static str {
+    let for_want_of_an_admin = [
+        "blocked: admin-only group action",
+        SEALED_ADMIN_ONLY,
+        ResponseAdmission::BlockedNotAuthorised.reason(),
+        ResponseAdmission::BlockedNotDelegated.reason(),
+    ]
+    .contains(&reason);
+    match flag {
+        Err(LookupFailed) if for_want_of_an_admin => nip42::LOOKUP_FAILED_REASON,
+        _ => reason,
     }
 }
 
@@ -1279,7 +1295,8 @@ impl NostrRelayDO {
 
         // Trust-level gating for specific event kinds
         // P2-03: cached lookup — same TTL entry reused from above if still fresh.
-        let is_admin = self.admin_cache.is_admin(&event.pubkey, &self.env).await;
+        let admin_flag = self.admin_cache.lookup(&event.pubkey, &self.env).await;
+        let is_admin = admin_flag == Ok(true);
         if !is_admin {
             let trust_level = trust::get_trust_level(&principal, &self.env).await;
 
@@ -1382,7 +1399,8 @@ impl NostrRelayDO {
                 return;
             }
             if !is_admin {
-                Self::send_ok(ws, &event.id, false, "blocked: admin-only group action");
+                let reason = not_an_admin(admin_flag, "blocked: admin-only group action");
+                Self::send_ok(ws, &event.id, false, reason);
                 return;
             }
         }
@@ -1485,7 +1503,7 @@ impl NostrRelayDO {
             if let Some(reason) =
                 super::decision_gate::response_ingest_refusal(self, &event, is_admin).await
             {
-                Self::send_ok(ws, &event.id, false, reason);
+                Self::send_ok(ws, &event.id, false, not_an_admin(admin_flag, reason));
                 return;
             }
         }
@@ -1665,7 +1683,7 @@ impl NostrRelayDO {
                     .as_deref()
                     .map(|z| ZoneConfig::load(&self.env).is_encrypted(z));
                 if let Some(reason) = sealed_write_rejection(sealed, is_admin, zone_encrypted) {
-                    Self::send_ok(ws, &event.id, false, reason);
+                    Self::send_ok(ws, &event.id, false, not_an_admin(admin_flag, reason));
                     return;
                 }
             }
@@ -2912,6 +2930,9 @@ pub(crate) struct ViewerContext {
     /// off). Lets a kind-1059 addressed to one of them pass the protected-kind
     /// gate for the owner's session.
     pub recipient_keys: Vec<String>,
+    /// Whether they are an admin in good standing, once that was asked
+    /// ([`NostrRelayDO::reads_reports`]).
+    pub reads_reports: std::cell::OnceCell<bool>,
 }
 
 /// Per-event read decision shared by every read path.
@@ -3159,7 +3180,7 @@ pub(crate) const REFERENCE_LOOKUP_REFUSAL: &str =
 /// and a moderation event takes whoever may read it. About a target that is
 /// unknown, or could not be looked up, nobody can say whom it was for: it may
 /// have been a private message. So the reference is served to its author only.
-/// (Admins read every report before this is asked.)
+/// (Reports are kept to their writer and the admins before this is asked.)
 pub(crate) fn reference_read_decision(
     scope: &RefScope,
     zones: &ZoneConfig,
@@ -3538,7 +3559,22 @@ impl NostrRelayDO {
             viewer_cohorts,
             viewer_is_admin,
             recipient_keys,
+            reads_reports: std::cell::OnceCell::new(),
         }
+    }
+
+    /// Whether the viewer reads what members report: an admin, and one whom
+    /// nothing keeps from an admin's other work. Looked up once for each
+    /// [`ViewerContext`], and only when there is a report to show.
+    async fn reads_reports(&self, ctx: &ViewerContext) -> bool {
+        let Some(key) = ctx.session_pubkey.as_deref().filter(|_| ctx.is_admin) else {
+            return false;
+        };
+        if let Some(known) = ctx.reads_reports.get() {
+            return *known;
+        }
+        let reads = trust::admin_refusal(key, None, &self.env).await.is_none();
+        *ctx.reads_reports.get_or_init(|| reads)
     }
 
     // -----------------------------------------------------------------------
@@ -4230,19 +4266,26 @@ impl NostrRelayDO {
             };
         }
 
-        // Reactions, comments and reports follow everything they reference
-        // (F4), resolved from D1 by the target's own channel. Admins read every
-        // report: one about a private message is made to them.
-        if event.kind == KIND_REPORT_NIP56 && ctx.is_admin {
-            return ReadDecision::Deliver;
+        // A report is made to the admins, one about a private message too: those
+        // in good standing read every report, and of the others only its writer
+        // reads it.
+        let is_author = ctx.access_pubkey.as_deref() == Some(event.pubkey.as_str())
+            || ctx.session_pubkey.as_deref() == Some(event.pubkey.as_str());
+        if event.kind == KIND_REPORT_NIP56 {
+            if self.reads_reports(ctx).await {
+                return ReadDecision::Deliver;
+            }
+            if !is_author {
+                return ReadDecision::Withhold;
+            }
         }
+        // Reactions and comments, and a report for its writer, follow everything
+        // they reference (F4), resolved from D1 by the target's own channel.
         if is_reference_kind(event.kind) {
             let scope = match page {
                 Some(page) => page.scope(event, zones).await,
                 None => self.resolve_reference_scope(event, zones).await,
             };
-            let is_author = ctx.access_pubkey.as_deref() == Some(event.pubkey.as_str())
-                || ctx.session_pubkey.as_deref() == Some(event.pubkey.as_str());
             return reference_read_decision(&scope, zones, ctx, is_author);
         }
 
@@ -8692,6 +8735,28 @@ mod zone_read_rule_tests {
         )
     }
 
+    /// An event refused for want of an admin can be tried again when nobody could
+    /// say whether its author is one; any other refusal stays what it is.
+    #[test]
+    fn an_admin_flag_that_cannot_be_read_is_no_refusal_for_good() {
+        use crate::relay_do::nip_handlers::*;
+        let wants_an_admin = [
+            "blocked: admin-only group action",
+            SEALED_ADMIN_ONLY,
+            ResponseAdmission::BlockedNotAuthorised.reason(),
+            ResponseAdmission::BlockedNotDelegated.reason(),
+        ];
+        for reason in wants_an_admin {
+            for known in [true, false] {
+                assert_eq!(not_an_admin(Ok(known), reason), reason);
+            }
+            let said = not_an_admin(Err(LookupFailed), reason);
+            assert_eq!(said, nip42::LOOKUP_FAILED_REASON, "{reason}");
+        }
+        let other = "invalid: missing group tag";
+        assert_eq!(not_an_admin(Err(LookupFailed), other), other);
+    }
+
     fn ctx(cohorts: &[&str], admin: bool) -> ViewerContext {
         ViewerContext {
             session_pubkey: Some("s".into()),
@@ -8700,6 +8765,7 @@ mod zone_read_rule_tests {
             viewer_cohorts: cohorts.iter().map(|c| c.to_string()).collect(),
             viewer_is_admin: admin,
             recipient_keys: vec![],
+            reads_reports: Default::default(),
         }
     }
 
@@ -8712,6 +8778,7 @@ mod zone_read_rule_tests {
             viewer_cohorts: vec![],
             viewer_is_admin: false,
             recipient_keys: vec![],
+            reads_reports: Default::default(),
         };
         assert!(zone_read_permitted(&zones(), "public", &anon));
         assert!(zone_read_permitted(&zones(), "public", &ctx(&[], false)));
@@ -9454,6 +9521,7 @@ mod topic_tag_gate_tests {
             viewer_cohorts: cohorts.iter().map(|c| c.to_string()).collect(),
             viewer_is_admin: false,
             recipient_keys: vec![],
+            reads_reports: Default::default(),
         }
     }
 
@@ -9634,6 +9702,7 @@ mod zone_lookup_failure_tests {
             viewer_cohorts: cohorts.iter().map(|c| c.to_string()).collect(),
             viewer_is_admin: false,
             recipient_keys: vec![],
+            reads_reports: Default::default(),
         }
     }
 
@@ -9706,6 +9775,7 @@ mod reference_kind_gate_tests {
             viewer_cohorts: cohorts.iter().map(|c| c.to_string()).collect(),
             viewer_is_admin: false,
             recipient_keys: vec![],
+            reads_reports: Default::default(),
         }
     }
 
@@ -10412,6 +10482,7 @@ mod channel_pin_gate_tests {
             viewer_cohorts: cohorts.iter().map(|c| c.to_string()).collect(),
             viewer_is_admin: admin,
             recipient_keys: vec![],
+            reads_reports: Default::default(),
         }
     }
 

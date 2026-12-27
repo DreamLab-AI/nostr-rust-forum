@@ -268,6 +268,13 @@ pub async fn handle_check(
     let Ok(body) = serde_json::from_slice::<Body>(body_bytes) else {
         return error_json(env, "invalid body", 400);
     };
+    // The advice is about the case's text, so it is for whoever may read that.
+    // Asked before the case is, so that a case kept from the caller and none at
+    // all have one answer, also while this cannot be looked up.
+    let is_admin = match crate::admin::is_admin(&caller, env).await {
+        Ok(is_admin) => is_admin,
+        Err(_) => return try_later(env),
+    };
     let db = crate::governance_api::relay_db(env)?;
     let row = db
         .prepare(
@@ -280,11 +287,6 @@ pub async fn handle_check(
         .await?;
     let Some(row) = row else {
         return error_json(env, "case not found", 404);
-    };
-    // The advice is about the case's text, so it is for whoever may read that.
-    let is_admin = match crate::admin::is_admin(&caller, env).await {
-        Ok(is_admin) => is_admin,
-        Err(_) => return try_later(env),
     };
     if !crate::governance_api::case_is_served(
         case_id,
