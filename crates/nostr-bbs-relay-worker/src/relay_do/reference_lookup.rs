@@ -1,39 +1,55 @@
-//! Batched target lookups for reactions, comments and reports.
+//! Where the things a reaction, comment or report names are kept.
 //!
-//! A reference-kind event is readable when the message it references is, so
-//! the read gate resolves each target's channel from D1. Done one event at a
-//! time that is a D1 round trip per reaction (two for a sealed or unknown
-//! target), in series: a REQ for a section's reactions was slow whenever the
-//! relay's memo was cold. [`resolve_batch`] resolves
-//! the targets of a whole answer in at most four statements per
-//! [`BATCH_IDS`] ids: stored events and sealed originals, for the targets and
-//! then for the targets of those that are themselves references. The per-event
-//! gate then finds every answer in the relay's memos.
-//!
-//! The rules are those of [`NostrRelayDO::reference_target_channels`], which
-//! still resolves whatever is not memoised; both read [`target_shape`].
+//! A reference-kind event is readable when everything it names is, so the read
+//! gate places each target from D1: the event, then what decides its readers (a
+//! channel's zone, a card's board, the date an answer is about, the targets of a
+//! comment). [`resolve`] is that rule, over a [`Stored`]: the relay itself, one
+//! lookup at a time, for a write or a live event; or, for a REQ or COUNT, a
+//! [`Shelf`] that loads what the whole answer needs together ([`load_page`]), a
+//! statement for each kind of lookup at each step, [`MAX_PAGE_LOOKUPS`] at most.
 
-use std::collections::HashMap;
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::hash::Hash;
 
-use nostr_bbs_core::NostrEvent;
+use nostr_bbs_core::coordinate::{parse_coordinate, Coordinate};
+use nostr_bbs_core::{is_kanban_kind, read_venue_tag, read_zone_tag, NostrEvent};
 use wasm_bindgen::JsValue;
 
+use super::calendar_projection::{is_projected_calendar_kind, project_tier, Projection};
+use super::kanban_zone::{audience_from, quoted, KanbanStore, Readers, StoredBoard};
+use super::nip42::{
+    is_correspondence_kind, is_protected_read_kind, protected_read_permitted_with_keys, AuthMode,
+};
 use super::nip_handlers::{
-    is_reference_kind, parse_trusted_sealers, reference_targets, stored_target_channel,
-    TargetLookupError, MAX_REFERENCE_TARGETS,
+    is_reference_kind, parse_trusted_sealers, reference_targets, scope_of_targets,
+    stored_target_channel, RefScope, TargetLookupError, MAX_REFERENCE_TARGETS,
 };
 use super::read_cache::TtlCache;
 use super::NostrRelayDO;
-use crate::auth;
+use crate::zone_config::{ChannelPin, ZoneConfig};
+use crate::{auth, trust};
 
-/// The most ids one statement is given.
+/// The most things one statement is asked for.
 pub(crate) const BATCH_IDS: usize = 1000;
 
+/// The most text one statement is given (D1 takes 2 MB).
+const BATCH_BYTES: usize = 500_000;
+
+/// The most statements one answer may run to place what its events name. What is
+/// not placed by then is as if its lookup had failed: shown to its author and
+/// admins only.
+pub(crate) const MAX_PAGE_LOOKUPS: usize = 50;
+
+/// How many of those are kept for the zones of channels.
+const ZONE_LOOKUPS: usize = 10;
+
 /// The stored events with the ids in `?1` (a JSON array): what
-/// `TARGET_BY_ID_SQL` answers for each, as a [`TargetRow`]. `CROSS JOIN` fixes the order, so the cost is
-/// one primary-key search per id whatever the planner's statistics say.
+/// `TARGET_BY_ID_SQL` answers for each, as a [`TargetRow`]. `CROSS JOIN` fixes
+/// the order, so the cost is one primary-key search per id whatever the
+/// planner's statistics say.
 pub(crate) const TARGETS_BY_IDS_SQL: &str =
-    "SELECT e.id AS original, e.id AS id, e.kind AS kind, e.tags AS tags \
+    "SELECT e.id AS original, e.id AS id, e.pubkey AS pubkey, e.kind AS kind, e.tags AS tags \
      FROM json_each(?1) w CROSS JOIN events e WHERE e.id = w.value";
 
 /// `SEALED_TARGET_SQL` for every original id in `?1` (a JSON array), with the
@@ -62,25 +78,281 @@ pub(crate) const SEALED_TARGETS_SQL: &str =
             OR s.pubkey IN (SELECT value FROM json_each(?2)))\
      ) WHERE nth <= ?3";
 
+/// The latest version stored at an address: `?1` its kind, `?2` its author,
+/// `?3` its `d`.
+pub(crate) const TARGET_BY_ADDRESS_SQL: &str =
+    "SELECT id, pubkey, created_at, kind, tags, content, sig \
+     FROM events INDEXED BY idx_events_replaceable \
+     WHERE kind = ?1 AND pubkey = ?2 AND d_tag = ?3 ORDER BY created_at DESC, id LIMIT 1";
+
+/// The same for a kind with one version for each author, whatever `d` it has.
+pub(crate) const TARGET_BY_AUTHOR_SQL: &str =
+    "SELECT id, pubkey, created_at, kind, tags, content, sig \
+     FROM events INDEXED BY idx_events_replaceable \
+     WHERE kind = ?1 AND pubkey = ?2 ORDER BY created_at DESC, id LIMIT 1";
+
+/// [`TARGET_BY_ADDRESS_SQL`] for each `[kind, author, d]` in `?1`, as
+/// [`TargetRow`]s that answer a position in it.
+pub(crate) const TARGETS_BY_ADDRESS_SQL: &str =
+    "SELECT CAST(w.key AS TEXT) AS original, e.id AS id, e.pubkey AS pubkey, e.kind AS kind, \
+       e.tags AS tags \
+     FROM json_each(?1) w CROSS JOIN events e \
+     WHERE e.id = (SELECT v.id FROM events v INDEXED BY idx_events_replaceable \
+                   WHERE v.kind = json_extract(w.value, '$[0]') \
+                     AND v.pubkey = json_extract(w.value, '$[1]') \
+                     AND v.d_tag = json_extract(w.value, '$[2]') \
+                   ORDER BY v.created_at DESC, v.id LIMIT 1)";
+
+/// The same for [`TARGET_BY_AUTHOR_SQL`] and each `[kind, author]`.
+pub(crate) const TARGETS_BY_AUTHOR_SQL: &str =
+    "SELECT CAST(w.key AS TEXT) AS original, e.id AS id, e.pubkey AS pubkey, e.kind AS kind, \
+       e.tags AS tags \
+     FROM json_each(?1) w CROSS JOIN events e \
+     WHERE e.id = (SELECT v.id FROM events v INDEXED BY idx_events_replaceable \
+                   WHERE v.kind = json_extract(w.value, '$[0]') \
+                     AND v.pubkey = json_extract(w.value, '$[1]') \
+                   ORDER BY v.created_at DESC, v.id LIMIT 1)";
+
+/// The zones of the channels in `?1` that have one.
+pub(crate) const CHANNEL_ZONES_SQL: &str = "SELECT z.channel_id AS channel, z.zone AS zone \
+     FROM json_each(?1) w CROSS JOIN channel_zones z WHERE z.channel_id = w.value";
+
+/// The address a target is, when it is one and not an event id.
+pub(crate) fn address_of(target: &str) -> Option<Coordinate<'_>> {
+    parse_coordinate(target).ok()
+}
+
+/// The statement that finds what is stored at an address, and whether it takes
+/// the `d`. `None`: events of that kind have no address.
+pub(crate) fn address_lookup(address: &Coordinate<'_>) -> Option<(&'static str, bool)> {
+    match address.kind {
+        30_000..=39_999 => Some((TARGET_BY_ADDRESS_SQL, true)),
+        0 | 3 | 10_000..=19_999 if address.d.is_empty() => Some((TARGET_BY_AUTHOR_SQL, false)),
+        _ => None,
+    }
+}
+
+/// How a zone holds what a reference names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ZoneRule {
+    /// A post, a board or a card: writing about it takes write access.
+    Post,
+    /// Something that quotes a card or board of the zone: read access.
+    Quote,
+    /// A calendar event, with its venue, or an answer to one: the event must be
+    /// shown to the reader or writer in full, not as a busy time.
+    Calendar(Option<String>),
+}
+
+/// A zone that something named by a reference is in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RefZone {
+    pub(crate) zone: String,
+    pub(crate) rule: ZoneRule,
+}
+
+impl From<&str> for RefZone {
+    fn from(zone: &str) -> Self {
+        Self {
+            zone: zone.into(),
+            rule: ZoneRule::Post,
+        }
+    }
+}
+
+/// A private message, or a moderation event where those take a signed-in
+/// reader: what `nip42` decides its readers by.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Protected {
+    kind: u64,
+    author: String,
+    recipients: Vec<String>,
+}
+
+impl Protected {
+    /// `target`, when it is protected under `mode`.
+    fn of(target: &NostrEvent, mode: AuthMode) -> Option<Self> {
+        let open = !is_protected_read_kind(target.kind)
+            || (!is_correspondence_kind(target.kind) && mode != AuthMode::Nip42);
+        (!open).then(|| Self {
+            kind: target.kind,
+            author: target.pubkey.clone(),
+            recipients: target
+                .tags
+                .iter()
+                .filter(|t| t.len() >= 2 && t[0] == "p")
+                .map(|t| t[1].clone())
+                .collect(),
+        })
+    }
+}
+
+/// What limits who may read something a reference names, and so who may read or
+/// write the reference.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Limit {
+    Zone(RefZone),
+    Protected(Protected),
+}
+
+/// Who asks to read or write a reference.
+pub(crate) struct Person<'a> {
+    pub(crate) pubkey: Option<&'a str>,
+    /// The inbox keys that receive private messages for `pubkey`.
+    pub(crate) inbox_keys: &'a [String],
+    pub(crate) cohorts: &'a [String],
+    pub(crate) is_admin: bool,
+}
+
+impl Limit {
+    /// The zone, when it is one.
+    pub(crate) fn zone(&self) -> Option<&str> {
+        match self {
+            Self::Zone(at) => Some(&at.zone),
+            Self::Protected(_) => None,
+        }
+    }
+
+    /// Whether `person` may see what is behind this limit, given what they may
+    /// read of zones. An admin is no party to others' private messages.
+    pub(crate) fn shown_to(&self, person: &Person<'_>, can_read: impl Fn(&str) -> bool) -> bool {
+        match self {
+            Self::Zone(RefZone { zone, rule }) => match rule {
+                ZoneRule::Post | ZoneRule::Quote => can_read(zone),
+                ZoneRule::Calendar(venue) => {
+                    let venue = venue.as_deref();
+                    project_tier(person.cohorts, zone, venue, false, person.is_admin)
+                        == Projection::Full
+                }
+            },
+            Self::Protected(p) => protected_read_permitted_with_keys(
+                p.kind,
+                &p.author,
+                &p.recipients,
+                person.pubkey,
+                person.inbox_keys,
+                AuthMode::Nip42,
+            ),
+        }
+    }
+}
+
+impl From<RefZone> for Limit {
+    fn from(zone: RefZone) -> Self {
+        Self::Zone(zone)
+    }
+}
+
+impl From<&str> for Limit {
+    fn from(zone: &str) -> Self {
+        RefZone::from(zone).into()
+    }
+}
+
+/// Where something named by a reference is. What is in no place is open.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Place {
+    /// A channel, whose zone is looked up apart.
+    Channel(String),
+    /// A zone, or among those a protected event is for.
+    Within(Limit),
+    /// For its author and admins only: a card outside its board's zone, say.
+    Hidden,
+}
+
+impl Place {
+    /// The channel, when it is one.
+    pub(crate) fn into_channel(self) -> Option<String> {
+        match self {
+            Self::Channel(channel) => Some(channel),
+            Self::Within(_) | Self::Hidden => None,
+        }
+    }
+}
+
+impl From<&str> for Place {
+    fn from(channel: &str) -> Self {
+        Self::Channel(channel.into())
+    }
+}
+
+/// Whether who may read `target` depends on more than its channel: it is a
+/// board or a card, quotes one, is in the calendar, or is a private message or
+/// a moderation event.
+pub(crate) fn has_own_places(target: &NostrEvent) -> bool {
+    !is_reference_kind(target.kind)
+        && (is_kanban_kind(target.kind)
+            || is_projected_calendar_kind(target.kind)
+            || is_protected_read_kind(target.kind)
+            || quoted(target).is_some())
+}
+
+/// The places of a `target` beside its channel, from who may read it for its
+/// board (`readers`) and, when it answers a calendar event, that event's zone and
+/// venue (`answered`). `mode` says whether moderation events are protected. The
+/// same rules as `authorize_event` reads the target by.
+pub(crate) fn own_places(
+    target: &NostrEvent,
+    readers: Option<Readers>,
+    answered: Option<(String, Option<String>)>,
+    mode: AuthMode,
+) -> Vec<Place> {
+    let mut places = match readers {
+        None | Some(Readers::Everyone) => Vec::new(),
+        Some(Readers::AuthorOnly) => vec![Place::Hidden],
+        Some(Readers::Zones(zones)) => zones
+            .into_iter()
+            .map(|zone| {
+                let rule = if is_kanban_kind(target.kind) {
+                    ZoneRule::Post
+                } else {
+                    ZoneRule::Quote
+                };
+                Place::Within(RefZone { zone, rule }.into())
+            })
+            .collect(),
+    };
+    let calendar = |zone: String, venue: Option<String>| {
+        let rule = ZoneRule::Calendar(venue);
+        Place::Within(RefZone { zone, rule }.into())
+    };
+    if target.kind == nostr_bbs_core::KIND_CALENDAR_RSVP {
+        places.push(answered.map_or(Place::Hidden, |(zone, venue)| calendar(zone, venue)));
+    } else if is_projected_calendar_kind(target.kind) {
+        if let Some(zone) = read_zone_tag(target) {
+            places.push(calendar(
+                zone.to_string(),
+                read_venue_tag(target).map(str::to_string),
+            ));
+        }
+    }
+    let protected = Protected::of(target, mode);
+    places.extend(protected.map(|p| Place::Within(Limit::Protected(p))));
+    places
+}
+
 /// What placement reads of a stored event.
 #[derive(Debug, Clone, serde::Deserialize)]
 pub(crate) struct TargetRow {
     /// The wanted id this row answers: its own, or the original it seals.
     pub(crate) original: String,
     pub(crate) id: String,
+    /// Left out for envelopes: an encrypted post is placed by its tags.
+    #[serde(default)]
+    pub(crate) pubkey: String,
     pub(crate) kind: f64,
     pub(crate) tags: String,
 }
 
 impl TargetRow {
-    /// The event as far as placement needs it (no author, text or signature);
+    /// The event as far as placement needs it (no text or signature);
     /// `None` when its tags are not the JSON the relay writes.
     fn into_target(self) -> Option<(String, NostrEvent)> {
         Some((
             self.original,
             NostrEvent {
                 id: self.id,
-                pubkey: String::new(),
+                pubkey: self.pubkey,
                 created_at: 0,
                 kind: self.kind as u64,
                 tags: serde_json::from_str(&self.tags).ok()?,
@@ -99,18 +371,6 @@ pub(crate) struct TargetShape {
     /// The targets of those that are references themselves, whose channels
     /// count too. Empty for a direct target.
     pub(crate) next: Vec<String>,
-}
-
-impl TargetShape {
-    /// This placement for a caller with `hops` left: a target that is placed
-    /// through its own targets is refused to one with none.
-    pub(crate) fn within(self, hops: u8) -> Result<Self, ()> {
-        if self.next.is_empty() || hops > 0 {
-            Ok(self)
-        } else {
-            Err(())
-        }
-    }
 }
 
 /// Read the placement of one target from the events stored for it. `Err` when
@@ -142,22 +402,38 @@ pub(crate) fn target_shape(targets: &[NostrEvent]) -> Result<TargetShape, ()> {
     Ok(shape)
 }
 
-/// The channels an id's readers must be able to read, or why there are none:
+/// The places a target's readers must be able to read, or why there are none:
 /// it cannot be placed, or could not be looked up. The two are never mixed up:
 /// only the second can be tried again.
-pub(crate) type Placement = Result<Vec<String>, TargetLookupError>;
+pub(crate) type Placement = Result<Vec<Place>, TargetLookupError>;
 
-/// What [`resolve_batch`] found for one id.
+/// What [`resolve`] found for one target.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Resolution {
     /// Stored and placed by its own tags: these channels.
     Direct(Vec<String>),
-    /// Nothing (or too much) is stored for it.
+    /// Named by address, or with places of its own, which can change: these.
+    Changing(Vec<Place>),
+    /// Nothing usable is stored for it.
     Missing,
     /// It could not be looked up.
     Unavailable,
-    /// Placed through its own targets, or stored but not placeable.
+    /// Placed through its own targets, or not, for one of them is unknown.
     Settled(Placement),
+}
+
+impl Resolution {
+    /// The answer for a caller with `hops` left: what is placed through its own
+    /// targets is refused to one with none.
+    pub(crate) fn placement(self, hops: u8) -> Placement {
+        match self {
+            Self::Direct(channels) => Ok(channels.into_iter().map(Place::Channel).collect()),
+            Self::Changing(places) => Ok(places),
+            Self::Settled(answer) if hops > 0 => answer,
+            Self::Missing | Self::Settled(_) => Err(TargetLookupError::Missing),
+            Self::Unavailable => Err(TargetLookupError::Unavailable),
+        }
+    }
 }
 
 /// Memos of [`Resolution`]s, by target id.
@@ -165,6 +441,7 @@ pub(crate) struct TargetMemos {
     /// Targets placed by their own tags. Unknown ones are kept apart and for
     /// less time: they may arrive later, or the lookup may work again.
     pub(crate) direct: TtlCache<Vec<String>>,
+    changing: TtlCache<Vec<Place>>,
     unknown: TtlCache<TargetLookupError>,
     settled: TtlCache<Placement>,
 }
@@ -174,6 +451,7 @@ impl TargetMemos {
     pub(crate) fn new(ttl: u64, short: u64) -> Self {
         Self {
             direct: TtlCache::new(ttl),
+            changing: TtlCache::new(short),
             unknown: TtlCache::new(short),
             settled: TtlCache::new(short),
         }
@@ -182,6 +460,7 @@ impl TargetMemos {
     pub(crate) fn remember(&self, id: &str, resolution: Resolution, now: u64) {
         match resolution {
             Resolution::Direct(channels) => self.direct.insert(id, channels, now),
+            Resolution::Changing(places) => self.changing.insert(id, places, now),
             Resolution::Missing => self.unknown.insert(id, TargetLookupError::Missing, now),
             Resolution::Unavailable => {
                 self.unknown.insert(id, TargetLookupError::Unavailable, now);
@@ -195,6 +474,9 @@ impl TargetMemos {
     /// never depends on the budget it was memoised under.
     pub(crate) fn get(&self, id: &str, hops: u8, now: u64) -> Option<Placement> {
         if let Some(hit) = self.direct.get(id, now) {
+            return Some(Ok(hit.into_iter().map(Place::Channel).collect()));
+        }
+        if let Some(hit) = self.changing.get(id, now) {
             return Some(Ok(hit));
         }
         if let Some(why) = self.unknown.get(id, now) {
@@ -207,161 +489,493 @@ impl TargetMemos {
     }
 }
 
-/// The two statements a batch runs, so the same code runs against D1 and
+/// The zone and venue of the calendar event an answer is about.
+pub(crate) type Answered = Option<(String, Option<String>)>;
+
+/// What is stored, as far as placing a target takes.
+#[allow(async_fn_in_trait)]
+pub(crate) trait Stored {
+    /// The stored events `target` names: one, or the envelopes of an encrypted
+    /// post.
+    async fn behind(&self, target: &str) -> Result<Vec<NostrEvent>, TargetLookupError>;
+    /// Who may read `event` for the board it is, is on or quotes.
+    async fn audience(&self, event: &NostrEvent) -> Result<Option<Readers>, ()>;
+    /// The calendar event that `answer` is about.
+    async fn answered(&self, answer: &NostrEvent) -> Result<Answered, ()>;
+    /// Whether moderation events are protected.
+    fn mode(&self) -> AuthMode;
+}
+
+/// A target placed by what is stored for it alone.
+struct Placed {
+    places: Vec<Place>,
+    /// Its own targets, when it is a reference itself.
+    next: Vec<String>,
+    /// Named by address, or with places of its own.
+    changing: bool,
+}
+
+async fn place<S: Stored>(stored: &S, target: &str) -> Result<Placed, TargetLookupError> {
+    let found = stored.behind(target).await?;
+    let shape = target_shape(&found).map_err(|()| TargetLookupError::Missing)?;
+    let mut places: Vec<Place> = shape.channels.into_iter().map(Place::Channel).collect();
+    let mut changing = address_of(target).is_some();
+    for event in found.iter().filter(|event| has_own_places(event)) {
+        changing = true;
+        let unavailable = |()| TargetLookupError::Unavailable;
+        let readers = stored.audience(event).await.map_err(unavailable)?;
+        let answered = if event.kind == nostr_bbs_core::KIND_CALENDAR_RSVP {
+            stored.answered(event).await.map_err(unavailable)?
+        } else {
+            None
+        };
+        let own = own_places(event, readers, answered, stored.mode());
+        merge_places(&mut places, own);
+    }
+    Ok(Placed {
+        places,
+        next: shape.next,
+        changing,
+    })
+}
+
+/// Place `target`, an event id or an address: its channel, the zone of a board,
+/// a card or a calendar event, that of the board it quotes, the people a
+/// protected event is for. A target that is itself a reference (a reaction to a
+/// comment) has the places of ALL its own targets, one hop deep (review finding
+/// 2). Several envelopes that disagree on their channel, or an unknown target at
+/// any depth, leave it unknown. `known` answers a target that is remembered.
+///
+/// Every target is asked for, also after one is unknown, so that a page learns
+/// at once all it must load.
+pub(crate) async fn resolve<S: Stored>(
+    stored: &S,
+    target: &str,
+    known: &dyn Fn(&str) -> Option<Placement>,
+) -> Resolution {
+    let Placed {
+        mut places,
+        next,
+        changing,
+    } = match place(stored, target).await {
+        Ok(placed) => placed,
+        Err(TargetLookupError::Missing) => return Resolution::Missing,
+        Err(TargetLookupError::Unavailable) => return Resolution::Unavailable,
+    };
+    if next.is_empty() {
+        return if changing {
+            Resolution::Changing(places)
+        } else {
+            Resolution::Direct(places.into_iter().filter_map(Place::into_channel).collect())
+        };
+    }
+    let (mut unknown, mut failed) = (false, false);
+    for id in &next {
+        let hop = match known(id) {
+            Some(answer) => answer,
+            None => match place(stored, id).await {
+                Ok(placed) if placed.next.is_empty() => Ok(placed.places),
+                Ok(_) => Err(TargetLookupError::Missing),
+                Err(why) => Err(why),
+            },
+        };
+        match hop {
+            Ok(more) => merge_places(&mut places, more),
+            Err(TargetLookupError::Missing) => unknown = true,
+            Err(TargetLookupError::Unavailable) => failed = true,
+        }
+    }
+    if failed {
+        Resolution::Unavailable
+    } else if unknown {
+        Resolution::Settled(Err(TargetLookupError::Missing))
+    } else {
+        Resolution::Settled(Ok(places))
+    }
+}
+
+/// Add to `places` those of `more` it does not hold.
+pub(crate) fn merge_places(places: &mut Vec<Place>, more: Vec<Place>) {
+    for place in more {
+        if !places.contains(&place) {
+            places.push(place);
+        }
+    }
+}
+
+/// Runs the statements a page needs, so the same code runs against D1 and
 /// against SQLite in tests.
 #[allow(async_fn_in_trait)]
 pub(crate) trait ReferenceDb {
-    /// [`TARGETS_BY_IDS_SQL`].
-    async fn by_ids(&self, ids: &[String]) -> Result<Vec<TargetRow>, ()>;
-    /// [`SEALED_TARGETS_SQL`].
-    async fn sealed(&self, originals: &[String]) -> Result<Vec<TargetRow>, ()>;
+    /// The rows of `sql` for `list`, a JSON array, as its `?1`. For
+    /// [`SEALED_TARGETS_SQL`] the other two are filled in.
+    async fn rows<T: serde::de::DeserializeOwned>(
+        &self,
+        sql: &'static str,
+        list: &str,
+    ) -> Result<Vec<T>, ()>;
 }
 
-/// Load what is stored for each id. An id left out of the map could not be
-/// looked up; one with no events is not stored.
-async fn load<D: ReferenceDb>(db: &D, ids: &[String]) -> HashMap<String, Vec<NostrEvent>> {
-    let mut found: HashMap<String, Vec<NostrEvent>> = HashMap::new();
-    for chunk in ids.chunks(BATCH_IDS) {
-        let Ok(rows) = db.by_ids(chunk).await else {
-            continue;
-        };
-        for (id, event) in rows.into_iter().filter_map(TargetRow::into_target) {
-            found.entry(id).or_default().push(event);
-        }
-        let rest: Vec<String> = chunk
-            .iter()
-            .filter(|id| !found.contains_key(*id))
-            .cloned()
-            .collect();
-        if rest.is_empty() {
-            continue;
-        }
-        let Ok(rows) = db.sealed(&rest).await else {
-            continue;
-        };
-        for id in rest {
-            found.insert(id, Vec::new());
-        }
-        for (original, envelope) in rows.into_iter().filter_map(TargetRow::into_target) {
-            if let Some(list) = found.get_mut(&original) {
-                list.push(envelope);
+/// `keys` as JSON arrays of a size a statement takes.
+fn batches<K: serde::Serialize>(keys: Vec<K>) -> Vec<(Vec<K>, String)> {
+    let mut out: Vec<(Vec<K>, String)> = Vec::new();
+    for key in keys {
+        // Text and numbers always serialise.
+        let json = serde_json::to_string(&key).unwrap_or_default();
+        match out.last_mut() {
+            Some((batch, list))
+                if batch.len() < BATCH_IDS && list.len() + json.len() < BATCH_BYTES =>
+            {
+                list.push(',');
+                list.push_str(&json);
+                batch.push(key);
             }
-        }
-        for list in found.values_mut() {
-            if list.len() > MAX_REFERENCE_TARGETS {
-                list.clear();
-            }
+            _ => out.push((vec![key], format!("[{json}"))),
         }
     }
-    found
-}
-
-/// Resolve every id in `wanted`, following one hop as the per-event path does
-/// with a hop budget of one. `known` answers an id the caller has memoised.
-/// An id whose lookup failed is left out: the caller's per-event path then
-/// decides it as it always did.
-pub(crate) async fn resolve_batch<D: ReferenceDb>(
-    db: &D,
-    wanted: &[String],
-    known: &dyn Fn(&str) -> Option<Placement>,
-) -> Vec<(String, Resolution)> {
-    let first = load(db, wanted).await;
-    let shapes: HashMap<&String, Result<TargetShape, ()>> = first
-        .iter()
-        .filter(|(_, events)| !events.is_empty())
-        .map(|(id, events)| (id, target_shape(events)))
-        .collect();
-    let mut onward: Vec<String> = Vec::new();
-    for shape in shapes.values().flatten() {
-        for id in &shape.next {
-            if !first.contains_key(id) && known(id).is_none() && !onward.contains(id) {
-                onward.push(id.clone());
-            }
-        }
-    }
-    let second = if onward.is_empty() {
-        HashMap::new()
-    } else {
-        load(db, &onward).await
-    };
-
-    // The end of the hop budget: a stored, direct target or a refusal.
-    // `None`: its lookup failed.
-    let last_hop = |id: &String| -> Option<Placement> {
-        if let Some(events) = first.get(id).or_else(|| second.get(id)) {
-            return Some(match target_shape(events) {
-                Ok(s) if s.next.is_empty() && !events.is_empty() => Ok(s.channels),
-                _ => Err(TargetLookupError::Missing),
-            });
-        }
-        known(id).filter(|answer| *answer != Err(TargetLookupError::Unavailable))
-    };
-
-    let mut out: Vec<(String, Resolution)> = Vec::new();
-    for id in first.keys().chain(second.keys()) {
-        let events = first.get(id).or_else(|| second.get(id));
-        if events.is_some_and(Vec::is_empty) {
-            out.push((id.clone(), Resolution::Missing));
-            continue;
-        }
-        let Some(shape) = shapes.get(id) else {
-            // A second-hop id: only a direct answer is worth keeping.
-            if let Some(Ok(s)) = events.map(|e| target_shape(e)) {
-                if s.next.is_empty() {
-                    out.push((id.clone(), Resolution::Direct(s.channels)));
-                }
-            }
-            continue;
-        };
-        let resolution = match shape {
-            Err(()) => Resolution::Settled(Err(TargetLookupError::Missing)),
-            Ok(s) if s.next.is_empty() => Resolution::Direct(s.channels.clone()),
-            Ok(s) => {
-                let Some(hops) = s.next.iter().map(last_hop).collect::<Option<Vec<_>>>() else {
-                    continue;
-                };
-                let mut channels = s.channels.clone();
-                let mut placed = Ok(());
-                for hop in hops {
-                    match hop {
-                        Ok(cs) => {
-                            for c in cs {
-                                if !channels.contains(&c) {
-                                    channels.push(c);
-                                }
-                            }
-                        }
-                        Err(why) => placed = Err(why),
-                    }
-                }
-                Resolution::Settled(placed.map(|()| channels))
-            }
-        };
-        out.push((id.clone(), resolution));
+    for (_, list) in &mut out {
+        list.push(']');
     }
     out
 }
 
-/// The distinct ids the reference-kind events among `events` need resolved,
-/// leaving out those `known` answers and events the gate refuses unlooked-up.
-pub(crate) fn wanted_targets(
+/// Ask `db` twice at most, while there are lookups `left`.
+async fn ask<D: ReferenceDb, T: serde::de::DeserializeOwned>(
+    db: &D,
+    sql: &'static str,
+    list: &str,
+    left: &mut usize,
+) -> Result<Vec<T>, ()> {
+    for _ in 0..2 {
+        if *left == 0 {
+            break;
+        }
+        *left -= 1;
+        if let Ok(rows) = db.rows(sql, list).await {
+            return Ok(rows);
+        }
+    }
+    Err(())
+}
+
+/// What one kind of lookup has loaded for a page, and what it was asked for and
+/// has not. `Err`: could not be looked up.
+struct Shelved<K> {
+    loaded: HashMap<K, Result<Vec<NostrEvent>, ()>>,
+    asked: RefCell<BTreeSet<K>>,
+    /// Asked for something not loaded since this was last taken.
+    missed: Cell<bool>,
+}
+
+impl<K> Default for Shelved<K> {
+    fn default() -> Self {
+        Self {
+            loaded: HashMap::new(),
+            asked: RefCell::default(),
+            missed: Cell::new(false),
+        }
+    }
+}
+
+impl<K: Ord + Hash + Clone + serde::Serialize> Shelved<K> {
+    /// What is stored for `key`. Not loaded yet: `Err`, and it will be.
+    fn get(&self, key: K) -> Result<Vec<NostrEvent>, ()> {
+        if let Some(found) = self.loaded.get(&key) {
+            return found.clone();
+        }
+        self.missed.set(true);
+        self.asked.borrow_mut().insert(key);
+        Err(())
+    }
+
+    /// Load what was asked for. `original` is what a row says it answers.
+    async fn load<D: ReferenceDb>(
+        &mut self,
+        db: &D,
+        sql: &'static str,
+        left: &mut usize,
+        original: impl Fn(usize, &K) -> String,
+    ) {
+        let asked = std::mem::take(self.asked.get_mut());
+        for (keys, list) in batches(asked.into_iter().collect()) {
+            let rows = ask::<D, TargetRow>(db, sql, &list, left).await;
+            let mut found = rows.map(|rows| {
+                let mut found: HashMap<String, Vec<NostrEvent>> = HashMap::new();
+                for (of, event) in rows.into_iter().filter_map(TargetRow::into_target) {
+                    found.entry(of).or_default().push(event);
+                }
+                found
+            });
+            for (at, key) in keys.into_iter().enumerate() {
+                let events = match &mut found {
+                    Ok(found) => Ok(found.remove(&original(at, &key)).unwrap_or_default()),
+                    Err(()) => Err(()),
+                };
+                self.loaded.insert(key, events);
+            }
+        }
+    }
+}
+
+/// What a page has loaded of the relay's events. Whoever asks it for something
+/// it has not loaded gets a failed lookup, and asks again after
+/// [`Self::load`].
+struct Shelf {
+    ids: Shelved<String>,
+    /// The envelopes of encrypted originals.
+    envelopes: Shelved<String>,
+    /// By kind, author and `d`.
+    addresses: Shelved<(u64, String, String)>,
+    /// By kind and author.
+    lists: Shelved<(u64, String)>,
+    boards: TtlCache<StoredBoard>,
+    mode: AuthMode,
+}
+
+impl Shelf {
+    fn new(mode: AuthMode) -> Self {
+        Self {
+            ids: Shelved::default(),
+            envelopes: Shelved::default(),
+            addresses: Shelved::default(),
+            lists: Shelved::default(),
+            boards: TtlCache::new(1),
+            mode,
+        }
+    }
+
+    /// Whether anything was missing since this was last asked.
+    fn missed(&self) -> bool {
+        [
+            &self.ids.missed,
+            &self.envelopes.missed,
+            &self.addresses.missed,
+            &self.lists.missed,
+        ]
+        .map(Cell::take)
+        .contains(&true)
+    }
+
+    async fn load<D: ReferenceDb>(&mut self, db: &D, left: &mut usize) {
+        let itself = |_: usize, id: &String| id.clone();
+        self.ids.load(db, TARGETS_BY_IDS_SQL, left, itself).await;
+        self.envelopes
+            .load(db, SEALED_TARGETS_SQL, left, itself)
+            .await;
+        self.addresses
+            .load(db, TARGETS_BY_ADDRESS_SQL, left, |at, _| at.to_string())
+            .await;
+        self.lists
+            .load(db, TARGETS_BY_AUTHOR_SQL, left, |at, _| at.to_string())
+            .await;
+    }
+
+    fn at(&self, kind: u64, pubkey: &str, d: &str) -> Result<Option<NostrEvent>, ()> {
+        let found = self.addresses.get((kind, pubkey.into(), d.into()))?;
+        Ok(found.into_iter().next())
+    }
+}
+
+impl KanbanStore for Shelf {
+    async fn board(&self, pubkey: &str, d: &str) -> Result<Option<NostrEvent>, ()> {
+        self.at(nostr_bbs_core::KIND_KANBAN_BOARD, pubkey, d)
+    }
+
+    async fn card(&self, pubkey: &str, d: &str) -> Result<Option<NostrEvent>, ()> {
+        self.at(nostr_bbs_core::KIND_KANBAN_CARD, pubkey, d)
+    }
+
+    async fn request(&self, id: &str) -> Result<Option<NostrEvent>, ()> {
+        let found = self.ids.get(id.into())?;
+        Ok(found
+            .into_iter()
+            .find(|e| e.kind == nostr_bbs_core::governance::KIND_ACTION_REQUEST))
+    }
+}
+
+impl Stored for Shelf {
+    async fn behind(&self, target: &str) -> Result<Vec<NostrEvent>, TargetLookupError> {
+        let unavailable = |()| TargetLookupError::Unavailable;
+        let found = if let Some(at) = address_of(target) {
+            let (_, by_d) = address_lookup(&at).ok_or(TargetLookupError::Missing)?;
+            let author = at.pubkey.to_string();
+            if by_d {
+                self.addresses.get((at.kind, author, at.d.into()))
+            } else {
+                self.lists.get((at.kind, author))
+            }
+        } else {
+            match self.ids.get(target.into()) {
+                Ok(found) if found.is_empty() => self.envelopes.get(target.into()),
+                found => found,
+            }
+        }
+        .map_err(unavailable)?;
+        if found.is_empty() || found.len() > MAX_REFERENCE_TARGETS {
+            return Err(TargetLookupError::Missing);
+        }
+        Ok(found)
+    }
+
+    async fn audience(&self, event: &NostrEvent) -> Result<Option<Readers>, ()> {
+        audience_from(self, &self.boards, event).await
+    }
+
+    async fn answered(&self, answer: &NostrEvent) -> Result<Answered, ()> {
+        let Some(date) = super::filter::tag_value(answer, "e") else {
+            return Ok(None);
+        };
+        let found = self.ids.get(date)?;
+        Ok(found.first().and_then(|date| zone_and_venue(&date.tags)))
+    }
+
+    fn mode(&self) -> AuthMode {
+        self.mode
+    }
+}
+
+/// The zone and venue a calendar event's `tags` name; `None` without a zone.
+pub(crate) fn zone_and_venue(tags: &[Vec<String>]) -> Answered {
+    let value = |name: &str| {
+        let tag = tags.iter().find(|t| t.len() >= 2 && t[0] == name)?;
+        Some(tag[1].clone())
+    };
+    Some((
+        value(nostr_bbs_core::ZONE_TAG)?,
+        value(nostr_bbs_core::VENUE_TAG),
+    ))
+}
+
+/// The zone a channel has a row for.
+#[derive(serde::Deserialize)]
+struct ChannelZone {
+    channel: String,
+    zone: String,
+}
+
+/// Where everything the reactions, comments and reports of one answer name is.
+/// What it does not hold could not be looked up.
+#[derive(Default)]
+pub(crate) struct ReferencePage {
+    places: HashMap<String, Placement>,
+    /// `None`: a channel in no zone.
+    zones: HashMap<String, Option<String>>,
+}
+
+impl ReferencePage {
+    /// Where the targets of `event`, one of the answer's, are together.
+    pub(crate) async fn scope(&self, event: &NostrEvent, cfg: &ZoneConfig) -> RefScope {
+        let unavailable = || Err(TargetLookupError::Unavailable);
+        scope_of_targets(
+            &reference_targets(event),
+            async |target: &str| {
+                let placed = self.places.get(target).cloned();
+                placed.unwrap_or_else(unavailable)
+            },
+            async |channel: &str| {
+                let zone = self.zones.get(channel).cloned();
+                let looked_up = || async { zone.ok_or(trust::ZoneLookupError) };
+                trust::resolve_channel_zone(cfg, channel, looked_up).await
+            },
+        )
+        .await
+    }
+}
+
+/// What [`load_page`] is told without a lookup.
+pub(crate) struct Remembered<'a> {
+    /// The placement of a target, for a caller with so many hops left.
+    pub(crate) target: &'a dyn Fn(&str, u8) -> Option<Placement>,
+    /// The zone of a channel.
+    pub(crate) zone: &'a dyn Fn(&str) -> Option<Option<String>>,
+}
+
+/// Place everything the reference-kind events among `events` name, and what of
+/// that is worth remembering: resolved targets, and zones looked up.
+pub(crate) async fn load_page<D: ReferenceDb>(
+    db: &D,
+    mode: AuthMode,
     events: &[NostrEvent],
-    known: &dyn Fn(&str) -> Option<Placement>,
-) -> Vec<String> {
-    let mut seen = std::collections::HashSet::new();
-    let mut out = Vec::new();
+    remembered: Remembered<'_>,
+) -> (
+    ReferencePage,
+    Vec<(String, Resolution)>,
+    Vec<(String, Option<String>)>,
+) {
+    let mut page = ReferencePage::default();
+    let mut resolved = Vec::new();
+    let mut waiting: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
     for event in events.iter().filter(|e| is_reference_kind(e.kind)) {
         let targets = reference_targets(event);
         if targets.len() > MAX_REFERENCE_TARGETS {
             continue;
         }
-        for id in targets {
-            if seen.insert(id.clone()) && known(&id).is_none() {
-                out.push(id);
+        for target in targets {
+            if !seen.insert(target.clone()) {
+                continue;
+            }
+            match (remembered.target)(&target, 1) {
+                Some(answer) => {
+                    page.places.insert(target, answer);
+                }
+                None => waiting.push(target),
             }
         }
     }
-    out
+
+    // Each step loads what the last one found missing. A target leads to a
+    // bounded number of further lookups, and a failed one is not asked again.
+    let mut left = MAX_PAGE_LOOKUPS - ZONE_LOOKUPS;
+    let mut shelf = Shelf::new(mode);
+    let known = |target: &str| (remembered.target)(target, 0);
+    while !waiting.is_empty() {
+        let mut still = Vec::new();
+        for target in waiting {
+            let resolution = resolve(&shelf, &target, &known).await;
+            if shelf.missed() {
+                still.push(target);
+                continue;
+            }
+            if resolution != Resolution::Unavailable {
+                resolved.push((target.clone(), resolution.clone()));
+            }
+            page.places.insert(target, resolution.placement(1));
+        }
+        waiting = still;
+        if !waiting.is_empty() {
+            shelf.load(db, &mut left).await;
+        }
+    }
+
+    let mut channels: BTreeSet<&String> = BTreeSet::new();
+    for place in page.places.values().flatten().flatten() {
+        if let Place::Channel(channel) = place {
+            match (remembered.zone)(channel) {
+                Some(zone) => {
+                    page.zones.insert(channel.clone(), zone);
+                }
+                None => {
+                    channels.insert(channel);
+                }
+            }
+        }
+    }
+    let mut zones = Vec::new();
+    left += ZONE_LOOKUPS;
+    for (channels, list) in batches(channels.into_iter().cloned().collect()) {
+        let Ok(rows) = ask::<D, ChannelZone>(db, CHANNEL_ZONES_SQL, &list, &mut left).await else {
+            continue;
+        };
+        let mut found: HashMap<String, String> =
+            rows.into_iter().map(|r| (r.channel, r.zone)).collect();
+        for channel in channels {
+            let zone = found.remove(&channel);
+            zones.push((channel.clone(), zone.clone()));
+            page.zones.insert(channel, zone);
+        }
+    }
+    (page, resolved, zones)
 }
 
 /// [`ReferenceDb`] over the relay's D1.
@@ -370,11 +984,20 @@ struct D1Reference {
     trusted: String,
 }
 
-impl D1Reference {
-    async fn rows(&self, sql: &str, binds: &[JsValue]) -> Result<Vec<TargetRow>, ()> {
+impl ReferenceDb for D1Reference {
+    async fn rows<T: serde::de::DeserializeOwned>(
+        &self,
+        sql: &'static str,
+        list: &str,
+    ) -> Result<Vec<T>, ()> {
+        let mut binds = vec![JsValue::from_str(list)];
+        if sql == SEALED_TARGETS_SQL {
+            binds.push(JsValue::from_str(&self.trusted));
+            binds.push(JsValue::from_f64((MAX_REFERENCE_TARGETS + 1) as f64));
+        }
         self.db
             .prepare(sql)
-            .bind(binds)
+            .bind(&binds)
             .map_err(|_| ())?
             .all()
             .await
@@ -384,42 +1007,16 @@ impl D1Reference {
     }
 }
 
-impl ReferenceDb for D1Reference {
-    async fn by_ids(&self, ids: &[String]) -> Result<Vec<TargetRow>, ()> {
-        let ids = serde_json::to_string(ids).map_err(|_| ())?;
-        self.rows(TARGETS_BY_IDS_SQL, &[JsValue::from_str(&ids)])
-            .await
-    }
-
-    async fn sealed(&self, originals: &[String]) -> Result<Vec<TargetRow>, ()> {
-        let ids = serde_json::to_string(originals).map_err(|_| ())?;
-        self.rows(
-            SEALED_TARGETS_SQL,
-            &[
-                JsValue::from_str(&ids),
-                JsValue::from_str(&self.trusted),
-                JsValue::from_f64((MAX_REFERENCE_TARGETS + 1) as f64),
-            ],
-        )
-        .await
-    }
-}
-
 impl NostrRelayDO {
-    /// Resolve the targets of every reaction, comment and report in an answer
-    /// together, into the memos [`Self::reference_target_channels`] reads. A
-    /// failed statement memoises nothing.
-    pub(crate) async fn prefetch_reference_targets(&self, events: &[NostrEvent]) {
-        let now = auth::js_now_secs();
-        let known = |id: &str| self.ref_memos.get(id, 1, now);
-        let wanted = wanted_targets(events, &known);
-        // One target costs the per-event path no more than a batch would.
-        if wanted.len() < 2 {
-            return;
+    /// [`load_page`] for an answer, through the relay's memos.
+    pub(crate) async fn reference_page(
+        &self,
+        events: &[NostrEvent],
+        cfg: &ZoneConfig,
+    ) -> ReferencePage {
+        if !events.iter().any(|e| is_reference_kind(e.kind)) {
+            return ReferencePage::default();
         }
-        let Ok(db) = self.env.d1("DB") else {
-            return;
-        };
         let trusted = parse_trusted_sealers(
             &self
                 .env
@@ -427,14 +1024,28 @@ impl NostrRelayDO {
                 .map(|v| v.to_string())
                 .unwrap_or_default(),
         );
-        let Ok(trusted) = serde_json::to_string(&trusted) else {
-            return;
+        let (Ok(db), Ok(trusted)) = (self.env.d1("DB"), serde_json::to_string(&trusted)) else {
+            return ReferencePage::default();
         };
-        let direct = |id: &str| self.ref_memos.get(id, 0, now);
-        for (id, resolution) in resolve_batch(&D1Reference { db, trusted }, &wanted, &direct).await
-        {
-            self.ref_memos.remember(&id, resolution, now);
+        let now = auth::js_now_secs();
+        let remembered = Remembered {
+            target: &|target, hops| self.ref_memos.get(target, hops, now),
+            // A pin is read from the configuration, whatever is said here.
+            zone: &|channel| match cfg.pinned_zone(channel) {
+                ChannelPin::Unpinned => self.remembered_channel_zone(channel, now),
+                _ => Some(None),
+            },
+        };
+        let db = D1Reference { db, trusted };
+        let (page, resolved, zones) = load_page(&db, self.auth_mode(), events, remembered).await;
+        let now = auth::js_now_secs();
+        for (target, resolution) in resolved {
+            self.ref_memos.remember(&target, resolution, now);
         }
+        for (channel, zone) in zones {
+            self.remember_channel_zone(&channel, zone.as_deref(), now);
+        }
+        page
     }
 }
 
