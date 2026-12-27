@@ -60,8 +60,8 @@ pub(crate) use kanban_gate::{KANBAN_MOVE_APPROVALS_CREATE_SQL, KANBAN_MOVE_APPRO
 pub(crate) mod mod_cache;
 #[cfg(test)]
 mod nip17_adoption_tests;
-pub(crate) mod nip42;
-pub(crate) mod nip_handlers;
+mod nip42;
+mod nip_handlers;
 #[cfg(test)]
 mod panel_action_tests;
 mod panel_binding;
@@ -73,7 +73,7 @@ mod push_fanout;
 mod read_cache;
 pub(crate) mod receipts;
 pub(crate) mod reference_lookup;
-pub(crate) mod sanctions;
+mod sanctions;
 mod section_stats;
 mod session;
 mod single_flight;
@@ -213,7 +213,7 @@ pub struct NostrRelayDO {
     /// ADR-2018: 60s-TTL memo of pubkey → (cohorts, whitelist is_admin).
     pub(crate) cohort_cache: TtlCache<(Vec<String>, bool)>,
     /// ADR-2018: 60s-TTL memo of device pubkey → owner (None = not a device key).
-    pub(crate) device_owner_cache: TtlCache<Option<String>>,
+    pub(crate) device_link_cache: TtlCache<Option<crate::trust::DeviceLink>>,
     /// Phase 2: 60s memo of recipient key → `(owner, revoked)` (None = unregistered).
     pub(crate) recipient_row_cache: TtlCache<Option<(String, bool)>>,
     /// Phase 2: 60s memo of owner → unrevoked inbox keys. Never filled at AUTH:
@@ -270,7 +270,7 @@ impl DurableObject for NostrRelayDO {
             count_inflight: RefCell::new(std::collections::HashSet::new()),
             count_full_running: std::cell::Cell::new(0),
             cohort_cache: TtlCache::new(LOOKUP_TTL_SECS),
-            device_owner_cache: TtlCache::new(LOOKUP_TTL_SECS),
+            device_link_cache: TtlCache::new(LOOKUP_TTL_SECS),
             recipient_row_cache: TtlCache::new(LOOKUP_TTL_SECS),
             recipient_keys_cache: TtlCache::new(LOOKUP_TTL_SECS),
             epoch_zone_cache: TtlCache::new(LOOKUP_TTL_SECS),

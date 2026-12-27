@@ -148,3 +148,9 @@ The workers' other on/off variables are read by one shared parser (`nostr_bbs_co
 
 A value that is neither exactly `"true"` nor a recognised off-spelling counts as off and logs `unclear_setting`, by name
 only.
+
+## Amendment 2026-12-27 — A device key answers for its owner after it is revoked
+
+`DEVICE_KEYS_ENABLED` decides whether a device key acts for its owner. Whose key it is outlasts that. A revoked key acts for
+nobody and still answers for its owner's sanctions, and an admin's standing is judged by the link in either position of the
+switch. A key that is or was registered as a device key is not made an admin (ADR-2014, note of the same day).

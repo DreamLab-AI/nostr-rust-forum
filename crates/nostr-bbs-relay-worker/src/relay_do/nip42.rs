@@ -330,8 +330,7 @@ pub fn protected_read_blocked(
 /// The NIP-01 `OK` reason when the allowlist could not be read (the write is
 /// refused, fail closed): a machine-readable `error:` prefix and wording that
 /// tells the member to retry, never that they are not allowed.
-pub const LOOKUP_FAILED_REASON: &str =
-    "error: the relay is busy and could not check membership; try again";
+pub use nostr_bbs_core::admin_standing::LOOKUP_FAILED_REASON;
 
 /// The NIP-01 `OK` reason for an allowlist (authorisation) denial.
 ///

@@ -3620,6 +3620,7 @@ dependencies = [
  "js-sys",
  "nostr-bbs-core",
  "rusqlite",
+ "serde",
  "sha2 0.10.9",
  "solid-pod-rs",
  "wasm-bindgen",

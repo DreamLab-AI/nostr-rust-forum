@@ -114,6 +114,8 @@ first, in the gift-wrap branch only (`crates/nostr-bbs-relay-worker/src/ingress.
 `crates/nostr-bbs-config/src/ingress.rs`). A missing or malformed binding fails closed to the
 whitelist rule above, and declaring a recipient grants it no cohort, admin right or zone key.
 
+A device key answers for its owner's sanctions after it is revoked too (ADR-2004, amendment of 27 December 2026).
+
 A sanction holds for gift wraps too (ADR-2055). The relay judges the key that signed the wrap, its owner when it is a device
 key, and whoever is signed in on the connection, with their owner
 (`crates/nostr-bbs-relay-worker/src/relay_do/sanctions.rs`, `refusal`). A one-time author has no sanction, so for an

@@ -50,6 +50,14 @@ fn valid_pubkey(s: &str) -> bool {
 /// build stored in upper case is the same person. Each binds the key in lower
 /// case.
 const DELETE_MEMBER_SQL: &str = "DELETE FROM whitelist WHERE lower(pubkey) = ?1";
+/// Before a member's row goes, and their suspension and silence with it: the
+/// member's device keys that are members themselves take both over.
+const KEEP_SANCTION_ON_DEVICES_SQL: &str = "UPDATE whitelist SET \
+     suspended_until = NULLIF(MAX(COALESCE(suspended_until, 0), \
+       (SELECT COALESCE(MAX(o.suspended_until), 0) FROM whitelist o WHERE lower(o.pubkey) = ?1)), 0), \
+     silenced = MAX(silenced, \
+       (SELECT COALESCE(MAX(o.silenced), 0) FROM whitelist o WHERE lower(o.pubkey) = ?1)) \
+     WHERE pubkey IN (SELECT device_pubkey FROM device_keys WHERE lower(owner_pubkey) = ?1)";
 const DELETE_ALIASES_SQL: &str =
     "DELETE FROM pubkey_aliases WHERE lower(old_pubkey) = ?1 OR lower(new_pubkey) = ?1";
 pub(crate) const SET_SUSPENDED_SQL: &str =
@@ -351,8 +359,24 @@ pub async fn handle_delete_user(mut req: Request, env: &Env) -> Result<Response>
         None
     };
 
-    // Remove the whitelist row (revokes all relay access).
-    let removed = changed(&db, DELETE_MEMBER_SQL, &[js_str(&target)]).await?;
+    // Remove the whitelist row (revokes all relay access). A sanction on it stays
+    // with the member's device keys, in the same transaction.
+    let mut statements = Vec::new();
+    match crate::trust::has_device_keys(env).await {
+        Ok(true) => statements.push(KEEP_SANCTION_ON_DEVICES_SQL),
+        Ok(false) => {}
+        Err(crate::trust::LookupFailed) => {
+            let reason = nostr_bbs_core::admin_standing::LOOKUP_FAILED_REASON;
+            return json_response(env, &json!({ "error": reason }), 503);
+        }
+    }
+    statements.push(DELETE_MEMBER_SQL);
+    let bound = statements
+        .into_iter()
+        .map(|sql| db.prepare(sql).bind(&[js_str(&target)]))
+        .collect::<Result<Vec<_>>>()?;
+    let removed = db.batch(bound).await?;
+    let removed = removed.last().map_or(0, crate::zone_rotation::changes_of);
 
     // ADR-2040: record the departure after the removal has succeeded, as its
     // own write. Failure is logged inside and never undoes the removal.
@@ -1194,6 +1218,47 @@ mod tests {
         )
         .unwrap();
         assert_eq!(notes(&low), Some(Some("mine".into())));
+    }
+
+    /// Deleting a sanctioned member frees none of their device keys, and changes
+    /// nobody else.
+    #[test]
+    fn a_deleted_members_sanction_stays_with_their_device_keys() {
+        let up = "AB".repeat(32);
+        let low = up.to_lowercase();
+        for (until, silenced) in [(Some(900), 0), (None, 1), (Some(900), 1), (None, 0)] {
+            let c = rusqlite::Connection::open_in_memory().unwrap();
+            c.execute_batch(nostr_bbs_core::whitelist_sql::WHITELIST_CREATE_SQL)
+                .unwrap();
+            c.execute_batch(&format!(
+                "CREATE TABLE device_keys (device_pubkey TEXT, owner_pubkey TEXT, revoked INTEGER); \
+                 INSERT INTO device_keys VALUES ('d', '{low}', 0), ('lost', '{up}', 1), \
+                   ('longer', '{low}', 0), ('theirs', 'other', 0); \
+                 INSERT INTO whitelist (pubkey, cohorts, added_at, suspended_until, silenced) \
+                 VALUES ('d', '[]', 1, NULL, 0), ('lost', '[]', 1, NULL, 0), \
+                   ('longer', '[]', 1, 1000, 1), ('theirs', '[]', 1, NULL, 0), \
+                   ('other', '[]', 1, NULL, 0);"
+            ))
+            .unwrap();
+            c.execute(
+                "INSERT INTO whitelist (pubkey, cohorts, added_at, suspended_until, silenced) \
+                 VALUES (?1, '[]', 1, ?2, ?3)",
+                (&low, until, silenced),
+            )
+            .unwrap();
+            c.execute(KEEP_SANCTION_ON_DEVICES_SQL, [&low]).unwrap();
+            assert_eq!(c.execute(DELETE_MEMBER_SQL, [&low]).unwrap(), 1);
+            let state = |key: &str| -> (Option<i64>, i64) {
+                let sql = "SELECT suspended_until, silenced FROM whitelist WHERE pubkey = ?1";
+                c.query_row(sql, [key], |row| Ok((row.get(0)?, row.get(1)?)))
+                    .unwrap()
+            };
+            assert_eq!(state("d"), (until, silenced));
+            assert_eq!(state("lost"), (until, silenced));
+            assert_eq!(state("longer"), (Some(1000), 1));
+            assert_eq!(state("theirs"), (None, 0));
+            assert_eq!(state("other"), (None, 0));
+        }
     }
 
     #[test]

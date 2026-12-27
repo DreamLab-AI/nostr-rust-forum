@@ -1,10 +1,15 @@
-//! Which admins' requests are refused, and that every admin route asks.
+//! Which admins' requests are refused.
 
 use super::*;
-use crate::relay_do::governance_harness::block_on;
 
-const SUSPENDED: &str = "blocked: account suspended";
-const SILENCED: &str = "blocked: account silenced (read-only)";
+/// Run a future that never waits: the relay below answers at once.
+fn block_on<F: Future>(future: F) -> F::Output {
+    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+    match std::pin::pin!(future).poll(&mut context) {
+        std::task::Poll::Ready(value) => value,
+        std::task::Poll::Pending => panic!("waited"),
+    }
+}
 
 /// A relay with these admins, sanctions and device keys (`(device, owner)`), on
 /// which the lookups of `failing` fail.
@@ -46,7 +51,7 @@ impl Admins for Relay {
 }
 
 fn asked(relay: &Relay, admin: &str, lifts: Option<&str>) -> Option<&'static str> {
-    block_on(refusal(relay, admin, lifts))
+    block_on(admin_refusal(relay, admin, lifts))
 }
 
 /// Two admins, `a` in the state named.
@@ -186,85 +191,18 @@ fn a_failed_lookup_refuses() {
     assert_eq!(asked(&three, "a", Some("a")), Some(why));
 }
 
-/// The admins counted are those flagged on the table the relay makes.
+/// A device key is not made an admin, nor is a key that may be one.
 #[test]
-fn the_flagged_admins_are_listed() {
-    let db = rusqlite::Connection::open_in_memory().unwrap();
-    db.execute_batch(nostr_bbs_core::whitelist_sql::WHITELIST_CREATE_SQL)
-        .unwrap();
-    db.execute_batch(
-        "INSERT INTO whitelist (pubkey, cohorts, added_at, is_admin) \
-         VALUES ('a', '[]', 1, 1), ('b', '[]', 1, 0)",
-    )
-    .unwrap();
-    let mut found = db.prepare(ADMINS_SQL).unwrap();
-    let found = found.query_map([], |row| row.get::<_, String>(0)).unwrap();
-    assert_eq!(found.map(Result::unwrap).collect::<Vec<_>>(), ["a"]);
-}
-
-/// Every admin check of a request that writes asks for the standing: the check
-/// that does not is made with `GET` only, in every file of this crate.
-#[test]
-fn every_admin_write_asks() {
-    fn sources(dir: &std::path::Path, found: &mut Vec<std::path::PathBuf>) {
-        for entry in std::fs::read_dir(dir).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                sources(&path, found);
-            } else if path.extension().is_some_and(|e| e == "rs") {
-                found.push(path);
-            }
-        }
-    }
-    let mut files = Vec::new();
-    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    sources(&src, &mut files);
-
-    let (any, active) = (
-        "auth::require_nip98_admin(",
-        "auth::require_nip98_active_admin",
-    );
-    let (mut reads, mut writes) = (0, 0);
-    for file in files {
-        let name = file.file_name().unwrap().to_string_lossy().into_owned();
-        if name == "admin_standing_tests.rs" {
-            continue;
-        }
-        let text = std::fs::read_to_string(&file).unwrap();
-        let call = |rest: &str| -> String {
-            let end = rest.find(")\n").unwrap_or(rest.len());
-            rest[..end].to_string()
-        };
-        for rest in text.split(any).skip(1) {
-            assert!(call(rest).contains("\"GET\""), "{name}: {}", call(rest));
-            reads += 1;
-        }
-        writes += text.matches(active).count();
-        // An admin check made without either is one of an event or a socket.
-        if text.contains("auth::is_admin(") {
-            assert_eq!(name, "topic_groups.rs");
-        }
-    }
-    // 14 routes, and one for the five of the zone rotation.
-    assert!(reads > 5);
-    assert_eq!(writes, 15);
-}
-
-/// Only the two routes that lift a state say whose they lift.
-#[test]
-fn only_a_lift_can_be_the_exception() {
-    let src = include_str!("user_admin.rs");
-    for (name, lifts) in [
-        ("handle_suspend", "suspension_lifted(&body_bytes)"),
-        ("handle_silence", "silence_lifted(&body_bytes)"),
-    ] {
-        let body = src.split_once(&format!("async fn {name}(")).unwrap().1;
-        let body = &body[..body.find("\n}\n").unwrap()];
-        assert!(body.contains(lifts), "{name}");
-    }
+fn a_device_key_is_not_made_an_admin() {
+    assert_eq!(grant_refusal(Ok(false)), None);
+    let refused = grant_refusal(Ok(true)).unwrap();
     assert_eq!(
-        src.matches("auth::require_nip98_active_admin_or_own(")
-            .count(),
-        2
+        (refused, refusal_status(refused)),
+        (DEVICE_KEY_REFUSAL, 403)
+    );
+    let failed = grant_refusal(Err(LookupFailed)).unwrap();
+    assert_eq!(
+        (failed, refusal_status(failed)),
+        (LOOKUP_FAILED_REASON, 503)
     );
 }

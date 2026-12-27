@@ -92,7 +92,8 @@ macro_rules! decision_row_names_event {
 }
 
 mod admin_events;
-mod admin_standing;
+#[cfg(test)]
+mod admin_route_tests;
 mod agent_disclosure;
 mod audit;
 mod auth;

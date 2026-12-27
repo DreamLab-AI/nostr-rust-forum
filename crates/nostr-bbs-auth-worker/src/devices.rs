@@ -40,6 +40,8 @@ use worker::{Env, Response, Result};
 
 use crate::admin::{canonical_url, is_admin, now_secs, require_authed};
 use crate::http::{error_json, json_response};
+use nostr_bbs_core::admin_standing::LOOKUP_FAILED_REASON;
+use nostr_bbs_rate_limit::admin_standing::device_link;
 
 // ── Device-key proof-of-possession (ADR-099 hardening) ──────────────────────
 //
@@ -260,41 +262,37 @@ fn proof_tag<'a>(proof: &'a NostrEvent, name: &str) -> Option<&'a str> {
 ///
 /// Returns `true` if the pubkey is in the admin set (static `ADMIN_PUBKEYS`,
 /// `whitelist.is_admin`, or `members.is_admin`), present on the relay whitelist
-/// at all, or already an `owner_pubkey` in `device_keys`. Any storage error is
-/// treated as "not a principal" only for that individual source — the admin
-/// check and each existence probe fail closed independently and never leak
-/// ambient authority. This is guard (1) from the module header: it blocks the
-/// admin-lockout / cross-account rebind even before proof verification.
-async fn is_known_principal(env: &Env, relay_db: &worker::D1Database, pubkey_lc: &str) -> bool {
-    // Admin set (static ∪ whitelist.is_admin ∪ members.is_admin).
+/// at all, or already an `owner_pubkey` in `device_keys`. A lookup that fails is
+/// no answer: the caller refuses. This is guard (1) from the module header: it
+/// blocks the admin-lockout / cross-account rebind even before proof verification.
+async fn is_known_principal(
+    env: &Env,
+    relay_db: &worker::D1Database,
+    pubkey_lc: &str,
+) -> Result<bool> {
+    // Admin set (static ∪ whitelist.is_admin).
     if is_admin(pubkey_lc, env).await {
-        return true;
+        return Ok(true);
     }
-
-    // Any whitelisted principal (member), admin or not.
-    if let Ok(stmt) = relay_db
-        .prepare("SELECT pubkey FROM whitelist WHERE pubkey = ?1")
-        .bind(&[JsValue::from_str(pubkey_lc)])
-    {
-        if let Ok(Some(_)) = stmt.first::<PubkeyRow>(None).await {
-            return true;
+    for sql in PRINCIPAL_SQL {
+        let row = relay_db
+            .prepare(sql)
+            .bind(&[JsValue::from_str(pubkey_lc)])?
+            .first::<PubkeyRow>(None)
+            .await?;
+        if row.is_some() {
+            return Ok(true);
         }
     }
-
-    // Already the owner of a device-key mapping (i.e. a principal in its own
-    // right). `device_keys` has no `owner_pubkey` index-free existence helper, so
-    // we probe directly; `LIMIT 1` keeps it cheap.
-    if let Ok(stmt) = relay_db
-        .prepare("SELECT owner_pubkey AS pubkey FROM device_keys WHERE owner_pubkey = ?1 LIMIT 1")
-        .bind(&[JsValue::from_str(pubkey_lc)])
-    {
-        if let Ok(Some(_)) = stmt.first::<PubkeyRow>(None).await {
-            return true;
-        }
-    }
-
-    false
+    Ok(false)
 }
+
+/// Any whitelisted principal (member), admin or not; the owner of a device key
+/// (a principal in its own right).
+const PRINCIPAL_SQL: [&str; 2] = [
+    "SELECT pubkey FROM whitelist WHERE pubkey = ?1",
+    "SELECT owner_pubkey AS pubkey FROM device_keys WHERE owner_pubkey = ?1 LIMIT 1",
+];
 
 /// Pure validation for a revoke target. Lowercases so the ownership-scoped
 /// `UPDATE` keys on the same normalised PK that `register` wrote.
@@ -405,12 +403,23 @@ pub async fn handle_register(
     // whitelisted member, an admin, or an existing device owner. This blocks the
     // admin-lockout / cross-account rebind primitive even for a key the caller
     // legitimately controls (e.g. their own principal identity).
-    if is_known_principal(env, &db, &reg.device_pubkey).await {
-        return error_json(
-            env,
-            "device_pubkey is already a registered principal and cannot be linked as a device",
-            409,
-        );
+    match is_known_principal(env, &db, &reg.device_pubkey).await {
+        Ok(false) => {}
+        Ok(true) => {
+            return error_json(
+                env,
+                "device_pubkey is already a registered principal and cannot be linked as a device",
+                409,
+            )
+        }
+        Err(_) => return error_json(env, LOOKUP_FAILED_REASON, 503),
+    }
+    // Nor does a device key have device keys: whoever answers for one is one step
+    // away.
+    match device_link(&owner_lc, env, "RELAY_DB").await {
+        Ok(None) => {}
+        Ok(Some(_)) => return error_json(env, "a device key cannot register device keys", 409),
+        Err(_) => return error_json(env, LOOKUP_FAILED_REASON, 503),
     }
 
     // A proof of possession does not authorise ownership transfer or undo
@@ -484,6 +493,10 @@ pub async fn handle_list(auth_header: Option<&str>, env: &Env, origin: &str) -> 
 /// row's `owner_pubkey` matches the caller. A device that isn't the caller's is
 /// never touched and yields a `404` — a member can only revoke their own device,
 /// never anyone else's.
+///
+/// Open to a suspended or silenced member, so that a lost device stops acting for
+/// them. The revoked key goes on answering for its owner
+/// ([`nostr_bbs_rate_limit::admin_standing::DeviceLink`]), so this frees nothing.
 pub async fn handle_revoke(
     body_bytes: &[u8],
     auth_header: Option<&str>,
