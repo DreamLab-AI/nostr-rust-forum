@@ -6,6 +6,8 @@ edition = "2021"
 description = "Sealed per-zone vector search for end-to-end-encrypted forum zones (browser + builder)"
 license = "AGPL-3.0-only"
 repository = "https://github.com/DreamLab-AI/nostr-rust-forum"
+# Without `model`, which is how the clients take this crate. `candle-core` 0.11.1
+# needs 1.94 on x86-64, so the crates that turn `model` on state 1.94.
 rust-version = "1.89"
 
 [features]
