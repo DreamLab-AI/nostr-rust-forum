@@ -12,6 +12,10 @@
 
 Use it for a layered community, team discussion, private messaging or a review surface for agent proposals. A signature identifies a key; roles and policy decide what that key may do. It does not by itself prove a human participated or that an approved action happened.
 
+- **Keep discussions together.** Suggest related titles as people post, merge topics within a section and read replies in time order. Moderators can reverse a merge.
+- **Pick up where you left off.** Per-reader markers highlight unseen threads in both the forum and retro BBS.
+- **Connect a Stratum workspace.** Operators can enable BBS text sessions, voice with an animated capybara, node telemetry and delegated administration.
+
 ## Quick start
 
 Copy the example configuration and read the setup path before provisioning infrastructure:

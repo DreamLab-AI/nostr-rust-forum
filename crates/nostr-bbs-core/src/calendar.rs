@@ -623,7 +623,7 @@ mod tests {
     /// Drive a future that never waits (the local signer resolves at once).
     fn block_on<F: std::future::Future>(fut: F) -> F::Output {
         let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-        let mut pinned = Box::pin(fut);
+        let mut pinned = std::pin::pin!(fut);
         loop {
             if let std::task::Poll::Ready(v) = pinned.as_mut().poll(&mut cx) {
                 return v;

@@ -242,8 +242,59 @@ database was provisioned by the worker, not by `wrangler d1 migrations apply` (t
 
 **Do not run `ANALYZE` or `PRAGMA optimize` on an empty or nearly empty relay database**, for example one just created or not
 yet filled from a backup. SQLite keeps the statistics it takes then, and goes on planning for a tiny database as the relay
-grows: looking up one encrypted post can then read every one. The rule stands until the join order of that lookup is pinned in
-the code. The worker never runs either command. (Added 2026-12-23.)
+grows, so a read can walk a whole table. The lookups of encrypted posts name their indexes and are not affected; other reads
+still rely on the planner. The worker never runs either command. (Added 2026-12-23.)
+
+**Do not drop or rename `idx_event_tags_lookup`, `idx_event_tags_event` or `idx_events_replaceable`.** Lookups name them, and fail
+if one is missing. The first two are for encrypted posts. Nothing is then let through unchecked, but much is refused, some of it about ordinary posts:
+
+- every deletion that names a post by its id, a member's of their own post included;
+- a reply, edit, reaction, comment or report about an encrypted post, or about one the relay does not have, whoever sends it;
+- every topic page.
+
+The refusals say `try again`. Stored reactions, comments and reports on encrypted posts are shown to their authors and admins
+only. With `idx_event_tags_event` alone missing, members' deletions and topic pages still work. Each new isolate logs
+`schema check: missing index …` with the statement that puts it back.
+
+`idx_events_replaceable` finds what is named by address. Without it a reaction, comment or report that names a board, card,
+calendar event or anything else by its address is refused with `try again`, and stored ones that name a board or card, in any
+way, are shown to their authors and admins only. The schema pass creates this one, so it is missing only if someone dropped it.
+
+Check before a deploy. The query is read-only and looks at the names only:
+
+```bash
+wrangler d1 execute <RELAY_DB_NAME> --remote --config <RELAY_CONFIG> --command "SELECT name FROM sqlite_master WHERE type = 'index' AND name IN ('idx_event_tags_lookup', 'idx_event_tags_event', 'idx_events_replaceable') ORDER BY name;"
+```
+
+All three names must be printed. In a terminal:
+
+```text
+┌────────────────────────┐
+│ name                   │
+├────────────────────────┤
+│ idx_event_tags_event   │
+├────────────────────────┤
+│ idx_event_tags_lookup  │
+├────────────────────────┤
+│ idx_events_replaceable │
+└────────────────────────┘
+```
+
+Piped, or with `--json`, `results` is `[{"name": "idx_event_tags_event"}, {"name": "idx_event_tags_lookup"},
+{"name": "idx_events_replaceable"}]`. Fewer names, or no table at all, means an index is missing: do not deploy. Do not use `--file` for this: with `--remote` it prints totals only, so a
+missing index looks like a pass, and it makes the database unavailable while it runs. (Read in the source of wrangler 4.176.2
+and 3.114.17.)
+
+To put a missing index back, run its statement with `--command` in the same way; an index that is there is left as it is:
+
+```sql
+CREATE INDEX IF NOT EXISTS idx_event_tags_lookup ON event_tags(name, value, event_id);
+CREATE INDEX IF NOT EXISTS idx_event_tags_event  ON event_tags(event_id);
+CREATE INDEX IF NOT EXISTS idx_events_replaceable ON events(kind, pubkey, d_tag);
+```
+
+Never run `0004_event_tags.sql` for this. On a relay in use it sets the time of every stored tag to 0, so reads ordered by time
+put older posts last, and it brings back the old trigger described above.
 
 ## 5. Deploy
 

@@ -113,7 +113,7 @@ mod tests {
     use nostr_bbs_core::signer::{PrfSigner, Signer};
 
     fn block_on<F: std::future::Future>(fut: F) -> F::Output {
-        let mut fut = Box::pin(fut);
+        let mut fut = std::pin::pin!(fut);
         let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
         match fut.as_mut().poll(&mut cx) {
             std::task::Poll::Ready(v) => v,

@@ -1,4 +1,4 @@
-//! Native [`Relay`](crate::relay::Relay) implementation: one NIP-42-authenticated WebSocket plus
+//! Native [`Relay`] implementation: one NIP-42-authenticated WebSocket plus
 //! the relay worker's HTTP API on the same origin.
 //!
 //! Protocol facts, from `nostr-bbs-relay-worker`:

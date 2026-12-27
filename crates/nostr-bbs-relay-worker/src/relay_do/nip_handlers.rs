@@ -29,6 +29,10 @@ use super::filter::{self, NostrFilter};
 use super::nip42::{self, AuthMode};
 use super::panel_binding;
 use super::receipts::{self, ReceiptOutcome, ReceiptStore};
+use super::reference_lookup::{
+    address_lookup, address_of, has_own_places, resolve, zone_and_venue, Answered, Limit, Person,
+    Place, Placement, ReferencePage, Stored, ZoneRule,
+};
 use super::NostrRelayDO;
 use super::{kanban_gate, kanban_zone};
 
@@ -1772,41 +1776,71 @@ impl NostrRelayDO {
             }
         }
 
-        // F4 (write side): a reaction, comment or report on a message needs
-        // write access to that message's zone, and an encrypted zone takes no
-        // plaintext comment. The target is resolved from D1.
+        // F4 (write side): a reaction, comment or report on a message, card or
+        // calendar event needs access to its zone, and an encrypted zone takes
+        // no plaintext comment. The target is resolved from D1.
         if is_reference_kind(event.kind) {
             let cfg = ZoneConfig::load(&self.env);
             let scope = self.resolve_reference_scope(&event, &cfg).await;
+            // The keys a private message to the writer may be addressed to.
+            let mut inbox_keys: Vec<String> = Vec::new();
+            if let RefScope::Within(limits) = &scope {
+                if limits.iter().any(|limit| limit.zone().is_none()) {
+                    let writer = self
+                        .resolve_viewer_context(Some(event.pubkey.clone()))
+                        .await;
+                    inbox_keys = writer.recipient_keys;
+                }
+            }
+            let (author_cohorts, author_cohort_admin) =
+                self.cached_viewer_cohorts(&principal).await;
+            let writer = Person {
+                pubkey: Some(&event.pubkey),
+                inbox_keys: &inbox_keys,
+                cohorts: &author_cohorts,
+                is_admin: author_cohort_admin,
+            };
+            let can_read = |limit: &Limit| {
+                limit.shown_to(&writer, |zone| {
+                    author_cohort_admin
+                        || cfg.is_public_read(zone)
+                        || cfg.cohorts_can_read(zone, &author_cohorts)
+                })
+            };
+            // Before anything else is said of what the event names.
+            if let Some(reason) = reference_unseen(&scope, is_admin, can_read) {
+                Self::send_ok(ws, &event.id, false, reason);
+                return;
+            }
             // ADR-2037: a comment (or any reference kind) on a message in a
             // pinned channel that names another zone in a `zk` tag was
             // encrypted for the zone the channel left; refuse it.
             if event.tags.iter().any(|t| t.len() >= 2 && t[0] == "zk") {
-                let pinned = self.reference_pinned_zones(&event, &cfg).await;
+                let pinned = match self.reference_pinned_zones(&event, &cfg).await {
+                    Ok(pinned) => pinned,
+                    Err(reason) => {
+                        Self::send_ok(ws, &event.id, false, reason);
+                        return;
+                    }
+                };
                 if pinned_foreign_zk(&pinned, &event.tags) {
                     Self::send_ok(ws, &event.id, false, PINNED_FOREIGN_ZK_REASON);
                     return;
                 }
             }
             let mut writable: Vec<String> = Vec::new();
-            if let RefScope::Zones(zs) = &scope {
-                for z in zs {
-                    if is_admin || trust::has_zone_write_access(&principal, z, &self.env).await {
-                        writable.push(z.clone());
+            if let RefScope::Within(limits) = &scope {
+                for zone in limits.iter().filter_map(Limit::zone) {
+                    if is_admin || trust::has_zone_write_access(&principal, zone, &self.env).await {
+                        writable.push(zone.to_string());
                     }
                 }
             }
-            let (author_cohorts, author_cohort_admin) =
-                self.cached_viewer_cohorts(&principal).await;
             if let Some(reason) = reference_write_rejection(
                 &scope,
                 event.kind,
                 is_admin,
-                |z| {
-                    author_cohort_admin
-                        || cfg.is_public_read(z)
-                        || cfg.cohorts_can_read(z, &author_cohorts)
-                },
+                can_read,
                 |z| writable.iter().any(|w| w == z),
                 |z| cfg.is_encrypted(z),
                 |z| crate::zone_config::is_zone_ciphertext(z, &event.tags, &event.content),
@@ -1816,12 +1850,12 @@ impl NostrRelayDO {
             }
             // ADR-2040 decision 11: a comment encrypted to a superseded epoch.
             if event.kind == 1111 {
-                if let RefScope::Zones(zs) = &scope {
-                    for z in zs {
+                if let RefScope::Within(limits) = &scope {
+                    for zone in limits.iter().filter_map(Limit::zone) {
                         if let Err(reason) = self
                             .rotation_gate(
                                 &cfg,
-                                z,
+                                zone,
                                 &event.tags,
                                 crate::zone_rotation::GateScope::StaleOnly,
                             )
@@ -1927,6 +1961,28 @@ impl NostrRelayDO {
             Self::send_ok(ws, &event.id, false, reason);
             return;
         }
+
+        // NIP-09: admins and TL3+ (Trusted) may delete anyone's events, the
+        // moderation privilege the member kind-5 gate above leaves to them. The
+        // encrypted copies of what they name are looked up before anything is
+        // stored: were the lookup to fail afterwards, the deletion would look
+        // done while the copy stayed.
+        let can_delete_any = event.kind == 5
+            && (is_admin
+                || trust::get_trust_level(&principal, &self.env).await >= TrustLevel::Trusted);
+        let sealed_copies = if can_delete_any {
+            match sealed_copies_or_refusal(self.sealed_copies(&event).await.inspect_err(|e| {
+                console_error!("kind-5 gate: encrypted copy lookup failed: {e}");
+            })) {
+                Ok(found) => found,
+                Err(reason) => {
+                    Self::send_ok(ws, &event.id, false, reason);
+                    return;
+                }
+            }
+        } else {
+            Vec::new()
+        };
 
         // Kanban approval columns: a non-admin card version that enters an
         // approval column must follow a stored, admin-approved, unspent request
@@ -2157,14 +2213,10 @@ impl NostrRelayDO {
             self.note_write_activity(&principal).await;
 
             // NIP-09: Process deletion events. Same-author targets always
-            // delete; admins and TL3+ (Trusted) may delete anyone's events —
-            // the moderation privilege the earlier kind-5 gate admits. The
-            // flag is re-derived here because `trust_level` is scoped to the
-            // non-admin gating block above (admins skip it entirely).
+            // delete; whoever `can_delete_any` may delete anyone's events.
             if event.kind == 5 {
-                let can_delete_any = is_admin
-                    || trust::get_trust_level(&principal, &self.env).await >= TrustLevel::Trusted;
-                self.process_deletion(&event, can_delete_any).await;
+                self.process_deletion(&event, can_delete_any, &sealed_copies)
+                    .await;
                 // ADR-2039: the rows are gone now. A topic walked between
                 // the OK and this point may still list them: drop it, and
                 // stop any walk still in flight from being remembered.
@@ -2644,7 +2696,7 @@ impl NostrRelayDO {
         let mut delivered: i32 = 0;
         // Together, before the per-event gate: one D1 round trip per reaction
         // took seconds on a cold relay.
-        self.prefetch_reference_targets(&events).await;
+        let page = self.reference_page(&events, &zones).await;
         for event in &events {
             let readable = match &read_set {
                 Some(set) => gift_wrap_readable_by_any(event, set),
@@ -2653,7 +2705,7 @@ impl NostrRelayDO {
             if !readable {
                 continue;
             }
-            match self.authorize_event(event, &ctx, &zones).await {
+            match self.authorize_event(event, &ctx, &zones, Some(&page)).await {
                 ReadDecision::Deliver => {
                     Self::send_event(&ws, sub_id, event);
                     delivered += 1;
@@ -2764,7 +2816,12 @@ impl NostrRelayDO {
     /// family event would otherwise leak that event. Returns `None` when the
     /// target cannot be resolved.
     async fn resolve_rsvp_target(&self, rsvp: &NostrEvent) -> Option<(String, Option<String>)> {
-        let db = self.env.d1("DB").ok()?;
+        self.rsvp_target(rsvp).await.ok().flatten()
+    }
+
+    /// [`Self::resolve_rsvp_target`], with a failed lookup kept apart as `Err`.
+    async fn rsvp_target(&self, rsvp: &NostrEvent) -> Result<Answered, ()> {
+        let db = self.env.d1("DB").map_err(|_| ())?;
 
         #[derive(serde::Deserialize)]
         struct TagsRow {
@@ -2772,24 +2829,20 @@ impl NostrRelayDO {
         }
 
         // Look up the referenced calendar event and read its zone + venue tags.
-        let target_id = filter::tag_value(rsvp, "e")?;
+        let Some(target_id) = filter::tag_value(rsvp, "e") else {
+            return Ok(None);
+        };
         let stmt = db.prepare("SELECT tags FROM events WHERE id = ?1 LIMIT 1");
         let row = stmt
             .bind(&[JsValue::from_str(&target_id)])
-            .ok()?
+            .map_err(|_| ())?
             .first::<TagsRow>(None)
             .await
-            .ok()??;
-        let tags: Vec<Vec<String>> = serde_json::from_str(&row.tags).ok()?;
-        let zone = tags
-            .iter()
-            .find(|t| t.len() >= 2 && t[0] == nostr_bbs_core::ZONE_TAG)
-            .map(|t| t[1].clone())?;
-        let venue = tags
-            .iter()
-            .find(|t| t.len() >= 2 && t[0] == nostr_bbs_core::VENUE_TAG)
-            .map(|t| t[1].clone());
-        Some((zone, venue))
+            .map_err(|_| ())?;
+        let tags: Vec<Vec<String>> = row
+            .and_then(|row| serde_json::from_str(&row.tags).ok())
+            .unwrap_or_default();
+        Ok(zone_and_venue(&tags))
     }
 
     /// A REQ refused with CLOSED ends its id: a pending REQ for it must not
@@ -2971,20 +3024,27 @@ pub(crate) const TARGET_BY_ID_SQL: &str =
 /// envelopes from current admins alone, and moderator deletion of envelopes
 /// still requires a current admin author.
 ///
-/// `+z.name` keeps the `zk` check on the envelope's own tags
-/// (`idx_event_tags_event`); a bare `z.name` lets SQLite walk every `zk` tag.
+/// `CROSS JOIN` fixes the order of the tables and `INDEXED BY` the index each is
+/// read through, so the cost is that of the posts found whatever the planner's
+/// statistics say: taken on a nearly empty relay, they have SQLite walk every
+/// post (`index_choice_tests`). `w` is a table without statistics, which keeps
+/// SQLite from first reading every post into a Bloom filter. The indexes named
+/// come with the tables themselves (migrations 0004 and 0009).
 pub(crate) const SEALED_TARGET_SQL: &str =
     "SELECT s.id AS id, s.pubkey AS pubkey, s.created_at AS created_at, \
      s.kind AS kind, s.tags AS tags, s.content AS content, s.sig AS sig \
-     FROM event_tags t JOIN events s ON s.id = t.event_id AND s.kind = 42 \
-     WHERE t.name = 'sealed' AND t.value = ?1 \
+     FROM (SELECT ?1 AS value) w \
+       CROSS JOIN event_tags t INDEXED BY idx_event_tags_lookup \
+       CROSS JOIN events s INDEXED BY sqlite_autoindex_events_1 \
+     WHERE t.name = 'sealed' AND t.value = w.value AND s.id = t.event_id AND s.kind = 42 \
        AND EXISTS (SELECT 1 FROM json_each(s.tags) st \
                    WHERE json_extract(st.value, '$[0]') = 'sealed' \
                      AND json_extract(st.value, '$[1]') = ?1 \
                      AND json_type(st.value, '$[2]') = 'text' \
                      AND json_extract(st.value, '$[2]') <> '' \
                      AND json_extract(st.value, '$[2]') NOT GLOB '*[^0-9]*') \
-       AND EXISTS (SELECT 1 FROM event_tags z WHERE z.event_id = s.id AND +z.name = 'zk') \
+       AND EXISTS (SELECT 1 FROM event_tags z INDEXED BY idx_event_tags_event \
+                   WHERE z.event_id = s.id AND z.name = 'zk') \
        AND (s.pubkey IN (SELECT pubkey FROM whitelist WHERE is_admin = 1) \
             OR s.pubkey IN (SELECT a.old_pubkey FROM pubkey_aliases a \
                             WHERE a.new_pubkey IN (SELECT pubkey FROM whitelist WHERE is_admin = 1)) \
@@ -3011,22 +3071,47 @@ pub(crate) fn parse_trusted_sealers(raw: &str) -> Vec<String> {
     out
 }
 
-/// The most targets one reference-kind event may name; more is treated as
-/// unknown (gated), which bounds the lookups per event.
+/// The most targets one reference-kind event may name, which bounds the lookups
+/// per event. One that names more is refused, and read as one whose target is
+/// unknown.
 pub(crate) const MAX_REFERENCE_TARGETS: usize = 8;
 
-/// The ids a reference-kind event points at: every `e` and `E` tag value,
-/// lower-cased and deduplicated (NIP-25 puts the target last, NIP-22 the
-/// root in `E` and the parent in `e`, NIP-56 the reported event in `e`;
-/// gating on all of them is never weaker than on any one).
+/// What a tag's value names, and whether that is an address. An id is
+/// lower-cased; of an address only the author is, since its `d` is compared
+/// exactly. Anything else with a colon is kept as it is and names nothing.
+fn named_target(value: &str) -> (String, bool) {
+    if !value.contains(':') {
+        return (value.to_ascii_lowercase(), false);
+    }
+    if let [kind, author, d] = value.splitn(3, ':').collect::<Vec<_>>()[..] {
+        let address = format!("{kind}:{}:{d}", author.to_ascii_lowercase());
+        if address_of(&address).is_some() {
+            return (address, true);
+        }
+    }
+    (value.to_string(), false)
+}
+
+/// What a reference-kind event names: the value of every `e`, `E`, `q`, `a` and
+/// `A` tag, an event id or an address ([`named_target`]), and the address in a
+/// `board` tag, each once (NIP-25 puts the target last, NIP-22 the root in `E`
+/// or `A` and the parent in `e` or `a`, NIP-18 a quote in `q`, NIP-56 the
+/// reported event in `e`; gating on all of them is never weaker than on any
+/// one). A value that is neither names something unknown.
 pub(crate) fn reference_targets(event: &NostrEvent) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for t in &event.tags {
-        if t.len() >= 2 && (t[0] == "e" || t[0] == "E") && !t[1].is_empty() {
-            let id = t[1].to_ascii_lowercase();
-            if !out.contains(&id) {
-                out.push(id);
-            }
+        let [name, value, ..] = t.as_slice() else {
+            continue;
+        };
+        let (target, address) = named_target(value);
+        let names = match name.as_str() {
+            "e" | "E" | "q" | "a" | "A" => !value.is_empty(),
+            "board" => address,
+            _ => false,
+        };
+        if names && !out.contains(&target) {
+            out.push(target);
         }
     }
     out
@@ -3035,19 +3120,88 @@ pub(crate) fn reference_targets(event: &NostrEvent) -> Vec<String> {
 /// Where a reference-kind event's targets live, as far as reading goes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum RefScope {
-    /// No target, or every target is stored and not in a zone-bound channel.
+    /// No target, or every target is stored and open to everyone.
     Unscoped,
-    /// The zones of the targets' channels (each must be readable).
-    Zones(Vec<String>),
-    /// A target is not stored, a lookup failed, or there are too many
-    /// targets: treated as gated (F4, fail closed).
+    /// The zones the targets are in, and whom protected ones are for (each must
+    /// be readable).
+    Within(Vec<Limit>),
+    /// A target is not stored, or is itself for its author and admins only, or
+    /// there are too many targets: gated (F4, fail closed). Read by the author
+    /// and admins only, written about by nobody.
     Unknown,
+    /// A lookup failed, so nothing is known about the targets: as
+    /// [`RefScope::Unknown`], but the write can be tried again.
+    Unavailable,
 }
+
+/// Where `targets` live together, from the places each is in and the zone of
+/// each channel. Every target counts: one that is unknown never hides another
+/// whose lookup failed, and is never passed over because another is known.
+pub(crate) async fn scope_of_targets<E>(
+    targets: &[String],
+    places_of: impl AsyncFn(&str) -> Placement,
+    zone_of: impl AsyncFn(&str) -> Result<Option<String>, E>,
+) -> RefScope {
+    if targets.is_empty() {
+        return RefScope::Unscoped;
+    }
+    if targets.len() > MAX_REFERENCE_TARGETS {
+        return RefScope::Unknown;
+    }
+    let mut unknown = false;
+    let mut limits: Vec<Limit> = Vec::new();
+    for target in targets {
+        let places = match places_of(target).await {
+            Ok(places) => places,
+            Err(TargetLookupError::Missing) => {
+                unknown = true;
+                continue;
+            }
+            Err(TargetLookupError::Unavailable) => return RefScope::Unavailable,
+        };
+        for place in places {
+            let limit = match place {
+                Place::Channel(channel) => match zone_of(&channel).await {
+                    Ok(Some(zone)) => Limit::from(zone.as_str()),
+                    Ok(None) => continue,
+                    Err(_) => return RefScope::Unavailable,
+                },
+                Place::Within(limit) => limit,
+                Place::Hidden => {
+                    unknown = true;
+                    continue;
+                }
+            };
+            if !limits.contains(&limit) {
+                limits.push(limit);
+            }
+        }
+    }
+    if unknown {
+        RefScope::Unknown
+    } else if limits.is_empty() {
+        RefScope::Unscoped
+    } else {
+        RefScope::Within(limits)
+    }
+}
+
+/// Refusal of a reaction, comment or report about something the relay does not
+/// have, or has for others only.
+pub(crate) const REFERENCE_UNKNOWN_REFUSAL: &str = "blocked: referenced event unknown";
+
+/// Refusal of a reaction, comment or report whose target could not be looked
+/// up. Admins are refused too: the target may be in an encrypted zone, which
+/// takes no readable comment from anyone.
+pub(crate) const REFERENCE_LOOKUP_REFUSAL: &str =
+    "error: could not check the referenced event, try again";
 
 /// The read decision for a reference-kind event given where its targets
 /// live: unscoped is delivered; zone targets need read access to every zone
-/// (the kind-42 rule, `channel_read_decision`); an unknown target is served
-/// only to its author and admins.
+/// (the kind-42 rule, `channel_read_decision`), and a calendar event must be
+/// shown in full; a private message must be to or from the reader, admin or not,
+/// and a moderation event takes whoever may read it; an unknown target, or one
+/// that could not be looked up, is served only to its author and admins.
 pub(crate) fn reference_read_decision(
     scope: &RefScope,
     zones: &ZoneConfig,
@@ -3056,19 +3210,27 @@ pub(crate) fn reference_read_decision(
 ) -> ReadDecision {
     match scope {
         RefScope::Unscoped => ReadDecision::Deliver,
-        RefScope::Unknown => {
+        RefScope::Unknown | RefScope::Unavailable => {
             if ctx.is_admin || is_author {
                 ReadDecision::Deliver
             } else {
                 ReadDecision::Withhold
             }
         }
-        RefScope::Zones(zs) => {
-            if zs.iter().all(|z| {
-                matches!(
-                    channel_read_decision(42, Some(z), zones, ctx),
-                    ReadDecision::Deliver
-                )
+        RefScope::Within(limits) => {
+            let reader = Person {
+                pubkey: ctx.session_pubkey.as_deref(),
+                inbox_keys: &ctx.recipient_keys,
+                cohorts: &ctx.viewer_cohorts,
+                is_admin: ctx.is_admin || ctx.viewer_is_admin,
+            };
+            if limits.iter().all(|limit| {
+                limit.shown_to(&reader, |zone| {
+                    matches!(
+                        channel_read_decision(42, Some(zone), zones, ctx),
+                        ReadDecision::Deliver
+                    )
+                })
             }) {
                 ReadDecision::Deliver
             } else {
@@ -3078,41 +3240,90 @@ pub(crate) fn reference_read_decision(
     }
 }
 
-/// Why a reference-kind write is refused, if it is: an unknown target, a
-/// zone the author may not write, or a plaintext comment (kind 1111) into an
-/// encrypted zone (which stores no readable text). Admins pass the access
-/// check but not the ciphertext rule, as for kind 42.
+/// Why a reference-kind write is refused to someone who may not see all it
+/// names. Not stored, for others only, and in a zone the writer cannot read
+/// are one refusal, so that it never says which. Only a failed lookup differs.
+///
+/// Admins pass the zone's access check and no other, as for kind 42: an unknown
+/// target may be in an encrypted zone, and others' private messages are not
+/// theirs to read.
+pub(crate) fn reference_unseen(
+    scope: &RefScope,
+    is_admin: bool,
+    can_read: impl Fn(&Limit) -> bool,
+) -> Option<&'static str> {
+    let seen = |limit: &Limit| (is_admin && matches!(limit, Limit::Zone(_))) || can_read(limit);
+    match scope {
+        RefScope::Unscoped => None,
+        RefScope::Unavailable => Some(REFERENCE_LOOKUP_REFUSAL),
+        RefScope::Unknown => Some(REFERENCE_UNKNOWN_REFUSAL),
+        RefScope::Within(limits) => (!limits.iter().all(seen)).then_some(REFERENCE_UNKNOWN_REFUSAL),
+    }
+}
+
+/// Why a reference-kind write is refused, if it is: something it names is not
+/// there for the writer ([`reference_unseen`], first, so that nothing below is
+/// said of it), is in a zone the author may not write, or is in an encrypted
+/// zone (which stores no readable text) and the event is a plaintext comment
+/// (kind 1111). What only quotes a card takes read access to its zone, and so
+/// does a report: a read-only member of a zone can still flag abuse in it
+/// (finding 5).
 pub(crate) fn reference_write_rejection(
     scope: &RefScope,
     kind: u64,
     is_admin: bool,
-    can_read: impl Fn(&str) -> bool,
+    can_read: impl Fn(&Limit) -> bool,
     can_write: impl Fn(&str) -> bool,
     encrypted: impl Fn(&str) -> bool,
     is_ciphertext: impl Fn(&str) -> bool,
 ) -> Option<&'static str> {
-    match scope {
-        RefScope::Unscoped => None,
-        RefScope::Unknown if is_admin => None,
-        RefScope::Unknown => Some("blocked: referenced event unknown"),
-        RefScope::Zones(zs) => {
-            for z in zs {
-                // A report needs only to see what it reports (finding 5): a
-                // read-only member of a zone can still flag abuse in it.
-                let permitted = if kind == 1984 {
-                    can_read(z)
-                } else {
-                    can_write(z)
-                };
-                if !is_admin && !permitted {
-                    return Some("zone access denied");
-                }
-                if kind == 1111 && encrypted(z) && !is_ciphertext(z) {
-                    return Some("blocked: encrypted zone requires zone-key ciphertext");
+    if let Some(reason) = reference_unseen(scope, is_admin, can_read) {
+        return Some(reason);
+    }
+    let RefScope::Within(limits) = scope else {
+        return None;
+    };
+    for limit in limits {
+        let Limit::Zone(z) = limit else {
+            continue;
+        };
+        let takes_writing = kind != 1984 && z.rule != ZoneRule::Quote;
+        if takes_writing && !is_admin && !can_write(&z.zone) {
+            return Some("zone access denied");
+        }
+        if kind == 1111 && encrypted(&z.zone) && !is_ciphertext(&z.zone) {
+            return Some("blocked: encrypted zone requires zone-key ciphertext");
+        }
+    }
+    None
+}
+
+impl Stored for NostrRelayDO {
+    async fn behind(&self, target: &str) -> Result<Vec<NostrEvent>, TargetLookupError> {
+        let found = self.lookup_target_events(target).await;
+        // An address can be guessed. What is stored at one of these takes a
+        // further lookup, so nothing there takes one too: the time to refuse
+        // says no more than the refusal.
+        if matches!(found, Err(TargetLookupError::Missing)) {
+            if let Some(at) = address_of(target) {
+                if matches!(at.kind, 30302 | 31402 | 31403 | 38000 | KIND_CALENDAR_RSVP) {
+                    let _ = self.kanban_board_event(at.pubkey, at.d).await;
                 }
             }
-            None
         }
+        found
+    }
+
+    async fn audience(&self, event: &NostrEvent) -> Result<Option<kanban_zone::Readers>, ()> {
+        self.kanban_audience(event).await
+    }
+
+    async fn answered(&self, answer: &NostrEvent) -> Result<Answered, ()> {
+        self.rsvp_target(answer).await
+    }
+
+    fn mode(&self) -> AuthMode {
+        self.auth_mode()
     }
 }
 
@@ -3127,20 +3338,27 @@ pub(crate) fn stored_target_channel(target: &NostrEvent) -> Option<String> {
 /// it is. `channel_known` is the stored-event lookup of the channel tag's
 /// target (a kind-40 resolves to its own id); `reply_target` that of the
 /// reply topic, when the event replies to one (`Ok(Some(c))`: stored, in
-/// channel `c`). Unknown or failed lookups refuse (fail closed).
+/// channel `c`). Unknown targets and failed lookups refuse (fail closed); only
+/// the second can be tried again.
 pub(crate) fn channel_write_rejection(
     channel_id: &str,
-    channel_known: &Result<Vec<String>, ()>,
-    reply_target: Option<&Result<Vec<String>, ()>>,
+    channel_known: &Result<Vec<String>, TargetLookupError>,
+    reply_target: Option<&Result<Vec<String>, TargetLookupError>>,
 ) -> Option<&'static str> {
     // A stored kind-40 resolves to exactly its own id.
     match channel_known {
         Ok(cs) if cs.len() == 1 && cs[0] == channel_id => {}
+        Err(TargetLookupError::Unavailable) => {
+            return Some("error: channel lookup failed, try again")
+        }
         _ => return Some("invalid: channel is not a known channel"),
     }
     match reply_target {
         None => None,
         Some(Ok(cs)) if !cs.is_empty() && cs.iter().all(|c| c == channel_id) => None,
+        Some(Err(TargetLookupError::Unavailable)) => {
+            Some("error: reply target lookup failed, try again")
+        }
         Some(_) => Some("invalid: reply target is not a message in this channel"),
     }
 }
@@ -3398,75 +3616,71 @@ impl NostrRelayDO {
         channel_id: &str,
     ) -> Result<Option<String>, trust::ZoneLookupError> {
         let now = auth::js_now_secs();
-        if let Some(zone) = self.channel_zone_cache.get(channel_id, now) {
-            return Ok(Some(zone));
+        if let Some(zone) = self.remembered_channel_zone(channel_id, now) {
+            return Ok(zone);
+        }
+        let zone = trust::get_channel_zone(channel_id, &self.env).await?;
+        self.remember_channel_zone(channel_id, zone.as_deref(), now);
+        Ok(zone)
+    }
+
+    /// The zone the memos have for a channel that is not pinned.
+    pub(crate) fn remembered_channel_zone(
+        &self,
+        channel_id: &str,
+        now: u64,
+    ) -> Option<Option<String>> {
+        let zone = self.channel_zone_cache.get(channel_id, now);
+        if zone.is_some() {
+            return Some(zone);
         }
         // "No zone" is memoised for a few seconds only (review finding 4: a
         // REQ of reactions on public channels re-queried every one), so a new
         // binding takes effect within NEGATIVE_LOOKUP_TTL_SECS.
-        if self.channel_zone_none_cache.get(channel_id, now).is_some() {
-            return Ok(None);
-        }
-        let zone = trust::get_channel_zone(channel_id, &self.env).await?;
-        match &zone {
-            Some(z) => self.channel_zone_cache.insert(channel_id, z.clone(), now),
+        let none = self.channel_zone_none_cache.get(channel_id, now);
+        none.map(|()| None)
+    }
+
+    /// Remember what D1 answered for a channel that is not pinned.
+    pub(crate) fn remember_channel_zone(&self, channel_id: &str, zone: Option<&str>, now: u64) {
+        match zone {
+            Some(z) => self.channel_zone_cache.insert(channel_id, z.into(), now),
             None => self.channel_zone_none_cache.insert(channel_id, (), now),
         }
-        Ok(zone)
     }
 
     /// Where a reference-kind event's targets live (see [`RefScope`]). Each
     /// target is resolved from D1, never from tags the event mirrors (see
-    /// [`Self::reference_target_channels`]). Lookups fail closed.
+    /// [`Self::reference_target_places`]). Lookups fail closed.
     pub(crate) async fn resolve_reference_scope(
         &self,
         event: &NostrEvent,
         zone_cfg: &ZoneConfig,
     ) -> RefScope {
-        let targets = reference_targets(event);
-        if targets.is_empty() {
-            return RefScope::Unscoped;
-        }
-        if targets.len() > MAX_REFERENCE_TARGETS {
-            return RefScope::Unknown;
-        }
-        let mut zones: Vec<String> = Vec::new();
-        for target in &targets {
-            let Ok(channels) = self.reference_target_channels(target, 1).await else {
-                return RefScope::Unknown;
-            };
-            for channel in channels {
-                match self.cached_channel_zone(&channel, zone_cfg).await {
-                    Ok(Some(zone)) => {
-                        if !zones.contains(&zone) {
-                            zones.push(zone);
-                        }
-                    }
-                    Ok(None) => {}
-                    Err(_) => return RefScope::Unknown,
-                }
-            }
-        }
-        if zones.is_empty() {
-            RefScope::Unscoped
-        } else {
-            RefScope::Zones(zones)
-        }
+        scope_of_targets(
+            &reference_targets(event),
+            async |target: &str| self.reference_target_places(target, 1).await,
+            async |channel: &str| self.cached_channel_zone(channel, zone_cfg).await,
+        )
+        .await
     }
 
     /// The pinned zones (ADR-2037) of the channels a reference-kind event's
     /// targets live in, through the same memoised target lookup as
-    /// [`Self::resolve_reference_scope`]. A target that cannot be resolved
-    /// contributes nothing here; the scope check refuses it separately.
+    /// [`Self::resolve_reference_scope`]. A target that is not stored
+    /// contributes nothing here (the scope check decides it separately); one
+    /// that could not be looked up refuses the write.
     async fn reference_pinned_zones(
         &self,
         event: &NostrEvent,
         zone_cfg: &ZoneConfig,
-    ) -> Vec<String> {
+    ) -> Result<Vec<String>, &'static str> {
         let mut out: Vec<String> = Vec::new();
         for target in reference_targets(event).iter().take(MAX_REFERENCE_TARGETS) {
-            let Ok(channels) = self.reference_target_channels(target, 1).await else {
-                continue;
+            let channels = match self.reference_target_channels(target, 1).await {
+                Ok(channels) => channels,
+                Err(TargetLookupError::Missing) => continue,
+                Err(TargetLookupError::Unavailable) => return Err(REFERENCE_LOOKUP_REFUSAL),
             };
             for channel in channels {
                 if let crate::zone_config::ChannelPin::Pinned(z) = zone_cfg.pinned_zone(&channel) {
@@ -3476,30 +3690,37 @@ impl NostrRelayDO {
                 }
             }
         }
-        out
+        Ok(out)
     }
 
-    /// The stored event(s) id `id` names: the event with that id if stored;
-    /// otherwise the sealed envelopes wrapping an original of that id, matched
-    /// on the whole envelope shape and an admin author (never a bare `sealed`
-    /// tag, which any kind can carry: review finding 1). `Err` when nothing
-    /// is stored, on a D1 failure, or for more than `MAX_REFERENCE_TARGETS`
-    /// envelope matches.
-    async fn lookup_target_events(&self, id: &str) -> Result<Vec<NostrEvent>, ()> {
-        self.lookup_target_events_detailed(id).await.map_err(|_| ())
-    }
-
-    /// [`Self::lookup_target_events`], telling "nothing (or too much) is
-    /// stored" from "D1 could not answer".
-    async fn lookup_target_events_detailed(
-        &self,
-        id: &str,
-    ) -> Result<Vec<NostrEvent>, TargetLookupError> {
+    /// The stored event(s) `id` names: the latest version when it is an address;
+    /// the event with that id if stored; otherwise the sealed envelopes wrapping
+    /// an original of that id, matched on the whole envelope shape and an admin
+    /// author (never a bare `sealed` tag, which any kind can carry: review
+    /// finding 1). `Err` tells "nothing (or more than `MAX_REFERENCE_TARGETS`
+    /// envelopes) is stored" from "D1 could not answer"; no caller may take the
+    /// second for the first.
+    async fn lookup_target_events(&self, id: &str) -> Result<Vec<NostrEvent>, TargetLookupError> {
         use TargetLookupError::Unavailable as U;
         let db = self.env.d1("DB").map_err(|_| U)?;
+        let address = address_of(id);
+        let (sql, binds) = match &address {
+            None => (TARGET_BY_ID_SQL, vec![JsValue::from_str(id)]),
+            Some(at) => {
+                let (sql, by_d) = address_lookup(at).ok_or(TargetLookupError::Missing)?;
+                let mut binds = vec![
+                    JsValue::from_f64(at.kind as f64),
+                    JsValue::from_str(at.pubkey),
+                ];
+                if by_d {
+                    binds.push(JsValue::from_str(at.d));
+                }
+                (sql, binds)
+            }
+        };
         let by_id: Vec<super::storage::EventRow> = db
-            .prepare(TARGET_BY_ID_SQL)
-            .bind(&[JsValue::from_str(id)])
+            .prepare(sql)
+            .bind(&binds)
             .map_err(|_| U)?
             .all()
             .await
@@ -3512,6 +3733,9 @@ impl NostrRelayDO {
             .collect();
         if !found.is_empty() {
             return Ok(found);
+        }
+        if address.is_some() {
+            return Err(TargetLookupError::Missing);
         }
         let trusted = serde_json::to_string(&parse_trusted_sealers(
             &self
@@ -3530,7 +3754,10 @@ impl NostrRelayDO {
             .map_err(|_| U)?
             .all()
             .await
-            .map_err(|_| U)?
+            .map_err(|e| {
+                console_error!("encrypted post lookup failed: {e}");
+                U
+            })?
             .results()
             .map_err(|_| U)?;
         let found: Vec<NostrEvent> = sealed
@@ -3543,54 +3770,37 @@ impl NostrRelayDO {
         Ok(found)
     }
 
-    /// The channels stored target `id` belongs to (empty: stored, not
-    /// channel-scoped). A target that is itself a reference kind (a reaction
-    /// to a comment) contributes the channels of ALL its own targets, one hop
-    /// deep (review finding 2). Several envelope matches that disagree on
-    /// their channel, an unknown target at any depth, or a D1 failure ->
-    /// `Err`. Only direct resolutions are memoised here (60 s positive, 5 s
-    /// unknown), so a result never depends on the hop budget left. A REQ or
-    /// COUNT resolves its whole answer's targets first, in a few statements
-    /// (`reference_lookup`), and then finds them in the memos.
+    /// The channels among [`Self::reference_target_places`].
     pub(crate) async fn reference_target_channels(
         &self,
         id: &str,
         hops: u8,
-    ) -> Result<Vec<String>, ()> {
-        use super::reference_lookup::Resolution;
+    ) -> Result<Vec<String>, TargetLookupError> {
+        let places = self.reference_target_places(id, hops).await?;
+        Ok(places.into_iter().filter_map(Place::into_channel).collect())
+    }
+
+    /// The places stored target `id`, an event id or an address, is in ([`resolve`];
+    /// empty: stored, in no channel or zone), through the memos: 60 s for a
+    /// channel, 5 s for any other place and for what is unknown. A REQ or COUNT
+    /// places its whole answer's targets together instead
+    /// ([`Self::reference_page`]).
+    pub(crate) async fn reference_target_places(&self, id: &str, hops: u8) -> Placement {
         let now = auth::js_now_secs();
         if let Some(answer) = self.ref_memos.get(id, hops, now) {
             return answer;
         }
-        let targets = match self.lookup_target_events(id).await {
-            Ok(t) => t,
-            Err(()) => {
-                self.ref_memos.remember(id, Resolution::Missing, now);
-                return Err(());
-            }
-        };
-        let shape = super::reference_lookup::target_shape(&targets)?.within(hops)?;
-        if shape.next.is_empty() {
-            self.ref_memos
-                .remember(id, Resolution::Direct(shape.channels.clone()), now);
-            return Ok(shape.channels);
-        }
-        let mut channels = shape.channels;
-        for next in shape.next {
-            for c in Box::pin(self.reference_target_channels(&next, hops - 1)).await? {
-                if !channels.contains(&c) {
-                    channels.push(c);
-                }
-            }
-        }
-        Ok(channels)
+        let known = |id: &str| self.ref_memos.get(id, 0, now);
+        let resolution = resolve(self, id, &known).await;
+        self.ref_memos.remember(id, resolution.clone(), now);
+        resolution.placement(hops)
     }
 
     /// Whether `channel_id` is a stored kind-40 with exactly that id, for the
     /// kind-41 gate. A hit in the positive target memo answers at once;
     /// otherwise one D1 read (kind 40 by id: a sealed envelope never stands in
-    /// for a channel definition). A found channel is memoised as the kind-42
-    /// path memoises it (`[channel_id]`); absence and failure never are, so a
+    /// for a channel definition). A found channel that is only that is memoised as
+    /// the kind-42 path memoises it (`[channel_id]`); absence and failure never are, so a
     /// D1 failure is never replayed as "not a known channel".
     async fn stored_channel_known(&self, channel_id: &str) -> Result<(), TargetLookupError> {
         use TargetLookupError::Unavailable as U;
@@ -3602,23 +3812,21 @@ impl NostrRelayDO {
                 Err(TargetLookupError::Missing)
             };
         }
-        #[derive(serde::Deserialize)]
-        struct Row {
-            id: String,
-        }
         let db = self.env.d1("DB").map_err(|_| U)?;
-        let row: Option<Row> = db
-            .prepare("SELECT id FROM events WHERE id = ?1 AND kind = 40 LIMIT 1")
+        let row: Option<super::storage::EventRow> = db
+            .prepare(format!("{TARGET_BY_ID_SQL} AND kind = 40"))
             .bind(&[JsValue::from_str(channel_id)])
             .map_err(|_| U)?
-            .first::<Row>(None)
+            .first(None)
             .await
             .map_err(|_| U)?;
-        match row {
-            Some(r) if r.id == channel_id => {
-                self.ref_memos
-                    .direct
-                    .insert(channel_id, vec![channel_id.to_string()], now);
+        match row.and_then(super::storage::EventRow::into_nostr_event) {
+            Some(channel) if channel.id == channel_id => {
+                if !has_own_places(&channel) {
+                    self.ref_memos
+                        .direct
+                        .insert(channel_id, vec![channel_id.to_string()], now);
+                }
                 Ok(())
             }
             _ => Err(TargetLookupError::Missing),
@@ -3628,7 +3836,7 @@ impl NostrRelayDO {
     /// The channels the post an edit targets lives in (stored kind-42 or a
     /// sealed original), with lookup failures kept apart from absence.
     async fn edit_target_channels(&self, target: &str) -> Result<Vec<String>, TargetLookupError> {
-        let targets = self.lookup_target_events_detailed(target).await?;
+        let targets = self.lookup_target_events(target).await?;
         let mut channels: Vec<String> = Vec::new();
         for t in &targets {
             if t.kind != 42 {
@@ -3645,14 +3853,14 @@ impl NostrRelayDO {
     /// The channel(s) a reply's topic `root` lives in, for the F2 placement
     /// check: every stored match must be a kind-42 (a live root, or a sealed
     /// envelope wrapping it). `Err` otherwise.
-    async fn reply_topic_channels(&self, root: &str) -> Result<Vec<String>, ()> {
+    async fn reply_topic_channels(&self, root: &str) -> Result<Vec<String>, TargetLookupError> {
         let targets = self.lookup_target_events(root).await?;
         if targets.iter().any(|t| t.kind != 42) {
-            return Err(());
+            return Err(TargetLookupError::Missing);
         }
         let mut channels: Vec<String> = Vec::new();
         for t in &targets {
-            let c = stored_target_channel(t).ok_or(())?;
+            let c = stored_target_channel(t).ok_or(TargetLookupError::Missing)?;
             if !channels.contains(&c) {
                 channels.push(c);
             }
@@ -3996,6 +4204,7 @@ impl NostrRelayDO {
         event: &NostrEvent,
         ctx: &ViewerContext,
         zones: &ZoneConfig,
+        page: Option<&ReferencePage>,
     ) -> ReadDecision {
         // Protected kinds first, and per EVENT rather than per filter. The
         // filter-level gates in `handle_req` decide from the kinds a filter
@@ -4061,10 +4270,17 @@ impl NostrRelayDO {
             };
         }
 
-        // Reactions, comments and reports follow the message they reference
-        // (F4), resolved from D1 by the target's own channel.
+        // Reactions, comments and reports follow everything they reference
+        // (F4), resolved from D1 by the target's own channel. Admins read every
+        // report: one about a private message is made to them.
+        if event.kind == KIND_REPORT_NIP56 && ctx.is_admin {
+            return ReadDecision::Deliver;
+        }
         if is_reference_kind(event.kind) {
-            let scope = self.resolve_reference_scope(event, zones).await;
+            let scope = match page {
+                Some(page) => page.scope(event, zones).await,
+                None => self.resolve_reference_scope(event, zones).await,
+            };
             let is_author = ctx.access_pubkey.as_deref() == Some(event.pubkey.as_str())
                 || ctx.session_pubkey.as_deref() == Some(event.pubkey.as_str());
             return reference_read_decision(&scope, zones, ctx, is_author);
@@ -4191,7 +4407,7 @@ impl NostrRelayDO {
                     // read-authorised per event.
                     for event in &exceptions {
                         if matches!(
-                            self.authorize_event(event, &ctx, &zones).await,
+                            self.authorize_event(event, &ctx, &zones, None).await,
                             ReadDecision::Deliver | ReadDecision::DeliverAs(_)
                         ) {
                             count += 1;
@@ -4234,7 +4450,7 @@ impl NostrRelayDO {
                 }
                 for event in &exceptions {
                     if matches!(
-                        self.authorize_event(event, &ctx, &zones).await,
+                        self.authorize_event(event, &ctx, &zones, None).await,
                         ReadDecision::Deliver | ReadDecision::DeliverAs(_)
                     ) {
                         count += 1;
@@ -4255,7 +4471,7 @@ impl NostrRelayDO {
         };
 
         let mut count: u64 = 0;
-        self.prefetch_reference_targets(&events).await;
+        let page = self.reference_page(&events, &zones).await;
         for event in &events {
             let readable = match &read_set {
                 Some(set) => gift_wrap_readable_by_any(event, set),
@@ -4264,7 +4480,7 @@ impl NostrRelayDO {
             if !readable {
                 continue;
             }
-            match self.authorize_event(event, &ctx, &zones).await {
+            match self.authorize_event(event, &ctx, &zones, Some(&page)).await {
                 ReadDecision::Deliver | ReadDecision::DeliverAs(_) => count += 1,
                 ReadDecision::Withhold => {}
             }
@@ -4565,6 +4781,37 @@ pub(crate) fn admin_envelopes<'a>(rows: &'a [(String, String)], admins: &[&str])
         .collect()
 }
 
+/// What a moderator's deletion goes on with: the encrypted copies found, or the
+/// refusal the moderator reads when the lookup failed.
+pub(crate) fn sealed_copies_or_refusal(
+    looked_up: std::result::Result<Vec<SealedCopy>, String>,
+) -> std::result::Result<Vec<SealedCopy>, &'static str> {
+    looked_up.map_err(|_| DELETE_LOOKUP_REFUSAL)
+}
+
+/// The encrypted copies a moderator's deletion removes: those found before it
+/// was stored, and any that a second look at the time of deletion adds (one
+/// stored in between). A second look that fails takes none away.
+pub(crate) fn with_later_copies(
+    first: &[SealedCopy],
+    later: std::result::Result<Vec<SealedCopy>, String>,
+) -> Vec<SealedCopy> {
+    let mut all = first.to_vec();
+    for copy in later.unwrap_or_default() {
+        if !all.contains(&copy) {
+            all.push(copy);
+        }
+    }
+    all
+}
+
+/// A row of [`crate::SEALED_ENVELOPES_FOR_SQL`]: an envelope and its author.
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+pub(crate) struct SealedCopy {
+    pub(crate) id: String,
+    pub(crate) pubkey: String,
+}
+
 #[cfg(test)]
 mod member_deletion_gate_tests {
     use super::*;
@@ -4858,42 +5105,14 @@ impl NostrRelayDO {
     /// migrator has since lost admin standing therefore also stays, which is
     /// the pre-existing client-side-only outcome, not a wider deletion.
     ///
-    /// Fail-open: a failed lookup or statement only leaves the envelope in
-    /// place, exactly as before this existed; it never stops the rest of the
+    /// `copies` come from [`Self::sealed_copies`]; a failed statement here
+    /// leaves that envelope in place and never stops the rest of the
     /// moderator's deletion.
-    async fn delete_sealed_envelopes(&self, db: &D1Database, target_ids: &[&str], now: u64) {
-        let mut originals: Vec<String> = Vec::new();
-        for id in target_ids {
-            let id = id.to_ascii_lowercase();
-            if is_canonical_event_id(&id) && !originals.contains(&id) {
-                originals.push(id);
-            }
-        }
-        if originals.is_empty() {
-            return;
-        }
-        let Ok(ids) = serde_json::to_string(&originals) else {
-            return;
-        };
-        #[derive(serde::Deserialize)]
-        struct EnvelopeRow {
-            id: String,
-            pubkey: String,
-        }
-        let Ok(stmt) = db
-            .prepare(crate::SEALED_ENVELOPES_FOR_SQL)
-            .bind(&[JsValue::from_str(&ids)])
-        else {
-            return;
-        };
-        let envelopes = match stmt.all().await.map(|r| r.results::<EnvelopeRow>()) {
-            Ok(Ok(rows)) => rows,
-            Ok(Err(e)) | Err(e) => {
-                console_error!("kind-5: sealed envelope lookup failed: {e}");
-                return;
-            }
-        };
-        let rows: Vec<(String, String)> = envelopes.into_iter().map(|e| (e.id, e.pubkey)).collect();
+    async fn delete_sealed_envelopes(&self, db: &D1Database, copies: &[SealedCopy], now: u64) {
+        let rows: Vec<(String, String)> = copies
+            .iter()
+            .map(|c| (c.id.clone(), c.pubkey.clone()))
+            .collect();
         // One admin check per distinct author (normally the single migrator),
         // through the cache the ingest gate already uses.
         let mut admins: Vec<&str> = Vec::new();
@@ -4925,6 +5144,36 @@ impl NostrRelayDO {
                 }
             }
         }
+    }
+
+    /// The stored envelopes that wrap an original this kind-5 names, or why
+    /// they could not be looked up.
+    async fn sealed_copies(
+        &self,
+        event: &NostrEvent,
+    ) -> std::result::Result<Vec<SealedCopy>, String> {
+        let mut originals: Vec<String> = Vec::new();
+        for tag in event.tags.iter().filter(|t| t.len() >= 2 && t[0] == "e") {
+            let id = tag[1].to_ascii_lowercase();
+            if is_canonical_event_id(&id) && !originals.contains(&id) {
+                originals.push(id);
+            }
+        }
+        if originals.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ids = serde_json::to_string(&originals).map_err(|e| e.to_string())?;
+        self.env
+            .d1("DB")
+            .map_err(|e| e.to_string())?
+            .prepare(crate::SEALED_ENVELOPES_FOR_SQL)
+            .bind(&[JsValue::from_str(&ids)])
+            .map_err(|e| e.to_string())?
+            .all()
+            .await
+            .map_err(|e| e.to_string())?
+            .results()
+            .map_err(|e| e.to_string())
     }
 
     /// Whether `event` is covered by a NIP-09 tombstone. Regular events are
@@ -4967,7 +5216,12 @@ impl NostrRelayDO {
     /// gate) — anyone's, including the sealed envelopes that wrap a named
     /// original. Without the flag the SQL keeps the author constraint, so a
     /// gate regression can never widen deletion via this path alone.
-    pub(crate) async fn process_deletion(&self, deletion_event: &NostrEvent, can_delete_any: bool) {
+    pub(crate) async fn process_deletion(
+        &self,
+        deletion_event: &NostrEvent,
+        can_delete_any: bool,
+        sealed_copies: &[SealedCopy],
+    ) {
         let db = match self.env.d1("DB") {
             Ok(db) => db,
             Err(_) => return,
@@ -5097,7 +5351,11 @@ impl NostrRelayDO {
         // as the relay cannot read the original's author), and this branch is
         // moderator-only besides.
         if can_delete_any {
-            self.delete_sealed_envelopes(&db, &target_ids, now).await;
+            let later = self.sealed_copies(deletion_event).await.inspect_err(|e| {
+                console_error!("kind-5: second encrypted copy lookup failed: {e}");
+            });
+            self.delete_sealed_envelopes(&db, &with_later_copies(sealed_copies, later), now)
+                .await;
         }
 
         // Collect "a" tags (parameterized replaceable targets: "kind:pubkey:d-tag")
@@ -9543,9 +9801,222 @@ mod reference_kind_gate_tests {
         assert!(!is_reference_kind(42));
     }
 
+    /// Every form a reference takes counts, an id or an address, and one thing
+    /// named twice counts once.
+    #[test]
+    fn every_reference_form_names_its_target() {
+        let id = "b".repeat(64);
+        let address = format!("30302:{}:Card", "a".repeat(64));
+        for name in ["e", "E", "q", "a", "A"] {
+            for (value, target) in [
+                (&id, &id),
+                (&id.to_uppercase(), &id),
+                (&address, &address),
+                (&"neither".to_string(), &"neither".to_string()),
+            ] {
+                let named = reference_targets(&ev(1111, vec![vec![name, value, "", "x"]]));
+                assert_eq!(named, vec![target.clone()], "{name} {value}");
+            }
+            assert!(reference_targets(&ev(7, vec![vec![name], vec![name, ""]])).is_empty());
+        }
+        // Only the author of an address is lower-cased. What is no address, but
+        // has a colon, is not made into one.
+        let spelt = format!("30302:{}:Card", "A".repeat(64));
+        for name in ["e", "q", "a", "A", "board"] {
+            let named = reference_targets(&ev(1111, vec![vec![name, &spelt]]));
+            assert_eq!(named, vec![address.clone()], "{name}");
+        }
+        for odd in [
+            format!("030302:{}:Card", "A".repeat(64)),
+            format!("30302:{}", "A".repeat(64)),
+            "Neither:Nor".to_string(),
+        ] {
+            let named = reference_targets(&ev(1111, vec![vec!["a", &odd]]));
+            assert_eq!(named, vec![odd]);
+        }
+        // A `board` tag counts when it holds an address.
+        for (value, count) in [(address.as_str(), 1), ("skating", 0)] {
+            let named = reference_targets(&ev(7, vec![vec!["board", value]]));
+            assert_eq!(named.len(), count, "{value}");
+        }
+        for name in ["p", "k", "K", "P", "t", "r", "i", "I", "d", "report"] {
+            assert!(
+                reference_targets(&ev(1111, vec![vec![name, &id]])).is_empty(),
+                "{name}"
+            );
+        }
+        let twice = vec![
+            vec!["A", &address],
+            vec!["a", &address],
+            vec!["E", &id],
+            vec!["q", &id],
+        ];
+        assert_eq!(reference_targets(&ev(1111, twice)), vec![address, id]);
+    }
+
+    fn placed(zone: &str, rule: ZoneRule) -> RefScope {
+        use super::super::reference_lookup::RefZone;
+        let zone = zone.into();
+        RefScope::Within(vec![RefZone { zone, rule }.into()])
+    }
+
+    /// What is said about a private message is for its sender and recipients,
+    /// and about a moderation event for whoever may read that.
+    #[test]
+    fn a_protected_reference_is_for_those_who_may_read_its_target() {
+        use super::super::reference_lookup::own_places;
+        let person = |c: &str| c.repeat(64);
+        let (sender, recipient, inbox) = (person("a"), person("b"), person("c"));
+        let scope = |kind: u64, to: &str, mode: AuthMode| {
+            let limits: Vec<Limit> = own_places(&ev(kind, vec![vec!["p", to]]), None, None, mode)
+                .into_iter()
+                .map(|place| match place {
+                    Place::Within(limit) => limit,
+                    other => panic!("{other:?}"),
+                })
+                .collect();
+            if limits.is_empty() {
+                RefScope::Unscoped
+            } else {
+                RefScope::Within(limits)
+            }
+        };
+        let who = |key: Option<&str>, inbox_keys: &[&str], admin: bool| {
+            let mut ctx = viewer(&["m"], true);
+            ctx.session_pubkey = key.map(String::from);
+            ctx.access_pubkey = key.map(String::from);
+            ctx.recipient_keys = inbox_keys.iter().map(|k| k.to_string()).collect();
+            ctx.is_admin = admin;
+            ctx.viewer_is_admin = admin;
+            ctx
+        };
+        // Reading and writing agree, for each of the three kinds.
+        let may = |scope: &RefScope, ctx: &ViewerContext| {
+            let decision = reference_read_decision(scope, &zones(), ctx, false);
+            let reads = matches!(decision, ReadDecision::Deliver);
+            let writer = Person {
+                pubkey: ctx.session_pubkey.as_deref(),
+                inbox_keys: &ctx.recipient_keys,
+                cohorts: &ctx.viewer_cohorts,
+                is_admin: ctx.is_admin,
+            };
+            for kind in [7u64, 1111, 1984] {
+                let refusal = reference_write_rejection(
+                    scope,
+                    kind,
+                    ctx.is_admin,
+                    |limit| limit.shown_to(&writer, |_| true),
+                    |_| true,
+                    |_| false,
+                    |_| false,
+                );
+                let expected = (!reads).then_some("blocked: referenced event unknown");
+                assert_eq!(refusal, expected, "{kind}");
+            }
+            reads
+        };
+        for mode in [AuthMode::Nip42, AuthMode::Allowlist] {
+            for kind in [4u64, 13, 14, 1059] {
+                let direct = scope(kind, &recipient, mode);
+                assert!(may(&direct, &who(Some(&sender), &[], false)), "{kind}");
+                assert!(may(&direct, &who(Some(&recipient), &[], false)), "{kind}");
+                assert!(!may(&direct, &who(Some(&person("d")), &[], false)));
+                assert!(!may(&direct, &who(Some(&person("d")), &[], true)), "admin");
+                assert!(!may(&direct, &who(None, &[], false)), "signed out");
+                // One of the reader's own inbox keys, for a gift wrap.
+                let to_key = scope(kind, &inbox, mode);
+                let owner = who(Some(&recipient), &[&inbox], false);
+                assert_eq!(may(&to_key, &owner), kind == 1059, "{kind}");
+            }
+            for kind in 30910..=30916 {
+                let event = scope(kind, &recipient, mode);
+                assert!(may(&event, &who(Some(&person("d")), &[], false)), "{kind}");
+                let open = mode == AuthMode::Allowlist;
+                assert_eq!(may(&event, &who(None, &[], false)), open, "{kind}");
+            }
+        }
+    }
+
+    /// What is said about a calendar event is for whoever is shown that event
+    /// in full, as its answers are.
+    #[test]
+    fn a_calendar_reference_is_read_by_those_shown_the_event_in_full() {
+        let zones = ZoneConfig::from_json(
+            r#"[{"id":"family","required_cohorts":["family","friends"],"visibility":"hidden"},
+                {"id":"friends","required_cohorts":["friends"],"visibility":"hidden"}]"#,
+        );
+        let venue = nostr_bbs_core::VENUE_PRIMARY.to_string();
+        let sent = |scope: &RefScope, ctx: &ViewerContext| {
+            matches!(
+                reference_read_decision(scope, &zones, ctx, false),
+                ReadDecision::Deliver
+            )
+        };
+        let friend = viewer(&["friends"], true);
+        let family = viewer(&["family"], true);
+        for venue in [None, Some(venue)] {
+            // A busy time, or nothing, is what a friend is shown of it.
+            let event = placed("family", ZoneRule::Calendar(venue));
+            assert!(!sent(&event, &friend));
+            assert!(!sent(&event, &viewer(&[], false)));
+            assert!(sent(&event, &family));
+        }
+        assert!(sent(&placed("friends", ZoneRule::Calendar(None)), &friend));
+        // Posts and cards go by the zone's own readers.
+        for rule in [ZoneRule::Post, ZoneRule::Quote] {
+            assert!(sent(&placed("family", rule.clone()), &friend));
+            assert!(!sent(&placed("friends", rule), &viewer(&["x"], true)));
+        }
+        let mut admin = viewer(&[], true);
+        admin.viewer_is_admin = true;
+        admin.is_admin = true;
+        assert!(sent(&placed("family", ZoneRule::Calendar(None)), &admin));
+    }
+
+    /// (sees it, may write there) → (reaction and comment, report).
+    #[test]
+    fn writing_about_something_takes_the_access_its_place_asks_for() {
+        let calendar = ZoneRule::Calendar(None);
+        for (rule, sees, writes, reacts, reports) in [
+            (ZoneRule::Post, true, true, true, true),
+            (ZoneRule::Post, true, false, false, true),
+            (ZoneRule::Quote, true, false, true, true),
+            (ZoneRule::Quote, false, true, false, false),
+            (calendar.clone(), true, true, true, true),
+            (calendar.clone(), true, false, false, true),
+            (calendar, false, true, false, false),
+        ] {
+            let scope = placed("zone2", rule);
+            for (kind, allowed) in [(7, reacts), (1111, reacts), (1984, reports)] {
+                let answer = |is_admin: bool, encrypted: bool| {
+                    reference_write_rejection(
+                        &scope,
+                        kind,
+                        is_admin,
+                        |_| sees,
+                        |_| writes,
+                        |_| encrypted,
+                        |_| false,
+                    )
+                };
+                let refusal = (!allowed).then_some(if sees {
+                    "zone access denied"
+                } else {
+                    REFERENCE_UNKNOWN_REFUSAL
+                });
+                assert_eq!(answer(false, false), refusal, "{scope:?} {kind}");
+                assert_eq!(answer(true, false), None, "{scope:?} {kind}");
+                // An encrypted zone takes no readable comment on anything in it.
+                let readable = "blocked: encrypted zone requires zone-key ciphertext";
+                let refusal = (kind == 1111).then_some(readable);
+                assert_eq!(answer(true, true), refusal, "{scope:?} {kind}");
+            }
+        }
+    }
+
     #[test]
     fn each_reference_kind_on_a_zone_message_is_read_by_members_only() {
-        let scope = RefScope::Zones(vec!["zone2".into()]);
+        let scope = RefScope::Within(vec!["zone2".into()]);
         for _kind in [7u64, 1111, 1984] {
             let d = |ctx: &ViewerContext| reference_read_decision(&scope, &zones(), ctx, false);
             assert!(
@@ -9562,13 +10033,13 @@ mod reference_kind_gate_tests {
             );
         }
         // Every referenced zone must be readable.
-        let two = RefScope::Zones(vec!["pub".into(), "zone2".into()]);
+        let two = RefScope::Within(vec!["pub".into(), "zone2".into()]);
         assert!(matches!(
             reference_read_decision(&two, &zones(), &viewer(&[], false), false),
             ReadDecision::Withhold
         ));
         // Public and unscoped targets stay readable to anyone.
-        let public = RefScope::Zones(vec!["pub".into()]);
+        let public = RefScope::Within(vec!["pub".into()]);
         assert!(matches!(
             reference_read_decision(&public, &zones(), &viewer(&[], false), false),
             ReadDecision::Deliver
@@ -9603,51 +10074,103 @@ mod reference_kind_gate_tests {
 
     #[test]
     fn writes_need_zone_access_and_comments_in_encrypted_zones_need_ciphertext() {
-        let z = RefScope::Zones(vec!["zone2".into()]);
+        let z = RefScope::Within(vec!["zone2".into()]);
         let enc = |zone: &str| zone == "zone2";
         let yes = |_: &str| true;
         let no = |_: &str| false;
-        // Neither reader nor writer: refused for every kind.
+        let sees = |_: &Limit| true;
+        let blind = |_: &Limit| false;
+        // Not a reader: refused for every kind, as for what is not there.
         for kind in [7u64, 1111, 1984] {
-            assert_eq!(
-                reference_write_rejection(&z, kind, false, no, no, enc, yes),
-                Some("zone access denied")
-            );
+            for refusal in [
+                reference_write_rejection(&z, kind, false, blind, no, enc, yes),
+                reference_write_rejection(&z, kind, false, blind, yes, enc, no),
+            ] {
+                assert_eq!(refusal, Some(REFERENCE_UNKNOWN_REFUSAL));
+            }
         }
         // Read-only member: may report (finding 5), may not react or comment.
         assert_eq!(
-            reference_write_rejection(&z, 1984, false, yes, no, enc, no),
+            reference_write_rejection(&z, 1984, false, sees, no, enc, no),
             None
         );
-        assert!(reference_write_rejection(&z, 7, false, yes, no, enc, yes).is_some());
-        assert!(reference_write_rejection(&z, 1111, false, yes, no, enc, yes).is_some());
+        assert!(reference_write_rejection(&z, 7, false, sees, no, enc, yes).is_some());
+        assert!(reference_write_rejection(&z, 1111, false, sees, no, enc, yes).is_some());
         // Writer: a reaction passes; a plaintext comment does not.
         assert_eq!(
-            reference_write_rejection(&z, 7, false, yes, yes, enc, no),
+            reference_write_rejection(&z, 7, false, sees, yes, enc, no),
             None
         );
         assert_eq!(
-            reference_write_rejection(&z, 1111, false, yes, yes, enc, no),
+            reference_write_rejection(&z, 1111, false, sees, yes, enc, no),
             Some("blocked: encrypted zone requires zone-key ciphertext")
         );
         assert_eq!(
-            reference_write_rejection(&z, 1111, false, yes, yes, enc, yes),
+            reference_write_rejection(&z, 1111, false, sees, yes, enc, yes),
             None
         );
         // Admins skip the access check but not the ciphertext rule.
-        assert!(reference_write_rejection(&z, 1111, true, no, no, enc, no).is_some());
-        // Unknown targets: refused unless admin.
-        assert!(
-            reference_write_rejection(&RefScope::Unknown, 7, false, yes, yes, enc, yes).is_some()
-        );
+        assert!(reference_write_rejection(&z, 1111, true, blind, no, enc, no).is_some());
+        // Unknown targets: refused, whoever writes.
+        for kind in [7u64, 1111, 1984] {
+            for is_admin in [true, false] {
+                assert_eq!(
+                    reference_write_rejection(
+                        &RefScope::Unknown,
+                        kind,
+                        is_admin,
+                        sees,
+                        yes,
+                        enc,
+                        yes
+                    ),
+                    Some("blocked: referenced event unknown"),
+                    "kind {kind}, admin {is_admin}"
+                );
+            }
+        }
         assert_eq!(
-            reference_write_rejection(&RefScope::Unknown, 7, true, yes, yes, enc, yes),
+            reference_write_rejection(&RefScope::Unscoped, 1111, false, blind, no, enc, no),
             None
         );
-        assert_eq!(
-            reference_write_rejection(&RefScope::Unscoped, 1111, false, no, no, enc, no),
-            None
-        );
+    }
+
+    /// A failed lookup is never read as "not an encrypted post": a readable
+    /// comment on one is refused to admins when the lookup works, so nobody
+    /// writes about a target the relay could not look up.
+    #[test]
+    fn nobody_writes_about_a_target_that_could_not_be_looked_up() {
+        let yes = |_: &str| true;
+        let no = |_: &str| false;
+        let sees = |_: &Limit| true;
+        for kind in [7u64, 1111, 1984] {
+            for is_admin in [true, false] {
+                for ciphertext in [true, false] {
+                    assert_eq!(
+                        reference_write_rejection(
+                            &RefScope::Unavailable,
+                            kind,
+                            is_admin,
+                            sees,
+                            yes,
+                            no,
+                            |_| ciphertext
+                        ),
+                        Some(REFERENCE_LOOKUP_REFUSAL),
+                        "kind {kind}, admin {is_admin}"
+                    );
+                }
+            }
+        }
+        // Read as an unknown target is: by its author and admins.
+        let read = |admin: bool, author: bool| {
+            let mut ctx = viewer(&["m"], true);
+            ctx.is_admin = admin;
+            let d = reference_read_decision(&RefScope::Unavailable, &zones(), &ctx, author);
+            matches!(d, ReadDecision::Deliver)
+        };
+        assert!(!read(false, false));
+        assert!(read(true, false) && read(false, true));
     }
 
     #[test]
@@ -9675,9 +10198,10 @@ mod channel_placement_tests {
     //! Security review F2 (and finding 3): a kind-42 must be placed in a real
     //! channel named by its exact id, and a reply's topic must be a kind-42
     //! in that same channel.
-    use super::channel_write_rejection;
+    use super::{channel_write_rejection, TargetLookupError};
+    use TargetLookupError::{Missing, Unavailable};
 
-    fn ok(c: &[&str]) -> Result<Vec<String>, ()> {
+    fn ok(c: &[&str]) -> Result<Vec<String>, TargetLookupError> {
         Ok(c.iter().map(|s| s.to_string()).collect())
     }
 
@@ -9692,11 +10216,29 @@ mod channel_placement_tests {
 
     #[test]
     fn an_unknown_or_non_channel_target_is_refused() {
-        for known in [Err(()), ok(&[]), ok(&["other"]), ok(&["chan", "other"])] {
+        for known in [
+            Err(Missing),
+            ok(&[]),
+            ok(&["other"]),
+            ok(&["chan", "other"]),
+        ] {
             assert!(
                 channel_write_rejection("chan", &known, None).is_some(),
                 "{known:?}"
             );
+        }
+    }
+
+    #[test]
+    fn a_failed_lookup_is_refused_as_one_to_try_again() {
+        let failed = Err(Unavailable);
+        for reason in [
+            channel_write_rejection("chan", &failed, None),
+            channel_write_rejection("chan", &ok(&["chan"]), Some(&failed)),
+        ] {
+            let reason = reason.unwrap();
+            assert!(reason.starts_with("error: "), "{reason}");
+            assert!(reason.ends_with("try again"), "{reason}");
         }
     }
 
@@ -9708,7 +10250,12 @@ mod channel_placement_tests {
 
     #[test]
     fn a_topic_outside_the_channel_or_unknown_is_refused() {
-        for target in [Err(()), ok(&[]), ok(&["other"]), ok(&["chan", "other"])] {
+        for target in [
+            Err(Missing),
+            ok(&[]),
+            ok(&["other"]),
+            ok(&["chan", "other"]),
+        ] {
             assert!(
                 channel_write_rejection("chan", &ok(&["chan"]), Some(&target)).is_some(),
                 "{target:?}"

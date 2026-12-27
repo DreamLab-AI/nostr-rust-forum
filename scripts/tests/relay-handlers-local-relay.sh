@@ -2,7 +2,8 @@
 # The relay worker's handlers against a LOCAL relay worker: that they ask the
 # rules the unit tests cover (event shape, bans and their cache, the first
 # decision gate, a card's zone, the form of an approval request in both gate
-# modes, the admin routes' 404s, epoch recording).
+# modes, the admin routes' 404s, epoch recording, a deletion while an index is
+# missing, every post, card and calendar event a comment names, by any tag).
 #
 # Runs the relay with `wrangler dev --local` (workerd and miniflare, a local D1
 # under a throwaway directory, no remote binding, no credentials) and four
@@ -86,7 +87,7 @@ d1 nostr-bbs-relay "CREATE TABLE IF NOT EXISTS event_tags (event_id TEXT NOT NUL
   CREATE INDEX IF NOT EXISTS idx_event_tags_lookup ON event_tags(name, value, event_id); \
   CREATE INDEX IF NOT EXISTS idx_event_tags_event ON event_tags(event_id);"
 d1 nostr-bbs-auth "CREATE TABLE IF NOT EXISTS nip98_replay (event_id TEXT PRIMARY KEY, expires_at INTEGER NOT NULL);"
-zones='[{"id":"sealed","required_cohorts":["a"],"visibility":"hidden","encrypted":true},{"id":"plain","required_cohorts":["a"],"visibility":"hidden"},{"id":"other","required_cohorts":["b"],"visibility":"hidden"}]'
+zones='[{"id":"sealed","required_cohorts":["a"],"visibility":"hidden","encrypted":true},{"id":"plain","required_cohorts":["a"],"visibility":"hidden"},{"id":"business","required_cohorts":["business"],"visibility":"hidden"},{"id":"other","required_cohorts":["b"],"visibility":"hidden"}]'
 # Three switches written without quotes, which `--var` cannot say: it always
 # sends text. The test needs rotation to be on, and push makes its own tables.
 config="$worker/wrangler.unquoted.toml"
@@ -114,7 +115,7 @@ start_worker enforce
 
 now="$(date +%s)"
 d1 nostr-bbs-relay "INSERT INTO whitelist (pubkey, added_at, is_admin, cohorts) VALUES ('$admin_pk', $now, 1, '[]'), \
-  ('$member_pk', $now, 0, '[\"b\"]'), ('$writer_pk', $now, 0, '[\"a\"]'), \
+  ('$member_pk', $now, 0, '[\"b\"]'), ('$writer_pk', $now, 0, '[\"a\",\"business\"]'), \
   ('$reader_pk', $now, 0, '[\"a\"]'); \
   INSERT INTO agent_registry (pubkey, name, registered_by, registered_at) VALUES ('$member_pk', 'test', '$admin_pk', $now);"
 
@@ -154,4 +155,60 @@ if printf '%s\n' "$logged" | grep -qvxE 'kanban approval gate \(warn\): would re
   exit 1
 fi
 gate_log_names_nothing
+
+# An encrypted post in the encrypted zone, then the indexes its lookups name are
+# gone. Writer, reader and member may report (TL1), so that a report reaches its lookup;
+# the member was removed above and is let in again.
+RELAY_SEALED_ORIGINAL="$(openssl rand -hex 32)"
+export RELAY_SEALED_ORIGINAL
+envelope="$(openssl rand -hex 32)"
+late="$(openssl rand -hex 32)"
+stored_post() { # <id> <tags>
+  printf "INSERT INTO events (id, pubkey, created_at, kind, tags, content, sig) VALUES ('%s', '%s', %s, 42, '%s', 'x', '%s');" \
+    "$1" "$admin_pk" "$now" "$2" "$(printf '0%.0s' $(seq 1 128))"
+}
+sealed_tags="[[\"e\",\"$(printf 'c%.0s' $(seq 1 64))\",\"\",\"root\"],[\"zk\",\"sealed\",\"1\",\"$admin_pk\"],[\"sealed\",\"$RELAY_SEALED_ORIGINAL\",\"1\"]]"
+open_tags="[[\"e\",\"$(printf 'b%.0s' $(seq 1 64))\",\"\",\"root\"]]"
+open_posts="$(for i in $(seq 1 9); do stored_post "$(printf "${i}d%.0s" $(seq 1 32))" "$open_tags"; done)"
+d1 nostr-bbs-relay "$(stored_post "$envelope" "$sealed_tags") $open_posts \
+  INSERT INTO channel_zones (channel_id, zone) VALUES ('$(printf 'c%.0s' $(seq 1 64))', 'sealed'); \
+  UPDATE whitelist SET trust_level = 1 WHERE pubkey IN ('$writer_pk', '$reader_pk'); \
+  INSERT OR REPLACE INTO whitelist (pubkey, added_at, is_admin, cohorts, trust_level) VALUES ('$member_pk', $now, 0, '[\"b\"]', 1); \
+  DROP INDEX idx_event_tags_lookup; DROP INDEX idx_event_tags_event;"
+# copies <count>: whether so many copies of that post are stored.
+copies() {
+  d1 nostr-bbs-relay "SELECT 'copies' || '=' || COUNT(*) AS found FROM events WHERE id IN ('$envelope', '$late');"
+  grep -qF "copies=$1" "$state/d1.log"
+}
+kill "$wrangler_pid"
+wait "$wrangler_pid" 2>/dev/null || true
+start_worker warn
+run_test what_needs_an_encrypted_post_is_refused_while_an_index_is_missing
+grep -qF 'schema check: missing index idx_event_tags_lookup, idx_event_tags_event:' "$state/wrangler.log" \
+  || { log "the missing indexes are not logged"; exit 1; }
+copies 1 || { log "the encrypted post is not there"; exit 1; }
+d1 nostr-bbs-relay "SELECT 'refused' || '=' || COUNT(*) AS found FROM events WHERE kind IN (5, 7, 1111, 1984) AND instr(tags, '$RELAY_SEALED_ORIGINAL') > 0;"
+grep -qF 'refused=0' "$state/d1.log" || { log "a refused event is stored"; exit 1; }
+# The repair is the one the log gives.
+repair="$(sed -n 's/\x1b\[[0-9;]*m//g; s/^.*schema check: missing index .* Run: \(CREATE INDEX .*;\).*$/\1/p' "$state/wrangler.log" | head -1)"
+[ -n "$repair" ] || { log "the log gives no repair"; exit 1; }
+d1 nostr-bbs-relay "$repair"
+# The relay remembers a failed lookup for 5 seconds.
+sleep 6
+run_test every_post_named_counts_whoever_writes
+d1 nostr-bbs-relay "SELECT 'refused' || '=' || COUNT(*) AS found FROM events WHERE kind IN (7, 1111, 1984) AND instr(tags, '$RELAY_SEALED_ORIGINAL') > 0;"
+grep -qF 'refused=0' "$state/d1.log" || { log "a refused event is stored"; exit 1; }
+run_test every_form_of_reference_is_judged_by_where_it_leads
+run_test what_someone_cannot_read_they_cannot_write_about
+# A second copy, stored at the moment the deletion is.
+d1 nostr-bbs-relay "CREATE TRIGGER late_copy AFTER INSERT ON events WHEN NEW.kind = 5 BEGIN $(stored_post "$late" "$sealed_tags") END;"
+run_test a_moderators_deletion_of_an_encrypted_post_is_accepted
+# Both copies go just after the answer.
+for _ in $(seq 1 20); do
+  if copies 0; then break; fi
+  sleep 1
+done
+copies 0 || { log "an encrypted copy is still stored"; exit 1; }
+d1 nostr-bbs-relay "SELECT 'late' || '=' || COUNT(*) AS found FROM deleted_events WHERE id = '$late';"
+grep -qF 'late=1' "$state/d1.log" || { log "the second copy was never stored"; exit 1; }
 log "passed against $url"
