@@ -68,6 +68,9 @@ pub enum BakeError {
     /// The BootProfile could not be serialized or written to localStorage.
     #[error("failed to persist boot profile: {0}")]
     Storage(String),
+    /// The record is another account's, and the member chose to leave it.
+    #[error("{}", crate::auth::NOTHING_CHANGED)]
+    Declined,
     /// Another window has signed another account in, or signed this one out.
     #[error("this account is no longer the one signed in on this device")]
     NotSignedIn,
@@ -89,9 +92,15 @@ fn js_err(v: JsValue) -> BakeError {
 /// `nostr_bbs_sk`. `secret` is only borrowed; wasm-bindgen copies it across the
 /// JS boundary for the one `encrypt` call and the plaintext never lands in a
 /// durable buffer here.
+///
+/// There is one record: when it holds another account's key, the member is
+/// asked before it is overwritten.
 pub async fn bake(secret: &[u8; 32], zone_id: &str) -> Result<(), BakeError> {
     let account =
         nostr_bbs_core::keys::pubkey_hex(secret).map_err(|e| BakeError::Storage(e.to_string()))?;
+    if !crate::auth::may_take_app_key(&account).await {
+        return Err(BakeError::Declined);
+    }
     if !crate::auth::may_store_for(&account) {
         return Err(BakeError::NotSignedIn);
     }
@@ -152,10 +161,18 @@ pub async fn bake(secret: &[u8; 32], zone_id: &str) -> Result<(), BakeError> {
     Ok(())
 }
 
-/// Forum-side "Forget this device": delete the baked IndexedDB record and the
-/// localStorage BootProfile. BootProfile is removed first so a mid-failure never
+/// "Forget this device", for `account`: remove the installed app's key. When it
+/// is another account's, the member is asked first.
+pub async fn forget_app_key(account: &str) -> Result<(), BakeError> {
+    if !crate::auth::may_take_app_key(account).await {
+        return Err(BakeError::Declined);
+    }
+    unbake().await
+}
+
+/// Delete the baked IndexedDB record and the localStorage BootProfile. BootProfile is removed first so a mid-failure never
 /// leaves the app booting one-shot with no key to adopt.
-pub async fn unbake() -> Result<(), BakeError> {
+pub(crate) async fn unbake() -> Result<(), BakeError> {
     // Remove the boot trigger first (best-effort, sync).
     LocalStorage::delete(BOOTPROFILE_KEY);
 
@@ -175,53 +192,107 @@ pub async fn unbake() -> Result<(), BakeError> {
 /// Whether this origin currently carries a valid bake.
 ///
 /// Keys off the localStorage BootProfile — cheap, synchronous under the hood,
-/// and written last by [`bake`] / removed first by [`unbake`], so its presence
+/// and written last by [`bake`] / removed first by `unbake`, so its presence
 /// implies the IndexedDB key record is (or was) present. Avoids creating an
 /// empty `BAKED_DB` on devices that never installed.
 pub async fn is_baked() -> bool {
+    boot_profile().is_some()
+}
+
+/// The boot profile of the installed app, if this browser has a valid one.
+pub(crate) fn boot_profile() -> Option<BootProfile> {
     Area::Local
         .get_json::<String>(BOOTPROFILE_KEY)
         .and_then(|json| crate::boot_profile::parse_boot_profile(&json))
-        .is_some()
+}
+
+/// Write the account of the stored key into a boot profile that names none
+/// (they did not before November 2026). A key that cannot be read stays
+/// without a name, and counts as somebody else's.
+pub(crate) async fn name_account() {
+    let Some(unnamed) = boot_profile().filter(|p| p.pubkey.is_none()) else {
+        return;
+    };
+    let Some(secret) = adopt_baked_secret().await else {
+        return;
+    };
+    let Ok(account) = nostr_bbs_core::keys::pubkey_hex(&secret) else {
+        return;
+    };
+    // Unless it was removed or replaced while the key was read.
+    if boot_profile().as_ref() == Some(&unnamed) {
+        if let Ok(json) = serde_json::to_string(&unnamed.with_pubkey(account)) {
+            Area::Local.set_json(BOOTPROFILE_KEY, &json);
+        }
+    }
 }
 
 /// Pubkey the current bake is bound to, when the BootProfile records one.
 /// `None` for no bake, or a bake written before profiles carried a pubkey.
 pub fn baked_pubkey() -> Option<String> {
-    Area::Local
-        .get_json::<String>(BOOTPROFILE_KEY)
-        .and_then(|json| crate::boot_profile::parse_boot_profile(&json))
-        .and_then(|p| p.pubkey)
+    boot_profile().and_then(|p| p.pubkey)
 }
 
-/// Remove the boot trigger of the installed app at a sign-out, at once: a tab
-/// closed before the key itself is gone must not boot into the account. Not
-/// when the installed app is that of `next`, who is signing in. Returns whether
-/// the key is to be removed too ([`unbake`]).
-pub(crate) fn forget_for(next: Option<&str>) -> bool {
-    let is_next = |of: Option<String>| match (of, next) {
-        (Some(of), Some(next)) => of.eq_ignore_ascii_case(next),
-        // Written before profiles named their account: it may be `next`'s,
-        // whose installed app is signing in with that very key.
-        (None, Some(_)) => true,
-        (_, None) => false,
+/// How the browser's session ends, for the installed app's key.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Ending<'a> {
+    /// `account` signs out. The app of another account is left alone.
+    SignOut(Option<&'a str>),
+    /// This account takes the browser over, and the member has agreed to what
+    /// goes.
+    TakenBy(&'a str),
+}
+
+/// Remove the boot trigger of the installed app when the browser's session
+/// ends, at once: a tab closed before the key itself is gone must not boot into
+/// the account. Returns whether the key is to be removed too ([`unbake`]).
+pub(crate) fn forget_for(ending: Ending) -> bool {
+    let named = baked_pubkey();
+    let stays = match ending {
+        Ending::SignOut(me) => {
+            named.is_some_and(|of| !me.is_some_and(|me| of.eq_ignore_ascii_case(me)))
+        }
+        Ending::TakenBy(next) => {
+            boot_profile().is_none() || named.is_some_and(|of| of.eq_ignore_ascii_case(next))
+        }
     };
-    if is_next(baked_pubkey()) {
-        return false;
+    if !stays {
+        Area::Local.remove(BOOTPROFILE_KEY);
     }
-    Area::Local.remove(BOOTPROFILE_KEY);
-    true
+    !stays
 }
 
-/// READ side for the forum's own `?pwa=1` one-shot boot: decrypt and return
-/// the baked 32-byte secret, or `None` when nothing usable is stored.
-///
-/// Mirrors `nostr-bbs-bbs-client::pwa::unwrap_baked_secret` byte-for-byte
-/// (same record shape, same Reflect-built AES-GCM params as [`bake`]), so a
-/// key baked for either interface adopts in both — the installed app choice
-/// is purely which manifest the user installed from. Failures are quiet
-/// (`None`): the caller falls back to the normal login page.
-pub async fn adopt_baked_secret() -> Option<zeroize::Zeroizing<[u8; 32]>> {
+/// Decrypt and return the baked 32-byte secret, or `None` when nothing usable
+/// is stored. Failures are quiet: the caller falls back to its sign-in page.
+/// Both clients open the installed app through
+/// [`crate::auth::AuthStore::open_installed_app`], so a key baked for either
+/// interface opens both.
+pub(crate) async fn adopt_baked_secret() -> Option<zeroize::Zeroizing<[u8; 32]>> {
+    #[cfg(not(target_arch = "wasm32"))]
+    return for_tests::secret();
+    #[cfg(target_arch = "wasm32")]
+    read_record().await
+}
+
+/// The key record off the browser, where there is no IndexedDB.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod for_tests {
+    use std::cell::Cell;
+    thread_local! {
+        static RECORD: Cell<Option<[u8; 32]>> = const { Cell::new(None) };
+    }
+    pub(super) fn secret() -> Option<zeroize::Zeroizing<[u8; 32]>> {
+        RECORD.with(Cell::get).map(zeroize::Zeroizing::new)
+    }
+    /// Make `secret` the stored key.
+    #[cfg(test)]
+    pub(crate) fn store(secret: Option<[u8; 32]>) {
+        RECORD.with(|r| r.set(secret));
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn read_record() -> Option<zeroize::Zeroizing<[u8; 32]>> {
     use zeroize::Zeroize;
 
     let db = open_baked_db().await.ok()?;

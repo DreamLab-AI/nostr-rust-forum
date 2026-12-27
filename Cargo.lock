@@ -3226,7 +3226,6 @@ dependencies = [
  "wasm-bindgen-futures",
  "web-sys",
  "worker",
- "zeroize",
 ]
 
 [[package]]

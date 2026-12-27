@@ -466,6 +466,14 @@ mod tests {
     }
 
     #[test]
+    fn each_administrator_has_their_own_list_of_seen_members() {
+        let seen: HashSet<String> = ["cc".repeat(32)].into();
+        save_seen("aa", &seen);
+        assert_eq!(load_seen("aa"), seen);
+        assert!(load_seen("bb").is_empty());
+    }
+
+    #[test]
     fn members_only_cohort_is_awaiting() {
         let users = vec![user("a", &["members"], false)];
         assert_eq!(awaiting_zone_access(&users, &gate()).len(), 1);

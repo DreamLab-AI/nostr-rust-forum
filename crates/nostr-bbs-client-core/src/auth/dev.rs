@@ -117,7 +117,7 @@ pub fn dev_login(store: &AuthStore, identity_index: usize) {
         .into(),
     );
 
-    if let Err(e) = store.make_way_for(&pubkey) {
+    if let Err(e) = store.make_way_for(&pubkey, &super::replace::Agreed::default()) {
         web_sys::console::error_1(&format!("[dev-auth] {e}").into());
         return;
     }

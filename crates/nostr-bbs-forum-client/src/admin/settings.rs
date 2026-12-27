@@ -10,6 +10,8 @@ use wasm_bindgen_futures::spawn_local;
 
 use crate::auth::nip98::{fetch_with_nip98_get_signer, fetch_with_nip98_post_signer};
 use crate::auth::use_auth;
+use nostr_bbs_client_core::utils::host::now_ms;
+use nostr_bbs_client_core::utils::web_storage::Area;
 
 // -- Types --------------------------------------------------------------------
 
@@ -206,12 +208,6 @@ const CACHE_TTL_MS: f64 = 5.0 * 60.0 * 1000.0; // 5 minutes
 
 // -- localStorage cache -------------------------------------------------------
 
-fn get_local_storage() -> Option<web_sys::Storage> {
-    web_sys::window()
-        .and_then(|w| w.local_storage().ok())
-        .flatten()
-}
-
 #[derive(Serialize, Deserialize)]
 struct CachedSettings {
     /// The administrator who read them.
@@ -222,26 +218,21 @@ struct CachedSettings {
 }
 
 fn load_cached_settings(reader: &str) -> Option<Vec<SettingEntry>> {
-    let storage = get_local_storage()?;
-    let raw = storage.get_item(CACHE_KEY).ok()??;
-    let cached: CachedSettings = serde_json::from_str(&raw).ok()?;
-    let now = js_sys::Date::now();
-    if cached.reader != reader || now - cached.timestamp > CACHE_TTL_MS {
+    let cached: CachedSettings = serde_json::from_str(&Area::Local.get(CACHE_KEY)?).ok()?;
+    if cached.reader != reader || now_ms() - cached.timestamp > CACHE_TTL_MS {
         return None;
     }
     Some(cached.settings)
 }
 
 fn save_cached_settings(reader: &str, settings: &[SettingEntry]) {
-    if let Some(storage) = get_local_storage() {
-        let cached = CachedSettings {
-            reader: reader.to_string(),
-            settings: settings.to_vec(),
-            timestamp: js_sys::Date::now(),
-        };
-        if let Ok(json) = serde_json::to_string(&cached) {
-            let _ = storage.set_item(CACHE_KEY, &json);
-        }
+    let cached = CachedSettings {
+        reader: reader.to_string(),
+        settings: settings.to_vec(),
+        timestamp: now_ms(),
+    };
+    if let Ok(json) = serde_json::to_string(&cached) {
+        Area::Local.set(CACHE_KEY, &json);
     }
 }
 
@@ -655,5 +646,23 @@ fn category_icon(category: &str) -> impl IntoView {
                 <polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/>
             </svg>
         }.into_any(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cached_settings_are_shown_only_to_the_administrator_who_read_them() {
+        let entry = SettingEntry {
+            key: "k".into(),
+            value: "v".into(),
+            category: "c".into(),
+            description: String::new(),
+        };
+        save_cached_settings("aa", &[entry]);
+        let read = |reader| load_cached_settings(reader).map(|s| s.len());
+        assert_eq!((read("aa"), read("bb")), (Some(1), None));
     }
 }

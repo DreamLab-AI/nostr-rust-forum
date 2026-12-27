@@ -25,6 +25,7 @@ pub fn SignInNotice() -> impl IntoView {
     let can_ask = move || sign_in.shown.get().is_some_and(|s| s.can_ask);
     let signed_out = use_auth().signed_out_notice();
     let keys = use_key_check_line();
+    let name_wanted = expect_context::<crate::app::NameWanted>().of(&use_auth());
     let can_check = move || keys.shown.with(|s| s.as_ref().is_some_and(|s| s.can_ask));
 
     view! {
@@ -65,6 +66,21 @@ pub fn SignInNotice() -> impl IntoView {
                         >
                             {move || keys.shown.get().map(|s| s.button)}
                         </button>
+                    </div>
+                </div>
+            </Show>
+            <Show when=move || name_wanted.get()>
+                <div class="max-w-5xl mx-auto mt-4 px-4" data-testid="name-wanted">
+                    <div class="glass-card p-4 flex flex-wrap items-center justify-between gap-3">
+                        <p class="text-sm text-amber-200 flex-1 min-w-[16rem]">
+                            "You have no name here yet, so others see a shortened key. You may not be able to post before you have saved a profile with a name."
+                        </p>
+                        <A
+                            href=base_href("/settings")
+                            attr:class="border border-gray-600 hover:border-gray-400 text-gray-200 hover:text-white text-sm px-3 py-1.5 rounded transition-colors"
+                        >
+                            "Choose a name"
+                        </A>
                     </div>
                 </div>
             </Show>

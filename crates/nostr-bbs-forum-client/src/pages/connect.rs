@@ -16,7 +16,7 @@
 //!   for ANY identity already on this device (live session, persisted session
 //!   of any kind, stored key, installed-app bake; see
 //!   `AuthStore::prior_identity`). If one belongs to another account, the
-//!   member must confirm the switch. A scan usually opens a fresh tab whose
+//!   member must confirm the switch; the question does not say whose it is. A scan usually opens a fresh tab whose
 //!   sessionStorage is empty, so a live-session check alone would miss it.
 //! * **Import through the existing path.** `login_with_local_key` does the
 //!   NIP-19 decode and curve checks; nothing is hand-rolled here.
@@ -30,7 +30,7 @@ use leptos_router::NavigateOptions;
 use zeroize::Zeroizing;
 
 use crate::app::base_href;
-use crate::auth::{use_auth, PriorIdentity};
+use crate::auth::{use_auth, PriorIdentity, CANCEL, CONTINUE, REMOVE_QUESTION};
 use crate::components::welcome_onboarding::WelcomeOnboarding;
 use crate::utils::connect_link;
 
@@ -41,8 +41,6 @@ enum ConnectState {
     Working,
     /// Another account is on this device: ask first.
     Confirm {
-        /// Short form of the other account's npub, when known.
-        other: Option<String>,
         /// Short form of the npub the code signs in as.
         incoming: String,
     },
@@ -110,10 +108,12 @@ pub fn ConnectPage() -> impl IntoView {
         };
         state.set(ConnectState::Working);
         auth.clear_error();
-        match auth.login_with_local_key(&key) {
-            Ok(()) => welcome(),
-            Err(e) => state.set(ConnectState::Error(e)),
-        }
+        leptos::task::spawn_local(async move {
+            match auth.login_with_local_key(&key).await {
+                Ok(()) => welcome(),
+                Err(e) => state.set(ConnectState::Error(e)),
+            }
+        });
     };
 
     // Sign the other account out, its stored keys settled as at any sign-out,
@@ -169,8 +169,7 @@ pub fn ConnectPage() -> impl IntoView {
         leptos::task::spawn_local(async move {
             match auth.prior_identity(&incoming).await {
                 PriorIdentity::None | PriorIdentity::Same => import(),
-                PriorIdentity::Other(other) => state.set(ConnectState::Confirm {
-                    other: other.as_deref().map(short_npub),
+                PriorIdentity::Other => state.set(ConnectState::Confirm {
                     incoming: short_npub(&incoming),
                 }),
             }
@@ -197,29 +196,27 @@ pub fn ConnectPage() -> impl IntoView {
                         </div>
                     }.into_any(),
 
-                    ConnectState::Confirm { other, incoming } => view! {
+                    ConnectState::Confirm { incoming } => view! {
                         <div class="bg-gray-800/30 border border-amber-600/60 rounded-2xl p-6 space-y-5" data-testid="connect-confirm">
-                            <h1 class="text-xl font-bold text-white">"Switch account on this device?"</h1>
+                            <h1 class="text-xl font-bold text-white">{REMOVE_QUESTION.title}</h1>
                             <p class="text-sm text-gray-300">
-                                "This device is already signed in as "
-                                <span class="font-mono text-amber-300">{other.unwrap_or_else(|| "another account".into())}</span>
-                                ". The code you used signs in as "
+                                "The code you used signs in as "
                                 <span class="font-mono text-amber-300">{incoming}</span>"."
                             </p>
-                            <p class="text-xs text-gray-400">
-                                "Switching signs the other account out of this device. Only switch if you have its recovery key or sheet."
-                            </p>
+                            {REMOVE_QUESTION.text.iter().map(|t| view! {
+                                <p class="text-sm text-gray-300">{*t}</p>
+                            }).collect_view()}
                             <div class="flex flex-col gap-3">
                                 <button
-                                    on:click=switch
-                                    class="w-full bg-amber-500 hover:bg-amber-400 text-gray-900 font-semibold py-3 rounded-xl text-sm"
-                                    data-testid="connect-switch"
-                                >"Switch to this account"</button>
-                                <button
                                     on:click=keep_current
-                                    class="w-full border border-gray-600 text-gray-200 hover:bg-gray-700/50 py-3 rounded-xl text-sm"
+                                    class="w-full bg-amber-500 hover:bg-amber-400 text-gray-900 font-semibold py-3 rounded-xl text-sm"
                                     data-testid="connect-keep"
-                                >"Keep the current account"</button>
+                                >{CANCEL}</button>
+                                <button
+                                    on:click=switch
+                                    class="w-full border border-gray-600 text-gray-200 hover:bg-gray-700/50 py-3 rounded-xl text-sm"
+                                    data-testid="connect-switch"
+                                >{CONTINUE}</button>
                             </div>
                         </div>
                     }.into_any(),
