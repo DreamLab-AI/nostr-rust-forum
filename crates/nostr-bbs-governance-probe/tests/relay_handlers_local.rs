@@ -1851,6 +1851,71 @@ fn a_count_over_many_channels_is_of_what_its_reader_may_read() {
     });
 }
 
+/// The script has registered an inbox key for the reader. A private message to it
+/// is found and counted for its owner, and for nobody else.
+#[test]
+#[ignore = "needs a local relay: scripts/tests/relay-handlers-local-relay.sh"]
+fn a_message_to_an_inbox_key_is_found_by_its_owner() {
+    let url = local_relay();
+    let inbox = std::env::var("RELAY_INBOX_KEY").unwrap();
+    let [writer, reader, member, one_time] = ["WRITER", "READER", "MEMBER", "ONE_TIME"]
+        .map(|who| Identity::from_env(&format!("RELAY_{who}_SK")).unwrap());
+    on_one_thread(async {
+        let mut writing = RelaySession::connect(&url, &writer).await.unwrap();
+        let wrap = |to: &str, at: u64| signed(&one_time, 1059, at, &[&["p", to]], "sealed");
+        let mine = wrap(&inbox, now_secs() - 5);
+        // Later, and for somebody else.
+        let theirs = wrap(member.pubkey(), now_secs());
+        for message in [&mine, &theirs] {
+            accepted(&writing.publish(message, &writer).await.unwrap());
+        }
+        let asked = [
+            json!({ "ids": [mine.id] }),
+            json!({ "ids": [mine.id, theirs.id], "limit": 1 }),
+            json!({ "kinds": [1059], "ids": [mine.id] }),
+        ];
+        for (who, finds) in [(&reader, &mine.id), (&member, &theirs.id)] {
+            let mut session = RelaySession::connect(&url, who).await.unwrap();
+            for filter in &asked {
+                let found = session.query(filter.clone()).await.unwrap();
+                let found: Vec<&String> = found.iter().map(|e| &e.id).collect();
+                let named = filter["ids"].as_array().unwrap().contains(&json!(finds));
+                let expected: Vec<&String> = named.then_some(finds).into_iter().collect();
+                assert_eq!(found, expected, "{filter}");
+                assert_eq!(counted(&mut session, filter).await, json!(found.len()));
+            }
+        }
+    });
+}
+
+/// The script has stored three open posts of somebody, and later ones in a zone, more
+/// than the relay looks at. Their card shows each viewer what they may read.
+#[test]
+#[ignore = "needs a local relay: scripts/tests/relay-handlers-local-relay.sh"]
+fn a_card_counts_the_posts_its_viewer_may_read() {
+    let base = local_relay().replacen("ws://", "http://", 1);
+    let author = std::env::var("RELAY_CARD_AUTHOR").unwrap();
+    let url = format!("{base}/api/profile-stats?pubkey={author}");
+    let [reader, member] =
+        ["READER", "MEMBER"].map(|who| Identity::from_env(&format!("RELAY_{who}_SK")).unwrap());
+    on_one_thread(async {
+        let http = Http::new().unwrap();
+        for (viewer, posts, truncated) in [
+            (None, 3, false),
+            (Some(&member), 3, false),
+            (Some(&reader), 5000, true),
+        ] {
+            let card = match viewer {
+                None => http.get_plain(&url).await.unwrap(),
+                Some(who) => http.get_signed(who, &url).await.unwrap(),
+            };
+            assert_eq!(card.status, 200, "{}", card.body);
+            assert_eq!(card.body["post_count"], json!(posts), "{}", card.body);
+            assert_eq!(card.body["truncated"], json!(truncated));
+        }
+    });
+}
+
 /// The script made the admin flags unreadable: what takes an admin is refused for
 /// now, not for want of one.
 #[test]

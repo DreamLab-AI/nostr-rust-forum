@@ -38,23 +38,27 @@ fn key(c: char) -> String {
 }
 
 /// Every channel an event may name.
-const CHANNELS: [char; 10] = ['1', '2', '3', '4', 'b', 'c', 'd', 'e', 'f', '8'];
+const CHANNELS: [char; 11] = ['1', '2', '3', '4', 'b', 'c', 'd', 'e', 'f', '8', '9'];
 
-const ROWS: [(char, &str); 5] = [
+const ROWS: [(char, &str); 6] = [
     ('1', "open"),
     ('2', "locked"),
     ('3', "hidden"),
     ('4', "not-configured"),
     ('b', "hidden"),
+    ('9', "open"),
 ];
 
-/// Channels c, d and f are pinned, e is pinned twice, 8 is in no zone. Channel c has
-/// a row too, which the pin overrules. A pin holds in any case, a row in its own.
+/// Channels c, d and f are pinned, e is pinned twice, 8 is in no zone. Channel 9 is
+/// named by pins that cannot be read, so nobody reads it whatever its row says.
+/// Channel c has a row too, which the pin overrules. A pin holds in any case, a row
+/// in its own.
 fn zones() -> ZoneConfig {
     let raw = json!([
         {"id": "open", "visibility": "public", "required_cohorts": [], "channels": [key('d'), key('e')]},
         {"id": "locked", "visibility": "locked", "required_cohorts": ["a"], "channels": [key('e'), key('f')]},
         {"id": "hidden", "visibility": "hidden", "required_cohorts": ["b"], "channels": [key('c')]},
+        {"id": "broken", "visibility": "public", "required_cohorts": [], "channels": [key('9'), 9]},
     ]);
     ZoneConfig::from_json(&raw.to_string())
 }
@@ -209,6 +213,13 @@ fn viewers() -> Vec<Viewer> {
     good.reads_reports = true;
     all.push(good);
     all.push(viewer(Some('a'), Some('a'), &["a"], false).with(vec![key('c')], true));
+    // An inbox key that is not among those whose wraps are read, revoked for
+    // instance, with the feature on and off.
+    for read_set in [Some(crate::recipient_keys::read_set(&key('a'), &[])), None] {
+        let mut left = viewer(Some('a'), Some('a'), &["a"], false).with(vec![key('c')], true);
+        left.read_set = read_set;
+        all.push(left);
+    }
     let mut older = viewer(None, None, &[], false);
     older.mode = AuthMode::Allowlist;
     all.push(older);

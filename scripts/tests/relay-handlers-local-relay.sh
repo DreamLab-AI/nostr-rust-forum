@@ -96,13 +96,13 @@ config="$worker/wrangler.unquoted.toml"
 sed -E -e '/^(ZONE_ROTATION|PUSH)_ENABLED *=/d' \
   -e 's/^\[vars\].*/&\nZONE_ROTATION_ENABLED = true\nENCRYPTION_ENABLED = true\nPUSH_ENABLED = true/' wrangler.toml >"$config"
 grep -qx 'ZONE_ROTATION_ENABLED = true' "$config" || { log "no [vars] in wrangler.toml"; exit 1; }
-# start_worker <approval gate mode>
+# start_worker <approval gate mode> [more arguments]
 start_worker() {
   log "starting wrangler dev --local on $url, approval gate $1"
   wrangler dev --local --ip 127.0.0.1 --port "$port" --persist-to "$state" \
     --var "RELAY_URL:$url" --var "RATE_LIMIT_MSGS_PER_SEC:100000" --var "AUTH_MODE:nip42" \
     --var "ZONE_CONFIG:$zones" --config "$config" \
-    --var "JEV_TRIAGE:0" --var "KANBAN_APPROVAL_GATE:$1" \
+    --var "JEV_TRIAGE:0" --var "KANBAN_APPROVAL_GATE:$1" "${@:2}" \
     >"$state/wrangler.log" 2>&1 &
   wrangler_pid=$!
   for _ in $(seq 1 "$start_wait"); do
@@ -221,7 +221,22 @@ d1 nostr-bbs-relay "UPDATE whitelist SET silenced = 0 WHERE pubkey = '$admin_pk'
 # The relay remembers who is an admin, so it starts anew, and the flags go after that.
 kill "$wrangler_pid"
 wait "$wrangler_pid" 2>/dev/null || true
-start_worker warn
+start_worker warn --var "RECIPIENT_KEYS_ENABLED:true"
+# An inbox key of the reader's. Then three posts of somebody in a channel of no zone,
+# and later ones in the reader's zone, more than a card is made from.
+RELAY_INBOX_KEY="$(openssl rand -hex 32)"
+RELAY_CARD_AUTHOR="$(openssl rand -hex 32)"
+export RELAY_INBOX_KEY RELAY_CARD_AUTHOR
+card_posts() { # <id prefix> <first second> <channel digit> <how many>
+  printf "INSERT INTO events (id, pubkey, created_at, kind, tags, content, sig) \
+    WITH RECURSIVE n(v) AS (SELECT 1 UNION ALL SELECT v + 1 FROM n WHERE v < %s) \
+    SELECT printf('%s%%062d', v), '%s', %s + v, 42, '[[\"e\",\"%s\",\"\",\"root\"]]', '', '' FROM n;" \
+    "$4" "$1" "$RELAY_CARD_AUTHOR" "$2" "$(printf "$3%.0s" $(seq 1 64))"
+}
+d1 nostr-bbs-relay "INSERT INTO recipient_keys (key, owner_pubkey, role, created_at) VALUES ('$RELAY_INBOX_KEY', '$reader_pk', 'inbox', $now); \
+  $(card_posts ca 1000 b 3) $(card_posts cb 2000 d 5001)"
+run_test a_message_to_an_inbox_key_is_found_by_its_owner
+run_test a_card_counts_the_posts_its_viewer_may_read
 d1 nostr-bbs-relay "ALTER TABLE whitelist RENAME COLUMN is_admin TO was_admin;"
 run_test what_takes_an_admin_can_be_tried_again_while_nobody_knows_who_is_one
 d1 nostr-bbs-relay "ALTER TABLE whitelist RENAME COLUMN was_admin TO is_admin;"
