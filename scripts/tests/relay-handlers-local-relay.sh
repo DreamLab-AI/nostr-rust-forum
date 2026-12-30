@@ -202,6 +202,20 @@ d1 nostr-bbs-relay "SELECT 'refused' || '=' || COUNT(*) AS found FROM events WHE
 grep -qF 'refused=0' "$state/d1.log" || { log "a refused event is stored"; exit 1; }
 run_test every_form_of_reference_is_judged_by_where_it_leads
 run_test what_someone_cannot_read_they_cannot_write_about
+reports() { RELAY_ADMIN_READS="$1" run_test a_report_is_read_by_its_writer_and_an_admin_in_good_standing; }
+reports yes
+for state_of_admin in "suspended_until = 99999999999" "suspended_until = NULL, silenced = 1"; do
+  d1 nostr-bbs-relay "UPDATE whitelist SET $state_of_admin WHERE pubkey = '$admin_pk';"
+  reports no
+done
+d1 nostr-bbs-relay "UPDATE whitelist SET silenced = 0 WHERE pubkey = '$admin_pk';"
+# The relay remembers who is an admin, so it starts anew, and the flags go after that.
+kill "$wrangler_pid"
+wait "$wrangler_pid" 2>/dev/null || true
+start_worker warn
+d1 nostr-bbs-relay "ALTER TABLE whitelist RENAME COLUMN is_admin TO was_admin;"
+run_test what_takes_an_admin_can_be_tried_again_while_nobody_knows_who_is_one
+d1 nostr-bbs-relay "ALTER TABLE whitelist RENAME COLUMN was_admin TO is_admin;"
 # A second copy, stored at the moment the deletion is.
 d1 nostr-bbs-relay "CREATE TRIGGER late_copy AFTER INSERT ON events WHEN NEW.kind = 5 BEGIN $(stored_post "$late" "$sealed_tags") END;"
 run_test a_moderators_deletion_of_an_encrypted_post_is_accepted

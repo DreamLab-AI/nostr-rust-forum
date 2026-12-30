@@ -41,7 +41,7 @@ sequenceDiagram
 | `nostr-bbs-auth-worker` | D1 (DB, RELAY_DB), KV (SESSIONS, POD_META, KV), R2 (PODS) | WebAuthn passkey registration and authentication, PRF-based Nostr key derivation, NIP-98 token issuance and verification, first-user-is-admin flow, governance REST API (agent registry, broker cases/decisions, role management), rate limiting |
 | `nostr-bbs-relay-worker` | D1, Durable Objects | NIP-01 WebSocket relay, event persistence, subscription management, hibernation-safe sessions, NIP-42 AUTH gate, whitelist/cohort enforcement, gating of NIP-29 admin kinds (no group semantics; NIP-29 is not advertised in NIP-11), Agent Control Surface event routing (kinds 31400-31405), agent registry gate, action request projection to broker_cases |
 | `nostr-bbs-pod-worker` | R2 (PODS), KV (POD_META), D1 (REPLAY_DB, RELAY_DB) | Solid pod CRUD, LDP container management, WAC access control, JSON Patch, conditional requests (ETag/If-Match), per-user quotas, WebID profiles, HTTP 402 micropayments |
-| `nostr-bbs-search-worker` | R2 (VECTORS), KV (SEARCH_CONFIG), D1 (REPLAY_DB), Workers AI (AI) | Admin-only vector indexing in the sharded RVF v2 format (1-bit codes with exact rescoring). `/search`, `/embed`, `/ingest` and `/admin/purge` all require a NIP-98 admin; there is no public search and no open `/embed`. Members search encrypted zones on their own device ([ADR-2047](adr/ADR-2047-sealed-per-zone-search-replaces-server-search-on-encrypted-zones.md)) |
+| `nostr-bbs-search-worker` | R2 (VECTORS), KV (SEARCH_CONFIG), D1 (REPLAY_DB; RELAY_DB, read only), Workers AI (AI) | Admin-only vector indexing in the sharded RVF v2 format (1-bit codes with exact rescoring). `/search`, `/embed`, `/ingest` and `/admin/purge` all require a NIP-98 admin of `ADMIN_PUBKEYS` who is neither suspended nor silenced, and answer 503 while that cannot be looked up; there is no public search and no open `/embed`. Members search encrypted zones on their own device ([ADR-2047](adr/ADR-2047-sealed-per-zone-search-replaces-server-search-on-encrypted-zones.md)) |
 | `nostr-bbs-preview-worker` | KV (RATE_LIMIT) | URL metadata extraction, Open Graph and oEmbed parsing, SSRF protection (private IP rejection, redirect limits), response caching |
 
 ## Pod Storage
@@ -192,7 +192,8 @@ panels and signs action responses.
 **Note (NIP-56/65/90):** NIP-56 reports (kind-1984) are relay-enforced: below TL1
 the relay refuses them, and an accepted report is projected into the `reports`
 table for the moderation queue and auto-hide (`relay_do/nip_handlers.rs`,
-`moderation.rs`). NIP-65 relay lists (kind-10002) are stored as replaceable events
+`moderation.rs`). Over `REQ`, `COUNT` and live delivery a report is shown only to its
+writer and to admins in good standing. NIP-65 relay lists (kind-10002) are stored as replaceable events
 with no NIP-65-specific validation. NIP-90 (data vending machines) is not
 implemented: the `nip90` module was removed in the R4 sweep, no DVM kind gets
 special handling (such events meet the same write gates as any other kind), and

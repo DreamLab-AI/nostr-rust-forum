@@ -97,6 +97,7 @@ fn a_sanctioned_admin_changes_no_pod() {
     let refusal = std::env::var("GATES_REFUSAL").unwrap();
     let id = |name: &str| Identity::from_env(&format!("GATES_{name}_SK")).unwrap();
     let (admin, stranger) = (id("ADMIN"), id("STRANGER"));
+    let listed = std::env::var("GATES_LISTED").is_ok();
     // Nobody's pod: nothing of the other tests' is changed.
     let pod = "0e".repeat(32);
     let status = match refusal.as_str() {
@@ -109,6 +110,42 @@ fn a_sanctioned_admin_changes_no_pod() {
             "/pods/{pod}/media/zones/films/{}",
             std::env::var("GATES_ZONE_VIDEO").unwrap()
         );
+        // Whoever keeps a zone's search files has them in their own pod.
+        let kept = |by: &Identity| format!("/pods/{}/media/zones/films/search/m.json", by.pubkey());
+        for method in ["PUT", "DELETE"] {
+            for by in [&admin, &stranger] {
+                let url = format!("{base}{}", kept(by));
+                let body = (method == "PUT").then(|| format!("{{\"n\":\"{refusal}\"}}"));
+                let token = by.nip98(&url, method, body.as_ref().map(|b| b.as_bytes()));
+                let request = match body {
+                    Some(body) => reqwest::Client::new()
+                        .put(&url)
+                        .header("Content-Type", "application/json")
+                        .body(body),
+                    None => reqwest::Client::new().delete(&url),
+                };
+                let answer = request.header("Authorization", token.unwrap()).send();
+                let answer = answer.await.unwrap();
+                let answered = answer.status().as_u16();
+                let said: serde_json::Value = answer.json().await.unwrap_or_default();
+                if by.pubkey() == stranger.pubkey() {
+                    assert_eq!((answered, &said["error"]), (403, &json!("Forbidden")));
+                } else if refusal.is_empty() {
+                    assert!(
+                        (200..300).contains(&answered),
+                        "{method}: {answered} {said}"
+                    );
+                } else {
+                    let near = refusal != "blocked: account suspended" || listed;
+                    let why = if near { &refusal } else { "Forbidden" };
+                    assert_eq!(
+                        (answered, &said["error"]),
+                        (status, &json!(why)),
+                        "{method}"
+                    );
+                }
+            }
+        }
         for (method, route) in [
             ("DELETE", file),
             ("POST", "/.quota".to_string()),
@@ -137,8 +174,10 @@ fn a_sanctioned_admin_changes_no_pod() {
                     "{route}: {answered} {said}"
                 );
             } else {
-                // Nobody suspended is let near a zone's files: its own answer.
+                // Nobody suspended is let near a zone's files: its own answer, but
+                // for an admin of `ADMIN_PUBKEYS`, whose row is not read there.
                 let zone = method == "DELETE" && refusal == "blocked: account suspended";
+                let zone = zone && !listed;
                 let why = if zone { "Forbidden" } else { &refusal };
                 assert_eq!(
                     (answered, said),
@@ -883,6 +922,45 @@ fn every_search_route_but_the_status_asks_for_an_admin() {
     });
 }
 
+/// The search worker's admin routes, for an admin in the state the script has set:
+/// each is refused with `GATES_REFUSAL`, or by none of that when it is empty. The
+/// status page is served in every state and names `GATES_MISSING`.
+#[test]
+#[ignore = "needs a local search worker: scripts/tests/worker-gates-local.sh"]
+fn a_sanctioned_admin_uses_no_search_route() {
+    let base = local("GATES_SEARCH");
+    let refusal = std::env::var("GATES_REFUSAL").unwrap();
+    let missing: Vec<String> = std::env::var("GATES_MISSING").into_iter().collect();
+    let id = |name: &str| Identity::from_env(&format!("GATES_{name}_SK")).unwrap();
+    let (admin, other) = (id("ADMIN"), id("OTHER"));
+    let status = match refusal.as_str() {
+        why if why.starts_with("error: ") => 503,
+        _ => 403,
+    };
+    on_one_thread(async {
+        let http = Http::new().unwrap();
+        for path in ["/search", "/embed", "/ingest", "/admin/purge"] {
+            let url = format!("{base}{path}");
+            // Whoever is no admin is told that, and nothing of the lookup.
+            let answer = http.post_signed(&other, &url, &json!({})).await.unwrap();
+            assert_eq!(answer.status, 403, "{path}: {}", answer.body);
+            assert_eq!(answer.body["error"], "Not authorized", "{path}");
+            assert_eq!(unsigned(&url).await, 401, "{path}");
+            let answer = http.post_signed(&admin, &url, &json!({})).await.unwrap();
+            if refusal.is_empty() {
+                let refused = [401, 403, 404, 503].contains(&answer.status);
+                assert!(!refused, "{path}: {} {}", answer.status, answer.body);
+            } else {
+                assert_eq!(answer.status, status, "{path}: {}", answer.body);
+                assert_eq!(answer.body["error"], json!(refusal), "{path}");
+            }
+        }
+        let answer = http.get_plain(&format!("{base}/status")).await.unwrap();
+        assert_eq!(answer.status, 200);
+        assert_eq!(answer.body["missingBindings"], json!(missing));
+    });
+}
+
 /// A kanban case is served to admins and whoever asked, and a kanban decision to
 /// admins; every other case and decision to any signed caller. The script stored
 /// one case of each form, all asked for by the owner, and three decisions.
@@ -952,6 +1030,24 @@ fn a_kanban_case_is_served_to_admins_and_whoever_asked() {
                 let count = ids(&answer, "decisions", "case_id").len();
                 assert_eq!(count, usize::from(decisions), "{name} {case}");
             }
+        }
+    });
+}
+
+/// The script made the admin flags unreadable: a case that is kept from the
+/// caller, one that is not and none at all have one answer.
+#[test]
+#[ignore = "needs a local auth worker: scripts/tests/worker-gates-local.sh"]
+fn a_case_and_none_look_alike_while_nobody_knows_who_is_an_admin() {
+    let base = local("GATES_AUTH");
+    let caller = Identity::from_env("GATES_OTHER_SK").unwrap();
+    on_one_thread(async {
+        let http = Http::new().unwrap();
+        for case in ["kanban-approval:1", "panel-1", "no-such-case"] {
+            let url = format!("{base}/api/governance/cases/{case}/rationale-check");
+            let body = json!({ "rationale": "a draft" });
+            let answer = http.post_signed(&caller, &url, &body).await.unwrap();
+            assert_eq!(answer.status, 503, "{case}: {}", answer.body);
         }
     });
 }

@@ -7,13 +7,44 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 
 ## [Unreleased]
 
+**Before deploying**
+
+- **Bind the relay's database to the search worker** before deploying it: a `[[d1_databases]]` entry `RELAY_DB` with the relay's
+  database, the same as the pod worker's. Without it `/search`, `/embed`, `/ingest` and `/admin/purge` answer 503, `/status` names
+  it under `missingBindings`, and nothing else changes. Members' search does not use these routes. A deployment without a search
+  worker has nothing to do.
+
+**Changes**
+
+- **A section's reply counts are kept, not counted again each time**, `nostr-bbs-relay-worker`. New table
+  `topic_reply_counts` with two triggers on `events` (migration 0022); the relay creates them itself on its first request
+  after a deploy.
+  - Counting every topic's replies for each `SECTION-STATS` answer was three quarters of the relay's database time. The
+    triggers now add and take away as posts are stored and removed, by whatever path ([ADR-2057](docs/adr/ADR-2057-the-database-keeps-each-topic-s-reply-count.md)).
+  - A topic is counted once, when it is first listed. A topic with replies that expire, or with something dated ahead of the
+    relay's clock, is still counted live.
+  - A topic that passes 1,000 replies after it was first counted keeps an exact count instead of losing it.
+- **Threads open without freezing the page or being turned away**, `nostr-bbs-client-core`, `nostr-bbs-forum-client`,
+  `nostr-bbs-relay-worker`. No schema change.
+  - The wallet validates its chains in slices of 8 ms and hands the page back between them (`wallet::chain::Replay`). Every
+    post loads the chains for its tips, and validating one of 8.9 MB in one go froze the page for over half a minute.
+  - A `TOPIC-PAGE` request that finds both walk slots taken waits for one, with at most 64 waiting, instead of being refused
+    at once with "try again".
+  - The client asks again after 0.7, 1.5 and 3 seconds when the relay answers `error` or `rate-limited`, and shows "This page
+    could not be loaded" only after the last.
+  - The service worker leaves requests it has no use for, such as the manifest, to the browser. A dropped one was an uncaught
+    "Failed to fetch" in `sw.js`.
+- **An admin's standing on the search worker**, `nostr-bbs-search-worker`. No schema change. Its four admin routes take an admin
+  of `ADMIN_PUBKEYS` who is neither suspended nor silenced, by the rule of the other workers. The worker only reads the relay's
+  database.
 - **The owner of a pod puts right an access rule that cannot be read or is missing**, `nostr-bbs-pod-worker`. No schema change.
   - A stored rule that is broken, too large or refused by the parser lets nobody in. The pod's owner, by the key the pod is
     named for, may put a rule that can be read over it, at a folder, a file or the pod's root, and may delete one that is not
     the root's.
   - Where a pod has no rule at its root, or only one that cannot be read in the older key-value store, the owner may put one
     there. An older rule that can be read stays in force.
-  - The rule at a pod's root is not deleted, by anybody: `405`. Another is put over it.
+  - A pod's root and the rule there are not deleted, by anybody: `405`. Another rule is put over the old one. Both name the
+    methods they take in `Allow`, and what they take in `Accept-Post` or `Accept-Put`.
   - Nobody else may do any of this, and until then every read and every other write is refused, the owner's too.
   - A rule that can be read stands, also one that leaves the owner out. The new rule must leave the owner in control, as always.
   - A repair goes over what it was let through for. If that has changed meanwhile the answer is `409`.
@@ -41,9 +72,8 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 - **The BBS shows nothing of an account that is only stored on the device**, `nostr-bbs-bbs-client`. While nobody is signed in
   its header, Settings, notifications, bookmarks and wallet are a visitor's. Settings says that an account is stored on this
   device and offers every way to sign in.
-- **Leaving a page early no longer stops the client**, both clients. A page's timer that fires after the page has been left
-  does nothing: on the login page within two and a half seconds of opening it, and on a note, the events list and two admin
-  lists within ten.
+- **A page's timer that fires after the page has been left does nothing**, both clients. This covers the login page, a note,
+  the events list and two admin lists.
 - **The relay socket always belongs to the account on the page**, `nostr-bbs-client-core` (both clients) and the forum's
   `/connect` page. No relay or schema change.
   - Switching account signs the first account out and opens a fresh page for the second
@@ -83,6 +113,18 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
   the member comes back to the topic, also after a reload, and a quote the member has removed stays removed.
 - **Only a private message that arrives after the member asked the poker house is taken for its answer**,
   `nostr-bbs-client-core`.
+- **An admin's standing, further**, `nostr-bbs-relay-worker`, `nostr-bbs-auth-worker`, `nostr-bbs-pod-worker`. No schema
+  change.
+  - A report (kind 1984) is shown to its writer and to admins in good standing, whether it is asked for, counted or sent as
+    it arrives.
+  - Writing or deleting a zone's search files in a pod is refused to whoever is suspended or silenced, an archivist too.
+  - What takes an admin is refused with "try again" when the relay cannot look up who is one: decisions, group actions,
+    topic groups and encrypted originals.
+  - A rationale check on a case that is kept from the caller, and on one that does not exist, have the same answer also while
+    the admin lookup fails.
+- **Each signed request has its own token**, `nostr-bbs-core`, `nostr-bbs-client-core`, `nostr-bbs-zone-migrate`,
+  `nostr-bbs-search-build`. `nip98::create_token` and `sign_request_header` add a `nonce` tag, so the same request sent twice
+  in one second has two tokens; `nip98::create_token_with_nonce` is new. `create_token_at` is unchanged.
 
 ## [1.0.0-beta.29] — 2026-12-27
 

@@ -195,17 +195,23 @@ pub enum Nip98Error {
 /// * `url` - The full request URL
 /// * `method` - HTTP method (GET, POST, etc.)
 /// * `body` - Optional request body (will be SHA-256 hashed for the payload tag)
+///
+/// No two tokens of one process are the same, so that a server which takes each
+/// token once takes the same request twice in a second ([`create_token_with_nonce`]).
 pub fn create_token(
     secret_key: &[u8; 32],
     url: &str,
     method: &str,
     body: Option<&[u8]>,
 ) -> Result<String, Nip98Error> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static MADE: AtomicU64 = AtomicU64::new(0);
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .expect("system clock before epoch")
-        .as_secs();
-    create_token_at(secret_key, url, method, body, now)
+        .expect("system clock before epoch");
+    let made = MADE.fetch_add(1, Ordering::Relaxed);
+    let nonce = format!("{}-{made}", now.as_nanos());
+    create_token_with_nonce(secret_key, url, method, body, now.as_secs(), &nonce)
 }
 
 /// Like [`create_token`] but accepts an explicit Unix timestamp.
@@ -219,6 +225,31 @@ pub fn create_token_at(
     body: Option<&[u8]>,
     created_at: u64,
 ) -> Result<String, Nip98Error> {
+    token(secret_key, url, method, body, created_at, None)
+}
+
+/// [`create_token_at`] with a `nonce` tag. Two requests that are alike in all
+/// else and made in one second are the same event without it, and a server that
+/// takes each token once refuses the second. Verifiers ignore the tag.
+pub fn create_token_with_nonce(
+    secret_key: &[u8; 32],
+    url: &str,
+    method: &str,
+    body: Option<&[u8]>,
+    created_at: u64,
+    nonce: &str,
+) -> Result<String, Nip98Error> {
+    token(secret_key, url, method, body, created_at, Some(nonce))
+}
+
+fn token(
+    secret_key: &[u8; 32],
+    url: &str,
+    method: &str,
+    body: Option<&[u8]>,
+    created_at: u64,
+    nonce: Option<&str>,
+) -> Result<String, Nip98Error> {
     let sk = SigningKey::from_bytes((secret_key).into())?;
     let pubkey = hex::encode(sk.verifying_key().to_bytes());
 
@@ -226,6 +257,9 @@ pub fn create_token_at(
         vec!["u".to_string(), url.to_string()],
         vec!["method".to_string(), method.to_string()],
     ];
+    if let Some(nonce) = nonce {
+        tags.push(vec!["nonce".to_string(), nonce.to_string()]);
+    }
 
     if let Some(body_bytes) = body {
         let hash = Sha256::digest(body_bytes);
@@ -680,6 +714,27 @@ mod tests {
 
     fn test_signing_key() -> SigningKey {
         SigningKey::from_bytes((&test_secret_key()).into()).unwrap()
+    }
+
+    /// A server takes each token once: the same request again needs another.
+    #[test]
+    fn the_same_request_twice_has_two_tokens() {
+        let (sk, url) = (test_secret_key(), "https://api.example.com/x");
+        let body = Some(b"{}".as_slice());
+        let made: Vec<String> = (0..3)
+            .map(|_| sign_request_header(&sk, url, "POST", body).unwrap())
+            .collect();
+        assert!(made[0] != made[1] && made[1] != made[2] && made[0] != made[2]);
+        for header in &made {
+            verify_token(header, url, "POST", body).unwrap();
+        }
+        let at = |nonce| create_token_with_nonce(&sk, url, "POST", body, 1_700_000_000, nonce);
+        let (one, two) = (at("1").unwrap(), at("2").unwrap());
+        assert_ne!(one, two);
+        for token in [one, two] {
+            let header = authorization_header(&token);
+            verify_token_at(&header, url, "POST", body, 1_700_000_000).unwrap();
+        }
     }
 
     // ── Roundtrip ──────────────────────────────────────────────────────
