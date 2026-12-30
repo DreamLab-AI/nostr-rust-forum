@@ -202,16 +202,14 @@ d1 nostr-bbs-relay "SELECT 'refused' || '=' || COUNT(*) AS found FROM events WHE
 grep -qF 'refused=0' "$state/d1.log" || { log "a refused event is stored"; exit 1; }
 run_test every_form_of_reference_is_judged_by_where_it_leads
 run_test what_someone_cannot_read_they_cannot_write_about
-# A channel of a zone that the writer and the reader are in.
+# A channel of a zone that the writer and the reader are in, and nine of no zone.
 d1 nostr-bbs-relay "INSERT INTO events (id, pubkey, created_at, kind, tags, content, sig) VALUES \
   ('$(printf 'd%.0s' $(seq 1 64))', '$admin_pk', $((now - 9000)), 40, '[]', '{\"name\":\"d\"}', '$(printf '0%.0s' $(seq 1 128))'); \
-  INSERT INTO channel_zones (channel_id, zone) VALUES ('$(printf 'd%.0s' $(seq 1 64))', 'plain');"
+  INSERT INTO channel_zones (channel_id, zone) VALUES ('$(printf 'd%.0s' $(seq 1 64))', 'plain'); \
+  INSERT INTO events (id, pubkey, created_at, kind, tags, content, sig) SELECT printf('%064d', value), \
+    '$admin_pk', $((now - 9000)), 40, '[]', '{\"name\":\"open\"}', '$(printf '0%.0s' $(seq 1 128))' \
+    FROM json_each('[0,1,2,3,4,5,6,7,9]');"
 run_test what_someone_cannot_read_changes_no_answer_of_theirs
-# Nine channels of no zone.
-for n in 0 1 2 3 4 5 6 7 9; do
-  d1 nostr-bbs-relay "INSERT INTO events (id, pubkey, created_at, kind, tags, content, sig) VALUES \
-    ('$(printf '%064d' "$n")', '$admin_pk', $((now - 9000)), 40, '[]', '{\"name\":\"$n\"}', '$(printf '0%.0s' $(seq 1 128))');"
-done
 run_test a_count_over_many_channels_is_of_what_its_reader_may_read
 reports() { RELAY_ADMIN_READS="$1" run_test a_report_is_read_by_its_writer_and_an_admin_in_good_standing; }
 reports yes
