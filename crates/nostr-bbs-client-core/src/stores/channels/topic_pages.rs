@@ -74,6 +74,21 @@ const PAGE_CACHE_PAGES: usize = 8;
 /// (the relay refuses a REQ when a connection briefly holds too many).
 const BODY_RETRIES: u8 = 1;
 
+/// How long to wait before each further try of a `TOPIC-PAGE` request the
+/// relay turned away for the moment ([`is_passing`]). Past the last one the
+/// refusal is shown.
+const VERB_RETRY_MS: [i32; 3] = [700, 1_500, 3_000];
+
+/// Whether a refusal says the relay could not answer just now (busy, a
+/// database error, too many messages this second), not that this reader may
+/// not have the page.
+fn is_passing(reason: &str) -> bool {
+    matches!(
+        reason.split(':').next().map(str::trim),
+        Some("error" | "rate-limited")
+    )
+}
+
 /// How many answer periods ([`TOPIC_PAGE_TIMEOUT_MS`] each) in a row a
 /// request may wait unsent (no open socket, or AUTH unresolved) before the
 /// page fails with [`NOT_CONNECTED_REASON`]: about a minute. The relay
@@ -310,7 +325,8 @@ impl OpenPage {
 /// Where the request of one open topic stands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase {
-    /// Waiting for the relay's NIP-11 document.
+    /// Waiting for the relay's NIP-11 document, or to ask again after a
+    /// passing refusal.
     Info,
     /// `TOPIC-PAGE` sent (or held for AUTH), not answered.
     Verb,
@@ -339,6 +355,8 @@ struct Request {
     verb: Option<String>,
     /// The body (or fallback) REQ's subscription id.
     body: Option<String>,
+    /// How many times the verb was asked again after a passing refusal.
+    retried: usize,
 }
 
 impl Request {
@@ -639,6 +657,7 @@ impl ChannelStore {
             reactions: use_context::<ReactionStore>(),
             verb: None,
             body: None,
+            retried: 0,
         };
         let previous = tp
             .requests
@@ -960,6 +979,9 @@ impl ChannelStore {
                 self.start_fallback(root, gen, why);
                 return;
             }
+            if is_passing(reason) && self.retry_topic_page(root, gen) {
+                return;
+            }
         }
         let state = TopicPageState::from_answer(&req.channel, root, reply);
         let Some(page) = state.page().cloned() else {
@@ -987,6 +1009,27 @@ impl ChannelStore {
             Some(raw) => self.settle_page(root, gen, page, raw, &req),
             None => self.request_body(root, gen, filters, BODY_RETRIES),
         }
+    }
+
+    /// Ask for request `gen`'s page again after a pause, the topic staying
+    /// pending meanwhile. `false` once [`VERB_RETRY_MS`] is used up.
+    fn retry_topic_page(&self, root: &str, gen: u64) -> bool {
+        let delay = self
+            .topic_pages
+            .with_request(root, gen, |r| {
+                let delay = VERB_RETRY_MS.get(r.retried).copied()?;
+                r.retried += 1;
+                r.phase = Phase::Info;
+                Some(delay)
+            })
+            .flatten();
+        let Some(delay) = delay else {
+            return false;
+        };
+        let store = *self;
+        let root = root.to_string();
+        after_ms(delay, move || store.send_topic_page(&root, gen, true));
+        true
     }
 
     /// Request `gen` failed with a reason the view shows.
@@ -2037,7 +2080,6 @@ mod tests {
         for reason in [
             "restricted: topic not readable",
             "auth-required: topic pages need an authenticated reader",
-            "error: topic pages unavailable, try again",
         ] {
             rig(true, |r| {
                 r.open(PageSelector::Last);
@@ -2060,6 +2102,43 @@ mod tests {
             other["keys"] = json!(["elsewhere"]);
             r.answer(other);
             assert_eq!(r.state(), TopicPageState::Failed("malformed answer".into()));
+        });
+    }
+
+    #[test]
+    fn a_busy_relay_is_asked_again_before_the_reader_is_told() {
+        let busy = "error: topic pages unavailable, try again";
+        for reason in [busy, "rate-limited: slow down"] {
+            rig(true, |r| {
+                r.open(PageSelector::Last);
+                r.refuse(reason);
+                assert_eq!(r.state(), TopicPageState::Pending, "{reason}");
+                assert_eq!(r.verb_frames().len(), 1, "not at once");
+                fire_timers(VERB_RETRY_MS[0]);
+                assert_eq!(r.verb_frames().len(), 2);
+                r.answer(answer(1, 1, &first_page(1), None));
+                assert_eq!(r.state().page().map(|p| p.page), Some(1));
+            });
+        }
+        // A relay that stays busy: the refusal is shown after the last try.
+        rig(true, |r| {
+            r.open(PageSelector::Last);
+            for delay in VERB_RETRY_MS {
+                r.refuse(busy);
+                assert_eq!(r.state(), TopicPageState::Pending);
+                fire_timers(delay);
+            }
+            r.refuse(busy);
+            assert_eq!(r.state(), TopicPageState::Failed(busy.to_string()));
+            assert_eq!(r.verb_frames().len(), 1 + VERB_RETRY_MS.len());
+        });
+        // The reader left during the pause: nothing more is sent.
+        rig(true, |r| {
+            r.open(PageSelector::Last);
+            r.refuse(busy);
+            r.store.close_topic_page(ROOT);
+            fire_timers(VERB_RETRY_MS[0]);
+            assert_eq!(r.verb_frames().len(), 1);
         });
     }
 
