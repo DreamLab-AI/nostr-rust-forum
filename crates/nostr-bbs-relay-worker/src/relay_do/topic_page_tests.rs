@@ -1652,6 +1652,43 @@ fn a_database_error_is_unavailable_and_is_not_remembered() {
 }
 
 #[test]
+fn topics_opened_together_are_all_answered() {
+    use std::future::Future;
+    // More topics at once than walk slots: the live failure answered the
+    // first two and told every other reader to try again.
+    let c = db();
+    let topics = 6u64;
+    for t in 0..topics {
+        store(&c, &[root(&hex(1 + t), C, 1_000 + t)]);
+        store(&c, &[reply(&hex(100 + t), C, &hex(1 + t), 2_000 + t)]);
+    }
+    let pages = TopicPages::default();
+    let s = Slow(Sqlite::new(&c));
+    let requests: Vec<_> = (0..topics)
+        .map(|t| Request {
+            channel: C.into(),
+            root: hex(1 + t),
+            selector: Selector::Last,
+        })
+        .collect();
+    let mut running: Vec<_> = requests
+        .iter()
+        .map(|q| Some(Box::pin(pages.serve(&s, q, NOW))))
+        .collect();
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    for _ in 0..10_000 {
+        for (t, slot) in running.iter_mut().enumerate() {
+            let Some(f) = slot else { continue };
+            if let std::task::Poll::Ready(reply) = f.as_mut().poll(&mut cx) {
+                assert_eq!(reply.expect("answered")["total"], 2, "topic {t}");
+                *slot = None;
+            }
+        }
+    }
+    assert!(running.iter().all(Option::is_none), "none left waiting");
+}
+
+#[test]
 fn a_busy_relay_refuses_a_missing_topic_like_a_gated_one() {
     let c = db();
     plain_topic(&c, 5);
@@ -1660,6 +1697,7 @@ fn a_busy_relay_refuses_a_missing_topic_like_a_gated_one() {
     let held: Vec<_> = (0..MAX_CONCURRENT)
         .map(|n| pages.hold_slot(&format!("other-{n}")))
         .collect();
+    pages.fill_queue();
     let ask = |root_id: &str| {
         let q = Request {
             channel: C.into(),

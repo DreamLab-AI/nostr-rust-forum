@@ -110,6 +110,9 @@ without one request per topic, and without breaking the stored message database.
    `until`), so a reply dated ahead of the relay's clock is not counted twice with the client's own additions. An
    `INDEXED BY` failure reading "no such index" or "no query solution" falls back to the walk.
 
+   **Amended by [ADR-2057](ADR-2057-the-database-keeps-each-topic-s-reply-count.md) (2026-12-30):** the count walk now runs
+   only for a topic whose stored count does not answer. The database keeps the counts.
+
    **Migration 0017** (`crates/nostr-bbs-relay-worker/migrations/0017_topic_root_channel_index.sql`, additive and
    idempotent, not in `ensure_schema`, applied by the operator):
 

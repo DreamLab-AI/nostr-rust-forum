@@ -1,20 +1,38 @@
 <div align="center">
 
+<img src="crates/nostr-bbs-forum-client/assets/icons/icon.svg" width="72" height="72" alt="nostr-rust-forum icon">
+
 # nostr-rust-forum
 
 ### A Rust community kit for Nostr messaging, access control and agent governance
 
-[Start](#quick-start) · [Architecture](#architecture) · [Governance](#signed-governance) · [Interop](#interoperability-and-deployment-profiles) · [Status](#working-status) · [Setup](SETUP.md)
+**Rust + WASM + Cloudflare Workers** · **AGPL-3.0 / MIT-Apache core** · [`v1.0.0-beta.29`](CHANGELOG.md) · **Stratum `alpha.31` &amp; `solid-pod-rs` `alpha.30`**
+
+[Preview](#preview) · [Quick start](#quick-start) · [Architecture](#architecture) · [Governance](#signed-governance) · [Interop](#interoperability-and-deployment-profiles) · [VisionFlow](#where-it-sits-in-visionflow) · [Status](#working-status)
 
 </div>
 
-**Build a community where people and agents publish signed events under explicit access rules.** The kit supplies forum and retro browser clients, a relay, auth/pod/search/preview workers, shared libraries and operator tools. Branding, zones and deployment values belong in an operator configuration rather than a fork of the protocol implementation.
+**Build a community where people and agents publish signed events under explicit access rules.** The kit supplies forum and retro BBS browser clients, a Nostr relay, auth/pod/search/preview workers, four published library crates (`nostr-bbs-core`, `-config`, `-mesh`, `-rate-limit`) and operator tools. Branding, zones and deployment bindings live in an operator overlay rather than a fork of the protocol implementation.
 
-Use it for a layered community, team discussion, private messaging or a review surface for agent proposals. A signature identifies a key; roles and policy decide what that key may do. It does not by itself prove a human participated or that an approved action happened.
+- **Threaded discussions & moderation:** Suggest related titles while posting, merge topics within a section in time order, reverse merges cleanly, and track per-reader unread markers across both the forum and retro BBS.
+- **Encrypted zones & sealed client search:** Separate `public`, `locked` and `hidden` zones by cohort policy, with client-side sealed index search on encrypted zones ([ADR-2047](docs/adr/ADR-2047-sealed-per-zone-search-replaces-server-search-on-encrypted-zones.md)).
+- **Signed agent governance:** Kinds `31400`–`31405` let registered agents publish review panels and action requests for authorised human reviewers to sign.
+- **Stratum federated workspaces:** Operators can enable cross-federation [Stratum](https://github.com/DreamLab-AI/stratum) (`alpha.31`) BBS text sessions, capybara voice, node telemetry and private member pod storage ([ADR-2045](docs/adr/ADR-2045-stratum-node-replaces-native-pod-tier.md), [ADR-2046](docs/adr/ADR-2046-share-the-terminal-look-and-browser-auth-with-stratum.md)).
 
-- **Keep discussions together.** Suggest related titles as people post, merge topics within a section and read replies in time order. Moderators can reverse a merge.
-- **Pick up where you left off.** Per-reader markers highlight unseen threads in both the forum and retro BBS.
-- **Connect a Stratum workspace.** Operators can enable BBS text sessions, voice with an animated capybara, node telemetry and delegated administration.
+## Preview
+
+| Zones & cohort locking | Topic view & composer |
+|---|---|
+| ![Forum zones view with public, Friends and locked Family and DreamLab zones](docs/screenshots/forum-zones-friends-view.webp) | ![Friends section chat and message composer](docs/screenshots/forum-section-friends-chat.webp) |
+
+<details>
+<summary><strong>Events &amp; free/busy calendar projection</strong></summary>
+
+![Forum events view showing full detail and free/busy projections](docs/screenshots/forum-events-freebusy-friends.webp)
+
+</details>
+
+*Captures from an operator-branded forum deployment showing zone locking, discussions and calendar projections.*
 
 ## Quick start
 
@@ -161,11 +179,18 @@ lists breaking library changes, and `[1.0.0-beta.29]` the current release; open 
 deployment of `fd31193`; the rest of that work has not been re-verified live for this page. The [decision
 ledger](docs/adr/README.md) records decisions, implementation and activation on independent axes.
 
+**Upgrading to [`v1.0.0-beta.29`](CHANGELOG.md):** The relay, auth and pod workers share the rules for suspended and silenced administrators — deploy all three together, [check pending relay indexes](docs/runbooks/applying-pending-relay-schema-changes.md), and keep the four published library crates pinned in step.
+
 ## Where it sits in VisionFlow
 
-[VisionFlow](https://github.com/DreamLab-AI/VisionFlow) owns the estate architecture. This kit owns communication and review surfaces; [DreamLab's website](https://github.com/DreamLab-AI/dreamlab-ai-website) consumes selected revisions and supplies its operator overlay. Agentbox (now a private repository; its public successor is [Stratum](https://github.com/DreamLab-AI/stratum)) runs agents and product-specific bridges; [VisionClaw](https://github.com/DreamLab-AI/VisionClaw) owns knowledge application and mutation paths. [solid-pod-rs](https://github.com/DreamLab-AI/solid-pod-rs) supplies foundation functionality with tier-specific consumption.
-
-An event signed here does not establish every other service's state. The estate's compatibility and acceptance records describe those seams.
+| Sibling | Relationship |
+|---|---|
+| [VisionFlow](https://github.com/DreamLab-AI/VisionFlow) | Ecosystem canon, compatibility matrix and governance diagrams ([NF-06](https://github.com/DreamLab-AI/VisionFlow/blob/main/docs/diagrams/nostr-rust-forum/06-agent-control-surface-31400-31405.md)) |
+| [dreamlab-ai-website](https://github.com/DreamLab-AI/dreamlab-ai-website) | Branded operator deployment pinning this kit's source commit and library crates |
+| [Stratum](https://github.com/DreamLab-AI/stratum) (`0.1.0-alpha.31`) | Supplies node and animation crates for federated BBS/voice/telemetry workspaces and private member pods |
+| [solid-pod-rs](https://github.com/DreamLab-AI/solid-pod-rs) (`0.5.0-alpha.30`) | Supplies the Worker-compatible Solid pod and WAC primitives |
+| [VisionClaw](https://github.com/DreamLab-AI/VisionClaw) | Knowledge application consuming signed governance events (`31400`–`31405`) for reviewed corpus mutations |
+| [sidestr-rs](https://github.com/DreamLab-AI/sidestr-rs) | Optional sidechain and settlement integration for community value-transfer workflows |
 
 ## Documentation, credit and licence
 
