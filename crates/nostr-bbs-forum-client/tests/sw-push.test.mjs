@@ -285,7 +285,16 @@ test('the shell documents are never cache-first', async () => {
     const w = makeWorker({ cfg: CFG, drain: {} });
     w.stored.set('https://forum.example' + p, { from: 'cache', status: 200, headers: new Headers() });
     const res = await w.fetchEvent(p);
-    assert.equal(res.from, 'network', p);
+    // Unanswered by the worker: the browser fetches it, and a dropped request
+    // is not an uncaught error of the worker.
+    assert.equal(res?.from ?? 'network', 'network', p);
+  }
+});
+
+test('requests the worker has no use for are left to the browser', async () => {
+  const w = makeWorker({ cfg: CFG, drain: 'network-error' });
+  for (const p of ['/community/manifest.webmanifest', '/community/data.json']) {
+    assert.equal(await w.fetchEvent(p), undefined, p);
   }
 });
 

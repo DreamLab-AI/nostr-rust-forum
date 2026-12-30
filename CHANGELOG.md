@@ -7,6 +7,17 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 
 ## [Unreleased]
 
+- **Threads open without freezing the page or being turned away**, `nostr-bbs-client-core`, `nostr-bbs-forum-client`,
+  `nostr-bbs-relay-worker`. No schema change.
+  - The wallet validates its chains in slices of 8 ms and hands the page back between them (`wallet::chain::Replay`). Every
+    post loads the chains for its tips, and validating one of 8.9 MB in one go froze the page for over half a minute.
+  - A `TOPIC-PAGE` request that finds both walk slots taken waits for one, with at most 64 waiting, instead of being refused
+    at once with "try again".
+  - The client asks again after 0.7, 1.5 and 3 seconds when the relay answers `error` or `rate-limited`, and shows "This page
+    could not be loaded" only after the last.
+  - The service worker leaves requests it has no use for, such as the manifest, to the browser. A dropped one was an uncaught
+    "Failed to fetch" in `sw.js`.
+
 ## [1.0.0-beta.29] — 2026-12-27
 
 `nostr-bbs-core`, `-config`, `-mesh` and `-rate-limit` are published at this version. `-core` and `-rate-limit` each gain a
