@@ -3614,9 +3614,8 @@ impl NostrRelayDO {
         // If they turn out not to read it, the answer is read again without.
         let mut viewer = readable_by(ctx, zones, read_set, self.auth_mode(), ctx.is_admin);
         let events = self.query_events_checked(filters, &viewer).await?;
-        let of_others = |e: &NostrEvent| {
-            e.kind == KIND_REPORT_NIP56 && !viewer.own_keys.iter().any(|k| *k == e.pubkey)
-        };
+        let of_others =
+            |e: &NostrEvent| e.kind == KIND_REPORT_NIP56 && !viewer.own_keys.contains(&e.pubkey);
         if !events.iter().any(of_others) || self.reads_reports(ctx).await {
             return Ok(events);
         }
