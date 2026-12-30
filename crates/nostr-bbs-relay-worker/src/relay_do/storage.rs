@@ -197,6 +197,18 @@ impl Stored {
     }
 }
 
+/// What [`NostrRelayDO::count_channel_messages_cached`] found.
+pub(crate) enum MessageCount {
+    /// `(own channel, n)` for each channel, and the messages that expire.
+    Groups(Vec<(String, u64)>, Vec<NostrEvent>),
+    /// More channels than get a zone lookup each, or more expiring messages than
+    /// are kept: whoever asks is answered from what they may read
+    /// ([`NostrRelayDO::count_readable`]).
+    Spread,
+    /// The request itself is not one a snapshot serves.
+    NotKept,
+}
+
 impl NostrRelayDO {
     pub(crate) async fn save_event(&self, event: &NostrEvent, treatment: EventTreatment) -> Stored {
         let db = match self.env.d1("DB") {
@@ -498,28 +510,26 @@ impl NostrRelayDO {
     ///   a little before it subtracts the gap, both through the
     ///   `(name, value, created_at)` index.
     ///
-    /// `Ok(None)`: not cacheable (`value` not a 64-hex id), so the caller
-    /// takes the generic path. `Err`: D1 could not answer, and the caller
-    /// must not report a count.
+    /// `Err`: D1 could not answer, and the caller must not report a count.
     pub(crate) async fn count_channel_messages_cached(
         &self,
         value: &str,
         since: Option<u64>,
         until: Option<u64>,
-    ) -> std::result::Result<Option<(Vec<(String, u64)>, Vec<NostrEvent>)>, String> {
+    ) -> std::result::Result<MessageCount, String> {
         use super::read_cache::{
             count_key, merge_groups, plan_count, subtract_groups, CountPlan, COUNT_MAX_TS,
         };
         const FAILED: &str = "count read failed";
         let Some(key) = count_key(value, since) else {
-            return Ok(None);
+            return Ok(MessageCount::NotKept);
         };
         let until = until.map(|u| u.min(COUNT_MAX_TS));
         let now = auth::js_now_secs();
         let snap = self.count_snapshot(&key, value, now).await?;
         // Too many expiring rows to keep: the snapshot cannot serve counts.
         let Some(base_rows) = snap.exceptions.clone() else {
-            return Ok(None);
+            return Ok(MessageCount::Spread);
         };
         let (groups, rows) = match plan_count(&snap, until) {
             CountPlan::Delta { from } => {
@@ -546,9 +556,27 @@ impl NostrRelayDO {
             // A request ending long before the snapshot: not served here
             // (uncached and attacker-triggerable); the generic path is
             // row-capped.
-            CountPlan::Fresh => return Ok(None),
+            CountPlan::Fresh => return Ok(MessageCount::NotKept),
         };
-        Ok(Some((groups, drop_expired(rows, now))))
+        if groups.len() > filter::COUNT_MAX_GROUPS {
+            return Ok(MessageCount::Spread);
+        }
+        Ok(MessageCount::Groups(groups, drop_expired(rows, now)))
+    }
+
+    /// How many messages naming `value` the viewer may read, and whether there
+    /// are more than were counted (`filter::build_readable_count`).
+    pub(crate) async fn count_readable(
+        &self,
+        value: &str,
+        since: Option<u64>,
+        until: Option<u64>,
+        viewer: &Readable,
+    ) -> Option<(u64, bool)> {
+        let q = filter::build_readable_count(value, since, until, auth::js_now_secs(), viewer);
+        let n = self.run_count_groups(&q).await?.first()?.1;
+        let most = filter::READABLE_COUNT_MAX;
+        Some((n.min(most), n > most))
     }
 
     /// The current snapshot for `key`, rolled forward when old: memory, else

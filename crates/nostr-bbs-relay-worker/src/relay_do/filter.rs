@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use nostr_bbs_core::event::NostrEvent;
 use serde::{Deserialize, Serialize};
 
-use super::readable::Readable;
+use super::readable::{Readable, ZoneLookup};
 
 // ---------------------------------------------------------------------------
 // NIP-01 filter type
@@ -211,7 +211,15 @@ pub(crate) fn build_filter_query(
         text = Some(format!("events.content LIKE {ph} ESCAPE '\\'"));
     }
     let doc = format!("?{}", b.params.len() + 1);
-    let readable = viewer.and_then(|v| v.condition(filter.kinds.as_deref(), &doc));
+    let few = driver
+        .as_ref()
+        .is_some_and(|(_, values)| values.len() <= MAX_UNION_BRANCHES);
+    let lookup = if few || filter.ids.is_some() {
+        ZoneLookup::EachRow
+    } else {
+        ZoneLookup::Once
+    };
+    let readable = viewer.and_then(|v| v.condition(filter.kinds.as_deref(), &doc, lookup));
     let limits_viewer = readable.is_some();
     if let Some((condition, document)) = readable {
         if let Some(document) = document {
@@ -304,8 +312,12 @@ pub(crate) fn build_filter_query(
 /// The channel a channel-scoped kind-42 belongs to, in SQL over `events.tags`:
 /// the same rule as [`channel_tag`] (the first `e` tag marked `root`, else the
 /// first `e` tag), so a count can apply that channel's read gate exactly as
-/// `authorize_event` does per event.
-pub(crate) const SQL_CHANNEL_TAG: &str = "COALESCE(\
+/// `authorize_event` does per event. A post whose very first tag is that marked
+/// one, as the clients write it, is answered from that tag without a walk over
+/// the others.
+pub(crate) const SQL_CHANNEL_TAG: &str = "CASE WHEN json_extract(events.tags, '$[0][0]') = 'e' \
+       AND json_extract(events.tags, '$[0][3]') = 'root' \
+     THEN json_extract(events.tags, '$[0][1]') ELSE COALESCE(\
      (SELECT json_extract(j.value, '$[1]') FROM json_each(events.tags) j \
       WHERE json_type(j.value) = 'array' AND json_array_length(j.value) >= 2 \
         AND json_extract(j.value, '$[0]') = 'e' AND json_extract(j.value, '$[3]') = 'root' \
@@ -313,7 +325,7 @@ pub(crate) const SQL_CHANNEL_TAG: &str = "COALESCE(\
      (SELECT json_extract(j.value, '$[1]') FROM json_each(events.tags) j \
       WHERE json_type(j.value) = 'array' AND json_array_length(j.value) >= 2 \
         AND json_extract(j.value, '$[0]') = 'e' \
-      ORDER BY j.key LIMIT 1))";
+      ORDER BY j.key LIMIT 1)) END";
 
 /// The value of an event's first `p` tag, in SQL: whom a gift wrap is for
 /// (`gift_wrap_recipient`).
@@ -352,7 +364,8 @@ pub struct ChannelCountQueries {
 /// The most own-channel groups a fast COUNT resolves (one zone lookup each).
 /// A channel count has one group and a topic count one per channel its
 /// replies sit in (one); more means events crafted to spread over made-up
-/// channels, and the caller falls back to the generic, row-capped path.
+/// channels, and the caller counts what its reader may read in one statement
+/// ([`build_readable_count`]).
 pub const COUNT_MAX_GROUPS: usize = 8;
 
 /// The `created_at` of the tag row `?4` rows into `#e = ?1` within
@@ -399,6 +412,49 @@ pub fn build_channel_count(
             sql: format!("SELECT {EVENT_COLUMNS} {from} AND {SQL_HAS_EXPIRATION}"),
             params,
         },
+    }
+}
+
+/// The most messages [`build_readable_count`] counts; more are reported as
+/// approximate.
+pub const READABLE_COUNT_MAX: u64 = 10_000;
+
+/// How many kind-42s naming `value` in an `e` tag `viewer` may read and have not
+/// expired at `now`, as one row like [`ChannelCountQueries::grouped`]: for a
+/// value whose messages sit in more channels than [`COUNT_MAX_GROUPS`]. Stops at
+/// one more than [`READABLE_COUNT_MAX`].
+pub(crate) fn build_readable_count(
+    value: &str,
+    since: Option<u64>,
+    until: Option<u64>,
+    now: u64,
+    viewer: &Readable,
+) -> FilterQuery {
+    let mut b = Binds { params: Vec::new() };
+    let v = b.text(value);
+    let mut conds = String::new();
+    if let Some(s) = since {
+        conds.push_str(&format!(" AND d.created_at >= {}", b.int(s as i64)));
+    }
+    if let Some(u) = until {
+        conds.push_str(&format!(" AND d.created_at <= {}", b.int(u as i64)));
+    }
+    conds.push_str(&format!(" AND NOT {}", sql_expired(&b.int(now as i64))));
+    let doc = format!("?{}", b.params.len() + 1);
+    if let Some((condition, document)) = viewer.condition(Some(&[42]), &doc, ZoneLookup::Once) {
+        conds.push_str(&format!(" AND ({condition})"));
+        if let Some(document) = document {
+            b.text(&document);
+        }
+    }
+    FilterQuery {
+        sql: format!(
+            "SELECT 'all' AS ch, COUNT(*) AS n FROM (SELECT DISTINCT events.id \
+             FROM event_tags d CROSS JOIN events ON events.id = d.event_id \
+             WHERE d.name = 'e' AND d.value = {v} AND events.kind = 42{conds} LIMIT {})",
+            READABLE_COUNT_MAX + 1
+        ),
+        params: b.params,
     }
 }
 

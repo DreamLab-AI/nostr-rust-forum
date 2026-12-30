@@ -35,6 +35,7 @@ use super::reference_lookup::{
     address_lookup, address_of, has_own_places, resolve, zone_and_venue, Answered, Limit, Person,
     Place, Placement, ReferencePage, Stored, ZoneRule,
 };
+use super::storage::MessageCount;
 use super::NostrRelayDO;
 use super::{kanban_gate, kanban_zone};
 
@@ -3524,7 +3525,7 @@ impl NostrRelayDO {
     /// be stale or empty at subscribe time, or a key registered a moment later
     /// would sit behind a dead subscription. Isolation is the per-event check
     /// (`gift_wrap_readable_by_any`, first `p` against set A at delivery time).
-    fn gate_kind_1059_filters_with(
+    pub(crate) fn gate_kind_1059_filters_with(
         filters: Vec<NostrFilter>,
         session_pubkey: &Option<String>,
         read_set: Option<&[String]>,
@@ -4483,8 +4484,6 @@ impl NostrRelayDO {
         }
 
         if let Some((value, since, until)) = filter::channel_count_target(&filters) {
-            // More own channels than COUNT_MAX_GROUPS (one zone lookup each)
-            // means crafted spread; the generic path's row cap bounds that.
             let cached = match self
                 .count_channel_messages_cached(&value, since, until)
                 .await
@@ -4498,9 +4497,16 @@ impl NostrRelayDO {
                     return;
                 }
             };
-            if let Some((groups, exceptions)) =
-                cached.filter(|(g, _)| g.len() <= filter::COUNT_MAX_GROUPS)
-            {
+            if let MessageCount::Spread = cached {
+                let mode = self.auth_mode();
+                let viewer = readable_by(&ctx, &zones, read_set.as_deref(), mode, false);
+                match self.count_readable(&value, since, until, &viewer).await {
+                    Some((n, cut)) => Self::send(ws, &count_answer(sub_id, n, cut)),
+                    None => Self::send_closed(ws, sub_id, COUNT_BUSY_REASON),
+                }
+                return;
+            }
+            if let MessageCount::Groups(groups, exceptions) = cached {
                 let mut count = 0u64;
                 for (channel, n) in groups {
                     let zone = self.cached_channel_zone(&channel, &zones).await;

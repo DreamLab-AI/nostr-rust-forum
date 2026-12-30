@@ -6,12 +6,13 @@ use nostr_bbs_core::event::NostrEvent;
 use rusqlite::{types::Value, Connection};
 use serde_json::json;
 
-use super::super::filter::{self, build_filter_query, NostrFilter, SqlParam};
+use super::super::filter::{self, build_filter_query, build_readable_count, NostrFilter, SqlParam};
 use super::super::nip42::{protected_read_permitted_with_keys, AuthMode, PROTECTED_READ_KINDS};
 use super::super::nip_handlers::{
     channel_read_decision_for, gift_wrap_readable_by, gift_wrap_readable_by_any, readable_by,
     ReadDecision, ViewerContext,
 };
+use super::super::NostrRelayDO;
 use crate::zone_config::{ChannelPin, ZoneConfig};
 
 /// A small generator: the same stores on every run.
@@ -36,20 +37,24 @@ fn key(c: char) -> String {
     c.to_string().repeat(64)
 }
 
-const ROWS: [(char, &str); 4] = [
+/// Every channel an event may name.
+const CHANNELS: [char; 9] = ['1', '2', '3', '4', 'b', 'c', 'd', 'e', '8'];
+
+const ROWS: [(char, &str); 5] = [
     ('1', "open"),
     ('2', "locked"),
     ('3', "hidden"),
     ('4', "not-configured"),
+    ('b', "hidden"),
 ];
 
-/// Channels 5 and 6 are pinned, 7 is pinned twice, 8 is in no zone. Channel 5 has
-/// a row too, which the pin overrules.
+/// Channels c and d are pinned, e is pinned twice, 8 is in no zone. Channel c has
+/// a row too, which the pin overrules. A pin holds in any case, a row in its own.
 fn zones() -> ZoneConfig {
     let raw = json!([
-        {"id": "open", "visibility": "public", "required_cohorts": [], "channels": [key('6'), key('7')]},
-        {"id": "locked", "visibility": "locked", "required_cohorts": ["a"], "channels": [key('7')]},
-        {"id": "hidden", "visibility": "hidden", "required_cohorts": ["b"], "channels": [key('5')]},
+        {"id": "open", "visibility": "public", "required_cohorts": [], "channels": [key('d'), key('e')]},
+        {"id": "locked", "visibility": "locked", "required_cohorts": ["a"], "channels": [key('e')]},
+        {"id": "hidden", "visibility": "hidden", "required_cohorts": ["b"], "channels": [key('c')]},
     ]);
     ZoneConfig::from_json(&raw.to_string())
 }
@@ -64,11 +69,16 @@ fn db(events: &[NostrEvent]) -> Connection {
     for s in tags.chain(&crate::PAGING_INDEX_STMTS) {
         c.execute_batch(s).unwrap();
     }
+    for index in ["created", "kind", "pubkey", "replaceable"] {
+        let name = format!("EXISTS idx_events_{index} ON");
+        let made = crate::ENSURE_INDEX_STMTS.iter().find(|s| s.contains(&name));
+        c.execute_batch(made.unwrap()).unwrap();
+    }
     let zones = crate::ENSURE_CREATE_STMTS
         .iter()
         .find(|s| s.contains("EXISTS channel_zones"));
     c.execute_batch(zones.unwrap()).unwrap();
-    for (channel, zone) in ROWS.into_iter().chain([('5', "open")]) {
+    for (channel, zone) in ROWS.into_iter().chain([('c', "open")]) {
         let row = [key(channel), zone.to_string()];
         c.execute(
             "INSERT INTO channel_zones (channel_id, zone) VALUES (?1, ?2)",
@@ -106,6 +116,13 @@ fn ids(c: &Connection, q: &filter::FilterQuery) -> Vec<String> {
     let mut statement = c.prepare(&q.sql).unwrap();
     let rows = statement.query_map(rusqlite::params_from_iter(bind(&q.params)), |r| r.get("id"));
     rows.unwrap().map(Result::unwrap).collect()
+}
+
+/// The number a count's statement gives.
+fn first_n(c: &Connection, q: &filter::FilterQuery) -> usize {
+    let binds = rusqlite::params_from_iter(bind(&q.params));
+    c.query_row(&q.sql, binds, |r| r.get::<_, i64>("n"))
+        .unwrap() as usize
 }
 
 struct Viewer {
@@ -211,7 +228,7 @@ impl Viewer {
 
 fn store(dice: &mut Dice) -> Vec<NostrEvent> {
     let people = ['a', 'b', 'c', 'd', 'e'].map(key);
-    let channels = ['1', '2', '3', '4', '5', '6', '7', '8'].map(key);
+    let channels = CHANNELS.map(key);
     let mut kinds = vec![1, 7, 40, 41, 42, 42, 42, 1059, 1984, 1984];
     kinds.extend(PROTECTED_READ_KINDS);
     (0..60)
@@ -219,7 +236,11 @@ fn store(dice: &mut Dice) -> Vec<NostrEvent> {
             let kind = dice.of(&kinds);
             let mut tags: Vec<Vec<String>> = Vec::new();
             for _ in 0..dice.below(4) {
-                let mut tag = vec!["e".to_string(), dice.of(&channels)];
+                let mut channel = dice.of(&channels);
+                if dice.below(6) == 0 {
+                    channel = channel.to_uppercase();
+                }
+                let mut tag = vec!["e".to_string(), channel];
                 if dice.below(3) == 0 {
                     tag.extend(["".into(), dice.of(&["root", "reply"]).to_string()]);
                 }
@@ -238,13 +259,14 @@ fn store(dice: &mut Dice) -> Vec<NostrEvent> {
             }
             // A definition is its channel.
             let id = match (kind, n) {
-                (40, 0..=7) => channels[n].clone(),
+                (40, 0..=8) => channels[n].clone(),
                 _ => format!("{n:064x}"),
             };
             NostrEvent {
                 id,
                 pubkey: dice.of(&people),
-                created_at: 1000 + n as u64,
+                // Some in the same second.
+                created_at: 1000 + n as u64 / 2,
                 kind,
                 tags,
                 content: dice.of(&["red", "green red", "blue"]).to_string(),
@@ -256,7 +278,7 @@ fn store(dice: &mut Dice) -> Vec<NostrEvent> {
 
 fn asked(dice: &mut Dice, events: &[NostrEvent]) -> NostrFilter {
     let people = ['a', 'b', 'c', 'd', 'e'].map(key);
-    let channels = ['1', '2', '3', '4', '5', '6', '7', '8'].map(key);
+    let channels = CHANNELS.map(key);
     let mut f = serde_json::Map::new();
     let all: Vec<String> = events.iter().map(|e| e.id.clone()).collect();
     if dice.below(5) == 0 {
@@ -279,10 +301,10 @@ fn asked(dice: &mut Dice, events: &[NostrEvent]) -> NostrFilter {
         f.insert("search".into(), json!(dice.of(&["red", "green"])));
     }
     if dice.below(4) == 0 {
-        f.insert("since".into(), json!(1000 + dice.below(60)));
+        f.insert("since".into(), json!(1000 + dice.below(30)));
     }
     if dice.below(4) == 0 {
-        f.insert("until".into(), json!(1000 + dice.below(60)));
+        f.insert("until".into(), json!(1000 + dice.below(30)));
     }
     serde_json::from_value(f.into()).unwrap()
 }
@@ -290,48 +312,146 @@ fn asked(dice: &mut Dice, events: &[NostrEvent]) -> NostrFilter {
 #[test]
 fn an_answer_is_that_of_a_store_without_what_the_viewer_may_not_read() {
     let mut dice = Dice(0x9e37_79b9_7f4a_7c15);
-    let (mut shorter, mut found) = (0, 0);
+    let (mut shorter, mut found, mut counted) = (0, 0, 0);
     for _ in 0..25 {
         let events = store(&mut dice);
         let full = db(&events);
+        let times = |found: &[String]| -> Vec<u64> {
+            let at = |id: &String| events.iter().find(|e| e.id == *id).unwrap().created_at;
+            found.iter().map(at).collect()
+        };
         for viewer in viewers() {
             let kept: Vec<NostrEvent> =
                 events.iter().filter(|e| viewer.reads(e)).cloned().collect();
             let without = db(&kept);
             for _ in 0..60 {
                 let f = asked(&mut dice, &events);
+                // As REQ and COUNT hand it on: a filter naming gift wraps is bound to
+                // the reader's keys, and refused to whoever has not signed in.
+                let (session, set) = (&viewer.ctx.session_pubkey, viewer.read_set.as_deref());
+                let gated = NostrRelayDO::gate_kind_1059_filters_with(vec![f], session, set);
+                let Some(f) = gated.and_then(|mut f| f.pop()) else {
+                    assert!(session.is_none());
+                    continue;
+                };
                 let limit = dice.of(&[1, 2, 5, 500]);
                 let answer = ids(
                     &full,
                     &build_filter_query(&f, limit, Some(&viewer.readable())),
                 );
-                let expected = ids(&without, &build_filter_query(&f, limit, None));
+                let same = build_filter_query(&f, limit, Some(&viewer.readable()));
                 assert_eq!(
-                    answer, expected,
+                    answer,
+                    ids(&without, &same),
                     "{f:?} for {:?}",
                     viewer.ctx.session_pubkey
                 );
+                // And nothing they may read is missing: by time, since another
+                // statement may order one second's events differently.
+                let anybody = ids(&without, &build_filter_query(&f, limit, None));
+                assert_eq!(times(&answer), times(&anybody), "{f:?}");
+                assert!(answer.iter().all(|id| kept.iter().any(|e| e.id == *id)));
                 found += answer.len();
                 let gated = ids(&full, &build_filter_query(&f, limit, None));
                 let read = gated.iter().filter(|id| kept.iter().any(|e| e.id == **id));
                 shorter += usize::from(read.count() < answer.len());
             }
+            // A count over many channels, against the filter's own answer.
+            for channel in CHANNELS.map(key) {
+                let since = 1000 + dice.below(30) as u64;
+                let f = json!({"kinds": [42], "#e": [channel], "since": since});
+                let f: NostrFilter = serde_json::from_value(f).unwrap();
+                let expected = ids(&without, &build_filter_query(&f, 500, None)).len();
+                let viewer = viewer.readable();
+                let q = build_readable_count(&channel, Some(since), None, 5000, &viewer);
+                assert_eq!(first_n(&full, &q), expected, "{channel}");
+                counted += expected;
+            }
         }
     }
     // The stores do tell a limit before the gate from one after it.
-    assert!(shorter > 1000 && found > 10_000, "{shorter} {found}");
+    let told = shorter > 1000 && found > 10_000 && counted > 500;
+    assert!(told, "{shorter} {found} {counted}");
+}
+
+/// The walk over the tag index and its order are those of the same filter without
+/// a viewer: the condition is applied to the rows found, it never finds them.
+#[test]
+fn the_condition_changes_no_index() {
+    let c = db(&store(&mut Dice(7)));
+    let plan = |f: &serde_json::Value, viewer: Option<&super::Readable>| -> Vec<String> {
+        let f: NostrFilter = serde_json::from_value(f.clone()).unwrap();
+        let q = build_filter_query(&f, 100, viewer);
+        let sql = format!("EXPLAIN QUERY PLAN {}", q.sql);
+        let mut statement = c.prepare(&sql).unwrap();
+        let rows = statement.query_map(rusqlite::params_from_iter(bind(&q.params)), |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(3)?))
+        });
+        // Without what is looked up for one row, and all below it.
+        let mut of_a_row: Vec<i64> = Vec::new();
+        let mut walks = Vec::new();
+        for (id, parent, line) in rows.unwrap().map(Result::unwrap) {
+            let line: String = line;
+            let lookup = line.contains("SCALAR SUBQUERY") || line.starts_with("LIST SUBQUERY");
+            if lookup || of_a_row.contains(&parent) {
+                of_a_row.push(id);
+            } else {
+                walks.push(line.replace(|c: char| c.is_ascii_digit(), ""));
+            }
+        }
+        walks
+    };
+    let many: Vec<String> = (0..12).map(|n| format!("{n:064x}")).collect();
+    for (f, index) in [
+        (json!({"kinds": [42]}), "idx_events_kind_time"),
+        (json!({}), "idx_events_created"),
+        (json!({"kinds": [40, 41]}), "idx_events_"),
+        (
+            json!({"kinds": [42], "#e": [key('1')]}),
+            "idx_event_tags_time",
+        ),
+        (json!({"kinds": [5, 7, 42], "#e": many}), "idx_event_tags_"),
+        (
+            json!({"kinds": [42], "#t": ["topic"], "#e": [key('1')]}),
+            "idx_event_tags_time",
+        ),
+        (
+            json!({"kinds": [1059], "#p": [key('a')]}),
+            "idx_event_tags_time",
+        ),
+        (json!({"kinds": [4], "authors": [key('a')]}), "idx_events_"),
+        (json!({"ids": many}), "sqlite_autoindex_events_1"),
+        (
+            json!({"kinds": [42], "search": "red"}),
+            "idx_events_kind_time",
+        ),
+        (json!({"kinds": [30301, 30302]}), "idx_events_"),
+    ] {
+        let without = plan(&f, None);
+        assert!(
+            without
+                .iter()
+                .any(|l| l.contains(index.trim_end_matches("_1"))),
+            "{f}: {without:?}"
+        );
+        for viewer in viewers() {
+            assert_eq!(plan(&f, Some(&viewer.readable())), without, "{f}");
+        }
+    }
 }
 
 #[test]
 fn every_protected_kind_has_its_rule() {
     let nobody = &viewers()[0];
     for kind in PROTECTED_READ_KINDS.iter().chain(&[1984, 40, 41, 42]) {
-        let named = nobody.readable().condition(Some(&[*kind]), "?1");
+        let named = nobody
+            .readable()
+            .condition(Some(&[*kind]), "?1", super::ZoneLookup::Once);
         assert!(named.is_some(), "{kind}");
     }
     assert!(nobody
         .readable()
-        .condition(Some(&[0, 1, 5, 7]), "?1")
+        .condition(Some(&[0, 1, 5, 7]), "?1", super::ZoneLookup::Once)
         .is_none());
 }
 
@@ -345,7 +465,7 @@ fn the_text_is_matched_after_the_condition() {
     assert!(q.sql.contains(text), "{}", q.sql);
     assert_eq!(q.sql.matches("LIKE").count(), 1);
 
-    // Rows that differ only in a text of a report cost the same steps.
+    // The same steps, whatever text such a row holds.
     let report = |content: &str| NostrEvent {
         id: key('9'),
         pubkey: key('e'),

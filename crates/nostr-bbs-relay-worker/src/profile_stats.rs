@@ -33,7 +33,7 @@ use worker::{D1Database, Env, Request, Response, Result};
 
 use crate::auth;
 use crate::cors::json_response as cors_json_response;
-use crate::relay_do::readable::{Channels, Readable};
+use crate::relay_do::readable::{Channels, Readable, ZoneLookup};
 use crate::trust;
 use crate::zone_config::{ChannelPin, ZoneConfig};
 
@@ -191,7 +191,7 @@ fn posts_query(identities: &[String], reader: &Readable) -> (String, Vec<String>
     let kinds = POST_KINDS.map(|k| k.to_string()).join(", ");
     let doc = format!("?{}", identities.len() + 1);
     let (open, document) = reader
-        .condition(Some(&POST_KINDS.map(u64::from)), &doc)
+        .condition(Some(&POST_KINDS.map(u64::from)), &doc, ZoneLookup::Once)
         .unwrap_or_else(|| ("1".into(), None));
     let sql = format!(
         "SELECT kind, created_at, tags FROM events \

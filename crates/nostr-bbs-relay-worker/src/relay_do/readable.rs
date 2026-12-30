@@ -96,6 +96,16 @@ impl Channels {
     }
 }
 
+/// How a statement finds out whether a channel is closed. The answer is the same;
+/// what it reads is not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ZoneLookup {
+    /// A look for the channel of each row: for a statement that reaches few.
+    EachRow,
+    /// All closed channels, once: for a statement that may walk many rows.
+    Once,
+}
+
 /// The values of the list `name` in the bound document `doc`.
 fn listed(doc: &str, name: &str) -> String {
     format!("(SELECT value FROM json_each({doc}, '$.{name}'))")
@@ -110,15 +120,23 @@ fn channel_is_open(
     doc: &str,
     pins: &str,
     zones: &str,
+    lookup: ZoneLookup,
 ) -> String {
     let by_row = if channels.every_zone {
         "1".to_string()
     } else {
-        format!(
-            "NOT EXISTS (SELECT 1 FROM channel_zones z WHERE z.channel_id = {channel} \
-             AND z.zone NOT IN {})",
-            listed(doc, zones)
-        )
+        let open_zones = listed(doc, zones);
+        match lookup {
+            ZoneLookup::EachRow => format!(
+                "NOT EXISTS (SELECT 1 FROM channel_zones z WHERE z.channel_id = {channel} \
+                 AND z.zone NOT IN {open_zones})"
+            ),
+            // `IS NOT TRUE`: an event that names no channel is in no zone.
+            ZoneLookup::Once => format!(
+                "(({channel}) IN (SELECT z.channel_id FROM channel_zones z \
+                 WHERE z.zone NOT IN {open_zones})) IS NOT TRUE"
+            ),
+        }
     };
     if channels.pinned.is_empty() {
         return by_row;
@@ -145,6 +163,7 @@ impl Readable {
         &self,
         kinds: Option<&[u64]>,
         doc: &str,
+        lookup: ZoneLookup,
     ) -> Option<(String, Option<String>)> {
         let asked = |kind: &u64| kinds.is_none_or(|all| all.contains(kind));
         let mut arms: Vec<(Vec<u64>, String)> = Vec::new();
@@ -155,14 +174,26 @@ impl Readable {
         }
         if !self.channels.all() {
             if asked(&42) {
-                let open =
-                    channel_is_open(&self.channels, SQL_CHANNEL_TAG, doc, "pinned_read", "zones");
+                let open = channel_is_open(
+                    &self.channels,
+                    SQL_CHANNEL_TAG,
+                    doc,
+                    "pinned_read",
+                    "zones",
+                    lookup,
+                );
                 arms.push((vec![42], open));
             }
             for (kind, channel) in [(41, SQL_CHANNEL_TAG), (40, "events.id")] {
                 if asked(&kind) {
-                    let open =
-                        channel_is_open(&self.channels, channel, doc, "pinned_shown", "shown");
+                    let open = channel_is_open(
+                        &self.channels,
+                        channel,
+                        doc,
+                        "pinned_shown",
+                        "shown",
+                        lookup,
+                    );
                     arms.push((vec![kind], open));
                 }
             }

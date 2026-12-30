@@ -207,6 +207,12 @@ d1 nostr-bbs-relay "INSERT INTO events (id, pubkey, created_at, kind, tags, cont
   ('$(printf 'd%.0s' $(seq 1 64))', '$admin_pk', $((now - 9000)), 40, '[]', '{\"name\":\"d\"}', '$(printf '0%.0s' $(seq 1 128))'); \
   INSERT INTO channel_zones (channel_id, zone) VALUES ('$(printf 'd%.0s' $(seq 1 64))', 'plain');"
 run_test what_someone_cannot_read_changes_no_answer_of_theirs
+# Nine channels of no zone.
+for n in 0 1 2 3 4 5 6 7 9; do
+  d1 nostr-bbs-relay "INSERT INTO events (id, pubkey, created_at, kind, tags, content, sig) VALUES \
+    ('$(printf '%064d' "$n")', '$admin_pk', $((now - 9000)), 40, '[]', '{\"name\":\"$n\"}', '$(printf '0%.0s' $(seq 1 128))');"
+done
+run_test a_count_over_many_channels_is_of_what_its_reader_may_read
 reports() { RELAY_ADMIN_READS="$1" run_test a_report_is_read_by_its_writer_and_an_admin_in_good_standing; }
 reports yes
 for state_of_admin in "suspended_until = 99999999999" "suspended_until = NULL, silenced = 1"; do

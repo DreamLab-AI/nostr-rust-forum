@@ -1640,12 +1640,14 @@ fn a_report_is_read_by_its_writer_and_an_admin_in_good_standing() {
         // And somebody who has not signed in.
         sessions.push(RelaySession::open(&url).await.unwrap());
         let writer = &people[1];
-        let said = |kind: u64, n: &str| {
+        let said = |kind: u64, at: u64, n: &str| {
             let about: &[&[&str]] = &[&["e", &post], &["p", writer.pubkey(), "spam"]];
-            signed(writer, kind, now_secs(), about, n)
+            signed(writer, kind, at, about, n)
         };
         let n = now_secs().to_string();
-        let (report, reaction) = (said(1984, &n), said(7, "+"));
+        let report = said(1984, now_secs(), &n);
+        // The older of the two, though it is sent later.
+        let reaction = said(7, now_secs() - 5, "+");
         let ids = json!({ "ids": [report.id, reaction.id] });
 
         for session in &mut sessions {
@@ -1675,6 +1677,11 @@ fn a_report_is_read_by_its_writer_and_an_admin_in_good_standing() {
                 let found = found.iter().any(|event| event.id == report.id);
                 assert_eq!(found, sees[at], "asked for, {at}");
             }
+            let one = json!({ "ids": [report.id, reaction.id], "limit": 1 });
+            let newest = session.query(one).await.unwrap();
+            let expected = if sees[at] { &report } else { &reaction };
+            assert_eq!(newest.len(), 1, "one asked for, {at}");
+            assert_eq!(newest[0].id, expected.id, "one asked for, {at}");
             let asked = json!(["COUNT", "count", { "ids": [report.id] }]);
             session.send(asked).await.unwrap();
             let count = loop {
@@ -1785,6 +1792,62 @@ fn what_someone_cannot_read_changes_no_answer_of_theirs() {
             "{} changed: {changed:#?}",
             changed.len()
         );
+    });
+}
+
+/// A count over messages of more channels than get a lookup each is of what its
+/// reader may read, whether or not there are others. And a filter with as many
+/// values as D1 takes is answered to everybody.
+#[test]
+#[ignore = "needs a local relay: scripts/tests/relay-handlers-local-relay.sh"]
+fn a_count_over_many_channels_is_of_what_its_reader_may_read() {
+    let url = local_relay();
+    let [writer, member] =
+        ["WRITER", "MEMBER"].map(|who| Identity::from_env(&format!("RELAY_{who}_SK")).unwrap());
+    let kept = "d".repeat(64);
+    on_one_thread(async {
+        let mut writing = RelaySession::connect(&url, &writer).await.unwrap();
+        let mut sessions = vec![
+            RelaySession::connect(&url, &writer).await.unwrap(),
+            RelaySession::connect(&url, &member).await.unwrap(),
+            RelaySession::open(&url).await.unwrap(),
+        ];
+        let topic = signed(&writer, 1, now_secs(), &[], "a topic of many channels");
+        accepted(&writing.publish(&topic, &writer).await.unwrap());
+        let asked = json!({ "kinds": [42], "#e": [topic.id], "limit": 1 });
+        // Eight channels of no zone, then one of a zone, then one more of none.
+        let mut open = 0;
+        for n in 0..10 {
+            let channel = if n == 8 {
+                kept.clone()
+            } else {
+                format!("{n:064x}")
+            };
+            let named: &[&[&str]] = &[
+                &["e", &channel, "", "root"],
+                &["e", &topic.id, "", "mention"],
+            ];
+            let post = signed(&writer, 42, now_secs(), named, &format!("in channel {n}"));
+            accepted(&writing.publish(&post, &writer).await.unwrap());
+            open += u64::from(n != 8);
+            for (at, session) in sessions.iter_mut().enumerate() {
+                let expected = if at == 0 { n + 1 } else { open };
+                let count = counted(session, &asked).await;
+                assert_eq!(count, json!(expected), "{at}, after {n}");
+            }
+        }
+
+        let values = |n: usize| -> Vec<String> { (0..n).map(|v| format!("{v:064x}")).collect() };
+        for session in &mut sessions {
+            for filter in [
+                json!({ "authors": values(97), "since": 1, "until": 2 }),
+                json!({ "ids": values(99) }),
+                json!({ "#p": values(5), "#e": values(5), "search": "x" }),
+                json!({ "#e": values(6), "kinds": [1, 7, 40, 41, 42, 1984] }),
+            ] {
+                assert!(session.query(filter).await.is_ok());
+            }
+        }
     });
 }
 
