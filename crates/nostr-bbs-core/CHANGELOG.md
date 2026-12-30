@@ -13,6 +13,14 @@ All notable changes to `nostr-bbs-core` are recorded here. Format follows
   `check_before_move` return such an input. `CardInput` is now `PartialEq`.
 - New `KanbanCard::expires_at`: when the relay stops keeping the card, if its author said so.
 
+## [1.0.0-beta.30] — 2026-12-30
+
+Moves in lockstep with `nostr-bbs-config`, `nostr-bbs-mesh` and `nostr-bbs-rate-limit`.
+
+- `nip98::create_token` and `sign_request_header` add a `nonce` tag, so the same request made twice in one second has two
+  tokens. New function `nip98::create_token_with_nonce`. `create_token_at` is unchanged, and verifiers ignore the tag.
+- `cors::POD_CORS_HEADERS` also exposes `Accept-Put`.
+
 ## [1.0.0-beta.29] — 2026-12-27
 
 Moves in lockstep with `nostr-bbs-config`, `nostr-bbs-mesh` and `nostr-bbs-rate-limit`.
