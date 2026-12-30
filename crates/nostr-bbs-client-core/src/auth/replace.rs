@@ -990,4 +990,19 @@ mod tests {
             assert_eq!(prior(2), PriorIdentity::Same);
         });
     }
+
+    #[test]
+    fn an_app_replaced_while_its_key_is_read_keeps_its_own_name() {
+        empty_device();
+        install_app(Some(1), None);
+        bake::for_tests::meanwhile(|| install_app(Some(2), Some(2)));
+        start(bake::name_account());
+        let named = bake::boot_profile().and_then(|p| p.pubkey);
+        assert_eq!(named, Some(account(2)));
+        // Without another window it gets the name of its key.
+        install_app(Some(1), None);
+        start(bake::name_account());
+        let named = bake::boot_profile().and_then(|p| p.pubkey);
+        assert_eq!(named, Some(account(1)));
+    }
 }
