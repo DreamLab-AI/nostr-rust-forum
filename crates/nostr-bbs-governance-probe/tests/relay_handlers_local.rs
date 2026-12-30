@@ -1688,6 +1688,106 @@ fn a_report_is_read_by_its_writer_and_an_admin_in_good_standing() {
     });
 }
 
+/// How many events the relay counts for `filter`.
+async fn counted(session: &mut RelaySession, filter: &Value) -> Value {
+    session
+        .send(json!(["COUNT", "count", filter]))
+        .await
+        .unwrap();
+    loop {
+        let frame = session.recv().await.unwrap().unwrap();
+        if frame[0] == "COUNT" {
+            return frame[2]["count"].clone();
+        }
+        assert_ne!(frame[0], "CLOSED", "{frame:?}");
+    }
+}
+
+/// An answer is built only from events its reader may read: a report, a post of a
+/// zone and a private message change no answer for anybody else, whatever they ask
+/// by and however few events they ask for. For whoever reads it, it is the newest.
+#[test]
+#[ignore = "needs a local relay: scripts/tests/relay-handlers-local-relay.sh"]
+fn what_someone_cannot_read_changes_no_answer_of_theirs() {
+    let url = local_relay();
+    let people = ["ADMIN", "WRITER", "READER", "MEMBER", "ONE_TIME"]
+        .map(|who| Identity::from_env(&format!("RELAY_{who}_SK")).unwrap());
+    let [_, writer, reader, member, one_time] = &people;
+    let (post, channel) = ("1d".repeat(32), "d".repeat(64));
+    on_one_thread(async {
+        let mut sessions = Vec::new();
+        for who in &people[..4] {
+            sessions.push(RelaySession::connect(&url, who).await.unwrap());
+        }
+        sessions.push(RelaySession::open(&url).await.unwrap());
+        let mut changed = Vec::new();
+        // Who reads it, in the order of the sessions; the last has not signed in.
+        for (kind, by, to, reads) in [
+            (1984, writer, reader, [true, true, false, false, false]),
+            (42, writer, reader, [true, true, true, false, false]),
+            (1059, one_time, member, [false, false, false, true, false]),
+            (4, writer, reader, [false, true, true, false, false]),
+        ] {
+            // Later than everything the round before stored.
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            let word = format!("w{kind}x{}", now_secs());
+            let place = if kind == 42 { &channel } else { &post };
+            let about: &[&[&str]] = &[&["e", place, "", "root"], &["p", to.pubkey()]];
+            let open_to_all = signed(writer, 1, now_secs() - 5, about, &format!("{word} seen"));
+            let event = signed(by, kind, now_secs(), about, &format!("{word} kept"));
+            let (from, to_time) = (open_to_all.created_at, event.created_at);
+            let mut asked = vec![
+                json!({ "#p": [to.pubkey()], "limit": 1 }),
+                json!({ "#p": [to.pubkey()], "limit": 2 }),
+                json!({ "#p": [to.pubkey()], "since": from, "until": to_time, "limit": 1 }),
+                json!({ "#p": [to.pubkey()], "since": to_time }),
+                json!({ "#e": [place], "#p": [to.pubkey()], "limit": 1 }),
+                json!({ "ids": [open_to_all.id, event.id], "limit": 1 }),
+                json!({ "search": word, "limit": 1 }),
+                json!({ "search": format!("{word} kept"), "limit": 1 }),
+                json!({ "authors": [writer.pubkey(), by.pubkey()], "limit": 1 }),
+                json!({ "authors": [writer.pubkey(), by.pubkey()], "since": from, "limit": 1 }),
+            ];
+            if matches!(kind, 42 | 1984) {
+                asked.push(json!({ "kinds": [1, kind], "#p": [to.pubkey()], "limit": 1 }));
+                asked.push(json!({ "kinds": [1, kind], "limit": 1 }));
+                asked.push(json!({ "kinds": [kind, 1], "authors": [writer.pubkey()], "limit": 1 }));
+            }
+            let mut publisher = RelaySession::connect(&url, writer).await.unwrap();
+            accepted(&publisher.publish(&open_to_all, writer).await.unwrap());
+            let mut answers = Vec::new();
+            for after in [false, true] {
+                if after {
+                    accepted(&publisher.publish(&event, writer).await.unwrap());
+                }
+                for (at, session) in sessions.iter_mut().enumerate() {
+                    for (n, filter) in asked.iter().enumerate() {
+                        let found = session.query(filter.clone()).await.unwrap();
+                        let found: Vec<String> = found.into_iter().map(|e| e.id).collect();
+                        let count = counted(session, filter).await;
+                        assert_eq!(count, json!(found.len()), "kind {kind}, {at}: {filter}");
+                        if !after {
+                            answers.push((found, count));
+                            continue;
+                        }
+                        let shown = found.contains(&event.id);
+                        assert_eq!(shown, reads[at], "kind {kind}, {at}: {filter}");
+                        let before = &answers[at * asked.len() + n];
+                        if !reads[at] && &(found, count) != before {
+                            changed.push(format!("kind {kind}, {at}: {filter}"));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            changed.is_empty(),
+            "{} changed: {changed:#?}",
+            changed.len()
+        );
+    });
+}
+
 /// The script made the admin flags unreadable: what takes an admin is refused for
 /// now, not for want of one.
 #[test]

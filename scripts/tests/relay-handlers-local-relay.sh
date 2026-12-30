@@ -202,6 +202,11 @@ d1 nostr-bbs-relay "SELECT 'refused' || '=' || COUNT(*) AS found FROM events WHE
 grep -qF 'refused=0' "$state/d1.log" || { log "a refused event is stored"; exit 1; }
 run_test every_form_of_reference_is_judged_by_where_it_leads
 run_test what_someone_cannot_read_they_cannot_write_about
+# A channel of a zone that the writer and the reader are in.
+d1 nostr-bbs-relay "INSERT INTO events (id, pubkey, created_at, kind, tags, content, sig) VALUES \
+  ('$(printf 'd%.0s' $(seq 1 64))', '$admin_pk', $((now - 9000)), 40, '[]', '{\"name\":\"d\"}', '$(printf '0%.0s' $(seq 1 128))'); \
+  INSERT INTO channel_zones (channel_id, zone) VALUES ('$(printf 'd%.0s' $(seq 1 64))', 'plain');"
+run_test what_someone_cannot_read_changes_no_answer_of_theirs
 reports() { RELAY_ADMIN_READS="$1" run_test a_report_is_read_by_its_writer_and_an_admin_in_good_standing; }
 reports yes
 for state_of_admin in "suspended_until = 99999999999" "suspended_until = NULL, silenced = 1"; do

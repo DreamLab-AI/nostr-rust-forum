@@ -12,6 +12,7 @@ use crate::auth;
 
 use super::broadcast::EventTreatment;
 use super::filter::{self, NostrFilter};
+use super::readable::Readable;
 use super::NostrRelayDO;
 
 // ---------------------------------------------------------------------------
@@ -865,12 +866,14 @@ impl NostrRelayDO {
         )
     }
 
-    /// The events matching `filters`, or `Err` when D1 could not answer (for
+    /// The events matching `filters`, without those `viewer` keeps from its
+    /// reader (they take no place under a limit), or `Err` when D1 could not answer (for
     /// example "D1 DB is overloaded"): the caller must not present a failed
     /// read as a complete empty one.
     pub(crate) async fn query_events_checked(
         &self,
         filters: &[NostrFilter],
+        viewer: &Readable,
     ) -> std::result::Result<Vec<NostrEvent>, String> {
         let db = self.env.d1("DB").map_err(|e| e.to_string())?;
 
@@ -897,7 +900,7 @@ impl NostrRelayDO {
             // One statement per filter; see `filter::build_filter_query` for
             // how a tag filter walks `idx_event_tags_time` newest-first so a
             // page costs about `limit` rows, not the whole channel.
-            let query = filter::build_filter_query(filter, limit);
+            let query = filter::build_filter_query(filter, limit, Some(viewer));
             let sql = query.sql;
             let params: Vec<JsValue> = query
                 .params

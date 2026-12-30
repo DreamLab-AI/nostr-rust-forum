@@ -29,6 +29,7 @@ use super::filter::{self, NostrFilter};
 use super::membership::{judged_by_groups, Groups, Memberships};
 use super::nip42::{self, AuthMode};
 use super::panel_binding;
+use super::readable::{Channels, Readable};
 use super::receipts::{self, ReceiptOutcome, ReceiptStore};
 use super::reference_lookup::{
     address_lookup, address_of, has_own_places, resolve, zone_and_venue, Answered, Limit, Person,
@@ -87,7 +88,7 @@ fn subscription_cap_reached(held: usize, replaces_existing: bool) -> bool {
 
 /// NIP-59: gift-wrap event kind. Signed by a fresh ephemeral key per message;
 /// recipient-gated via the first `["p", <hex>]` tag rather than the author.
-const GIFT_WRAP_KIND: u64 = 1059;
+pub(crate) const GIFT_WRAP_KIND: u64 = 1059;
 
 /// NIP-29: Admin-only group management/moderation kinds.
 fn is_nip29_admin_kind(kind: u64) -> bool {
@@ -2643,12 +2644,19 @@ impl NostrRelayDO {
         // Persist subscriptions to DO storage so they survive hibernation
         self.save_subscriptions(session_id).await;
 
+        // Resolve the viewer's effective read scope once (ADR-099 device→owner
+        // rebinding, admin status, calendar cohorts). The statement needs it:
+        // what this viewer may not read takes no place under a limit.
+        let zones = ZoneConfig::load(&self.env);
+        let ctx = self.resolve_viewer_context(session_pubkey.clone()).await;
+
         // Query D1 for matching events. A failed read gets no EOSE: an empty
         // answer with EOSE reads as "complete", and members then concluded
         // they had no key grants (2026-11-26, D1 overloaded). The
         // subscription stays registered for live events, and the client's
         // REQ watchdog re-sends an unanswered REQ with backoff.
-        let events = match self.query_events_checked(&filters).await {
+        let read = self.events_for(&filters, &ctx, &zones, read_set.as_deref());
+        let events = match read.await {
             Ok(events) => events,
             Err(e) => {
                 console_error!("REQ {sub_id}: stored read failed, no EOSE sent: {e}");
@@ -2656,13 +2664,10 @@ impl NostrRelayDO {
             }
         };
 
-        // Resolve the viewer's effective read scope once (ADR-099 device→owner
-        // rebinding, admin status, calendar cohorts), then apply the SHARED
-        // per-event zone/cohort/NIP-52-calendar gate (`authorize_event`). The
-        // exact same gate runs on the COUNT and live-broadcast paths, so the
-        // three read paths can never diverge on what a viewer may read.
-        let zones = ZoneConfig::load(&self.env);
-        let ctx = self.resolve_viewer_context(session_pubkey.clone()).await;
+        // Then apply the SHARED per-event zone/cohort/NIP-52-calendar gate
+        // (`authorize_event`). The exact same gate runs on the COUNT and
+        // live-broadcast paths, so the three read paths can never diverge on
+        // what a viewer may read.
 
         // Count events actually DELIVERED to the reader this REQ (post-gate). An
         // event withheld by zone access was never read, so we tally survivors and
@@ -2933,6 +2938,37 @@ pub(crate) struct ViewerContext {
     /// Whether they are an admin in good standing, once that was asked
     /// ([`NostrRelayDO::reads_reports`]).
     pub reads_reports: std::cell::OnceCell<bool>,
+}
+
+/// What the viewer of `ctx` may read, for the statement that reads it: the rules
+/// `authorize_event` and the gift wrap gate decide by.
+pub(crate) fn readable_by(
+    ctx: &ViewerContext,
+    zones: &ZoneConfig,
+    read_set: Option<&[String]>,
+    mode: AuthMode,
+    reads_reports: bool,
+) -> Readable {
+    let session = ctx.session_pubkey.clone();
+    let keys = [&ctx.session_pubkey, &ctx.access_pubkey];
+    // Both gates have a say: the wrap is for a key of the read set, and that key
+    // is the session's or one of its inbox keys.
+    let own = session.iter().chain(&ctx.recipient_keys);
+    let wrap_keys = own
+        .filter(|k| match read_set {
+            Some(set) => crate::recipient_keys::set_contains(set, k),
+            None => session.as_ref() == Some(*k),
+        })
+        .cloned()
+        .collect();
+    Readable {
+        own_keys: keys.into_iter().flatten().cloned().collect(),
+        wrap_keys,
+        reads_reports,
+        reads_moderation: Readable::moderation_is_open(mode, session.is_some()),
+        channels: Channels::of(zones, &ctx.viewer_cohorts, ctx.viewer_is_admin),
+        session,
+    }
 }
 
 /// Per-event read decision shared by every read path.
@@ -3561,6 +3597,30 @@ impl NostrRelayDO {
             recipient_keys,
             reads_reports: std::cell::OnceCell::new(),
         }
+    }
+
+    /// The stored events matching `filters`, for a viewer: what [`Readable`]
+    /// keeps from them takes no place under a limit. `read_set`: the keys whose
+    /// gift wraps they receive, when that is more than their own.
+    async fn events_for(
+        &self,
+        filters: &[NostrFilter],
+        ctx: &ViewerContext,
+        zones: &ZoneConfig,
+        read_set: Option<&[String]>,
+    ) -> std::result::Result<Vec<NostrEvent>, String> {
+        // An admin's standing is asked for only when there is a report to show.
+        // If they turn out not to read it, the answer is read again without.
+        let mut viewer = readable_by(ctx, zones, read_set, self.auth_mode(), ctx.is_admin);
+        let events = self.query_events_checked(filters, &viewer).await?;
+        let of_others = |e: &NostrEvent| {
+            e.kind == KIND_REPORT_NIP56 && !viewer.own_keys.iter().any(|k| *k == e.pubkey)
+        };
+        if !events.iter().any(of_others) || self.reads_reports(ctx).await {
+            return Ok(events);
+        }
+        viewer.reads_reports = false;
+        self.query_events_checked(filters, &viewer).await
     }
 
     /// Whether the viewer reads what members report: an admin, and one whom
@@ -4464,7 +4524,8 @@ impl NostrRelayDO {
             }
         }
 
-        let events = match self.query_events_checked(&filters).await {
+        let read = self.events_for(&filters, &ctx, &zones, read_set.as_deref());
+        let events = match read.await {
             Ok(events) => events,
             Err(e) => {
                 console_error!("COUNT {sub_id}: stored read failed: {e}");

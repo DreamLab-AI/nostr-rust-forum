@@ -33,6 +33,7 @@ use worker::{D1Database, Env, Request, Response, Result};
 
 use crate::auth;
 use crate::cors::json_response as cors_json_response;
+use crate::relay_do::readable::{Channels, Readable};
 use crate::trust;
 use crate::zone_config::{ChannelPin, ZoneConfig};
 
@@ -184,6 +185,23 @@ fn placeholders(from: usize, n: usize) -> String {
         .join(", ")
 }
 
+/// The posts of `identities` that `reader` may read, newest first and at most
+/// [`MAX_ROWS`], and what to bind. What they may not read takes no place.
+fn posts_query(identities: &[String], reader: &Readable) -> (String, Vec<String>) {
+    let kinds = POST_KINDS.map(|k| k.to_string()).join(", ");
+    let doc = format!("?{}", identities.len() + 1);
+    let (open, document) = reader
+        .condition(Some(&POST_KINDS.map(u64::from)), &doc)
+        .unwrap_or_else(|| ("1".into(), None));
+    let sql = format!(
+        "SELECT kind, created_at, tags FROM events \
+         WHERE pubkey IN ({}) AND kind IN ({kinds}) AND ({open}) \
+         ORDER BY created_at DESC LIMIT {MAX_ROWS}",
+        placeholders(1, identities.len()),
+    );
+    (sql, identities.iter().cloned().chain(document).collect())
+}
+
 #[derive(Deserialize)]
 struct NewRow {
     new_pubkey: String,
@@ -267,21 +285,22 @@ pub async fn handle_profile_stats(req: &Request, env: &Env) -> Result<Response> 
         }
     }
 
-    // Authored posts across the identity, newest first, capped.
-    let kinds = POST_KINDS
-        .iter()
-        .map(|k| k.to_string())
-        .collect::<Vec<_>>()
-        .join(", ");
-    let sql = format!(
-        "SELECT kind, created_at, tags FROM events \
-         WHERE pubkey IN ({}) AND kind IN ({kinds}) \
-         ORDER BY created_at DESC LIMIT ?{}",
-        placeholders(1, identities.len()),
-        identities.len() + 1
-    );
-    let mut binds: Vec<JsValue> = identities.iter().map(|p| JsValue::from_str(p)).collect();
-    binds.push(JsValue::from_f64(MAX_ROWS as f64));
+    // Viewer scope.
+    let zones = ZoneConfig::load(env);
+    let viewer = resolve_viewer(req, env).await;
+    let (cohorts, is_admin) = match viewer.as_deref() {
+        Some(pk) => trust::get_viewer_cohorts(pk, env).await,
+        None => (Vec::new(), false),
+    };
+
+    // Authored posts across the identity that the viewer may read, newest
+    // first, capped.
+    let reader = Readable {
+        channels: Channels::of(&zones, &cohorts, is_admin),
+        ..Readable::default()
+    };
+    let (sql, binds) = posts_query(&identities, &reader);
+    let binds: Vec<JsValue> = binds.iter().map(|v| JsValue::from_str(v)).collect();
     let rows: Vec<PostRow> = match db.prepare(&sql).bind(&binds) {
         Ok(stmt) => match stmt.all().await {
             Ok(r) => r.results().unwrap_or_default(),
@@ -300,7 +319,6 @@ pub async fn handle_profile_stats(req: &Request, env: &Env) -> Result<Response> 
         .collect();
     // ADR-2037: a zone-config pin decides first; D1 is asked only about the
     // channels no zone pins, so pinned channels resolve while D1 is down.
-    let zones = ZoneConfig::load(env);
     let Ok((mut channel_zone, unpinned)) = pinned_channel_zones(&zones, &channel_ids) else {
         return cors_json_response(env, &json!({ "error": "Zone lookup failed" }), 503);
     };
@@ -311,12 +329,6 @@ pub async fn handle_profile_stats(req: &Request, env: &Env) -> Result<Response> 
         channel_zone.extend(bound);
     }
 
-    // Viewer scope.
-    let viewer = resolve_viewer(req, env).await;
-    let (cohorts, is_admin) = match viewer.as_deref() {
-        Some(pk) => trust::get_viewer_cohorts(pk, env).await,
-        None => (Vec::new(), false),
-    };
     let activity = aggregate(
         &rows,
         &channel_zone,
@@ -472,6 +484,39 @@ pub async fn handle_successors(env: &Env) -> Result<Response> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// More posts in a hidden zone than the cap, all newer than the open one.
+    #[test]
+    fn posts_the_reader_may_not_read_take_no_place_under_the_cap() {
+        let c = rusqlite::Connection::open_in_memory().unwrap();
+        c.execute_batch(crate::EVENTS_CREATE_SQL).unwrap();
+        c.execute_batch(
+            "CREATE TABLE channel_zones (channel_id TEXT PRIMARY KEY, zone TEXT NOT NULL); \
+             INSERT INTO channel_zones VALUES ('kept', 'hidden');",
+        )
+        .unwrap();
+        let post = "WITH RECURSIVE n(value) AS (SELECT 1 UNION ALL SELECT value + 1 FROM n \
+                    WHERE value < ?4) \
+                    INSERT INTO events (id, pubkey, created_at, kind, tags, content, sig) \
+                    SELECT ?1 || value, 'me', ?2 + value, 42, ?3, '', '' FROM n";
+        let (open, kept) = (r#"[["e","open"]]"#, r#"[["e","kept"]]"#);
+        c.execute(post, rusqlite::params!["a", 0, open, 3]).unwrap();
+        c.execute(post, rusqlite::params!["b", 100, kept, MAX_ROWS + 1])
+            .unwrap();
+        let zones = ZoneConfig::from_json(
+            r#"[{"id":"hidden","visibility":"hidden","required_cohorts":["a"]}]"#,
+        );
+        for (cohorts, found) in [(vec![], 3), (vec!["a".to_string()], MAX_ROWS as usize)] {
+            let reader = Readable {
+                channels: Channels::of(&zones, &cohorts, false),
+                ..Readable::default()
+            };
+            let (sql, binds) = posts_query(&["me".to_string()], &reader);
+            let mut statement = c.prepare(&sql).unwrap();
+            let rows = statement.query_map(rusqlite::params_from_iter(binds), |_| Ok(()));
+            assert_eq!(rows.unwrap().count(), found, "{cohorts:?}");
+        }
+    }
 
     fn msg(channel: &str, at: u64) -> PostRow {
         PostRow {
