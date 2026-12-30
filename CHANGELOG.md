@@ -7,47 +7,8 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 
 ## [Unreleased]
 
-**Before deploying**
-
-- **Bind the relay's database to the search worker** before deploying it: a `[[d1_databases]]` entry `RELAY_DB` with the relay's
-  database, the same as the pod worker's. Without it `/search`, `/embed`, `/ingest` and `/admin/purge` answer 503, `/status` names
-  it under `missingBindings`, and nothing else changes. Members' search does not use these routes. A deployment without a search
-  worker has nothing to do.
-
 **Changes**
 
-- **A section's reply counts are kept, not counted again each time**, `nostr-bbs-relay-worker`. New table
-  `topic_reply_counts` with two triggers on `events` (migration 0022); the relay creates them itself on its first request
-  after a deploy.
-  - Counting every topic's replies for each `SECTION-STATS` answer was three quarters of the relay's database time. The
-    triggers now add and take away as posts are stored and removed, by whatever path ([ADR-2057](docs/adr/ADR-2057-the-database-keeps-each-topic-s-reply-count.md)).
-  - A topic is counted once, when it is first listed. A topic with replies that expire, or with something dated ahead of the
-    relay's clock, is still counted live.
-  - A topic that passes 1,000 replies after it was first counted keeps an exact count instead of losing it.
-- **Threads open without freezing the page or being turned away**, `nostr-bbs-client-core`, `nostr-bbs-forum-client`,
-  `nostr-bbs-relay-worker`. No schema change.
-  - The wallet validates its chains in slices of 8 ms and hands the page back between them (`wallet::chain::Replay`). Every
-    post loads the chains for its tips, and validating one of 8.9 MB in one go froze the page for over half a minute.
-  - A `TOPIC-PAGE` request that finds both walk slots taken waits for one, with at most 64 waiting, instead of being refused
-    at once with "try again".
-  - The client asks again after 0.7, 1.5 and 3 seconds when the relay answers `error` or `rate-limited`, and shows "This page
-    could not be loaded" only after the last.
-  - The service worker leaves requests it has no use for, such as the manifest, to the browser. A dropped one was an uncaught
-    "Failed to fetch" in `sw.js`.
-- **An admin's standing on the search worker**, `nostr-bbs-search-worker`. No schema change. Its four admin routes take an admin
-  of `ADMIN_PUBKEYS` who is neither suspended nor silenced, by the rule of the other workers. The worker only reads the relay's
-  database.
-- **The owner of a pod puts right an access rule that cannot be read or is missing**, `nostr-bbs-pod-worker`. No schema change.
-  - A stored rule that is broken, too large or refused by the parser lets nobody in. The pod's owner, by the key the pod is
-    named for, may put a rule that can be read over it, at a folder, a file or the pod's root, and may delete one that is not
-    the root's.
-  - Where a pod has no rule at its root, or only one that cannot be read in the older key-value store, the owner may put one
-    there. An older rule that can be read stays in force.
-  - A pod's root and the rule there are not deleted, by anybody: `405`. Another rule is put over the old one. Both name the
-    methods they take in `Allow`, and what they take in `Accept-Post` or `Accept-Put`.
-  - Nobody else may do any of this, and until then every read and every other write is refused, the owner's too.
-  - A rule that can be read stands, also one that leaves the owner out. The new rule must leave the owner in control, as always.
-  - A repair goes over what it was let through for. If that has changed meanwhile the answer is `409`.
 - **Another account's stored key is removed from a device only after a question**, `nostr-bbs-client-core` (both clients). No
   relay or schema change.
   - Signing in with an extension, a passkey or a key, creating an account, a sign-in code and the installed app's own key all
@@ -96,6 +57,56 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
     asked once more at that moment. If that does not sign in either, the page says so and only its button asks again.
   - An extension that writes its key, ids or signatures in capitals can be used. An answer that is not a valid signature has
     its own message (`relay::sign_in::SignIn::{SignerInvalid, SignerLate}`).
+
+## [1.0.0-beta.30] — 2026-12-30
+
+`nostr-bbs-core`, `-config`, `-mesh` and `-rate-limit` are published at this version. `-core` gains
+`nip98::create_token_with_nonce`; no public item is removed or changes its signature. The other three have no source change and
+move to keep one version.
+
+**Before deploying**
+
+- The relay adds the table `topic_reply_counts` and two triggers on `events` on its first request (migration 0022). Nothing
+  is applied by hand.
+- **Bind the relay's database to the search worker** before deploying it: a `[[d1_databases]]` entry `RELAY_DB` with the relay's
+  database, the same as the pod worker's. Without it `/search`, `/embed`, `/ingest` and `/admin/purge` answer 503, `/status` names
+  it under `missingBindings`, and nothing else changes. Members' search does not use these routes. A deployment without a search
+  worker has nothing to do.
+
+**Changes**
+
+- **A section's reply counts are kept, not counted again each time**, `nostr-bbs-relay-worker`. New table
+  `topic_reply_counts` with two triggers on `events` (migration 0022); the relay creates them itself on its first request
+  after a deploy.
+  - Counting every topic's replies for each `SECTION-STATS` answer was three quarters of the relay's database time. The
+    triggers now add and take away as posts are stored and removed, by whatever path ([ADR-2057](docs/adr/ADR-2057-the-database-keeps-each-topic-s-reply-count.md)).
+  - A topic is counted once, when it is first listed. A topic with replies that expire, or with something dated ahead of the
+    relay's clock, is still counted live.
+  - A topic that passes 1,000 replies after it was first counted keeps an exact count instead of losing it.
+- **Threads open without freezing the page or being turned away**, `nostr-bbs-client-core`, `nostr-bbs-forum-client`,
+  `nostr-bbs-relay-worker`. No schema change.
+  - The wallet validates its chains in slices of 8 ms and hands the page back between them (`wallet::chain::Replay`). Every
+    post loads the chains for its tips, and validating one of 8.9 MB in one go froze the page for over half a minute.
+  - A `TOPIC-PAGE` request that finds both walk slots taken waits for one, with at most 64 waiting, instead of being refused
+    at once with "try again".
+  - The client asks again after 0.7, 1.5 and 3 seconds when the relay answers `error` or `rate-limited`, and shows "This page
+    could not be loaded" only after the last.
+  - The service worker leaves requests it has no use for, such as the manifest, to the browser. A dropped one was an uncaught
+    "Failed to fetch" in `sw.js`.
+- **An admin's standing on the search worker**, `nostr-bbs-search-worker`. No schema change. Its four admin routes take an admin
+  of `ADMIN_PUBKEYS` who is neither suspended nor silenced, by the rule of the other workers. The worker only reads the relay's
+  database.
+- **The owner of a pod puts right an access rule that cannot be read or is missing**, `nostr-bbs-pod-worker`. No schema change.
+  - A stored rule that is broken, too large or refused by the parser lets nobody in. The pod's owner, by the key the pod is
+    named for, may put a rule that can be read over it, at a folder, a file or the pod's root, and may delete one that is not
+    the root's.
+  - Where a pod has no rule at its root, or only one that cannot be read in the older key-value store, the owner may put one
+    there. An older rule that can be read stays in force.
+  - A pod's root and the rule there are not deleted, by anybody: `405`. Another rule is put over the old one. Both name the
+    methods they take in `Allow`, and what they take in `Accept-Post` or `Accept-Put`.
+  - Nobody else may do any of this, and until then every read and every other write is refused, the owner's too.
+  - A rule that can be read stands, also one that leaves the owner out. The new rule must leave the owner in control, as always.
+  - A repair goes over what it was let through for. If that has changed meanwhile the answer is `409`.
 - **An admin's standing, further**, `nostr-bbs-relay-worker`, `nostr-bbs-auth-worker`, `nostr-bbs-pod-worker`. No schema
   change.
   - A report (kind 1984) is shown to its writer and to admins in good standing, whether it is asked for, counted or sent as
