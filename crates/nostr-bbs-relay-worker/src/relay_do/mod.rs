@@ -20,6 +20,7 @@
 //! - `panel_binding` -- ADR-2024 operator-bound escalation panels (`GOVERNANCE_PANEL_BINDING`)
 //! - `governance_deletion` -- KF-44: a kind-5 may not delete a projected governance envelope
 //! - `case_namespace` -- per-agent case-id prefixes for kind-31402 (`GOVERNANCE_CASE_NAMESPACE`)
+//! - `private_senders` -- who may send a private message (ADR-2058)
 //! - `sanctions` -- what a banned or muted member may still publish
 //! - `section_stats` -- `SECTION-STATS`: one section's topics with activity and counts (ADR-2038)
 //! - `topic_page` -- `TOPIC-PAGE`: one numbered page of one topic's posts (ADR-2039)
@@ -69,6 +70,7 @@ mod panel_binding;
 #[cfg(test)]
 mod panel_binding_tests;
 mod post_rules;
+mod private_senders;
 pub(crate) mod projection_schema;
 mod push_fanout;
 mod read_cache;

@@ -17,6 +17,9 @@ lineage: extends the recipient-keyed gift-wrap admission rule (legacy ADR-104).
 
 # ADR-2022 — Declare gift-wrap recipients in config so the relay admits them without a whitelist row
 
+> **Note 2026-12-30.** [ADR-2058](ADR-2058-members-and-configured-services-send-private-messages.md) keeps this for a wrap that
+> names configured recipients only, from anyone, and lets a connection signed in with a configured key write to members.
+
 ## Producer repair — 2026-11-03
 
 The [external-review repair receipt](../audit/external-fixes-2026-11-03.md) records the

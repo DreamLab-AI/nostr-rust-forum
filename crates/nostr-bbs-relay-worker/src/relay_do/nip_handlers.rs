@@ -87,7 +87,7 @@ fn subscription_cap_reached(held: usize, replaces_existing: bool) -> bool {
 
 /// NIP-59: gift-wrap event kind. Signed by a fresh ephemeral key per message;
 /// recipient-gated via the first `["p", <hex>]` tag rather than the author.
-const GIFT_WRAP_KIND: u64 = 1059;
+pub(super) const GIFT_WRAP_KIND: u64 = 1059;
 
 /// NIP-29: Admin-only group management/moderation kinds.
 fn is_nip29_admin_kind(kind: u64) -> bool {
@@ -1229,11 +1229,14 @@ impl NostrRelayDO {
         // recipient is a whitelisted member. This bounds gift-wrap acceptance to
         // messages addressed to existing members (no spam to non-members) while
         // permitting the ephemeral author.
+        let ingress = match nip42::is_correspondence_kind(event.kind) {
+            true => crate::ingress::ingress_from_env(&self.env),
+            false => Vec::new(),
+        };
         if event.kind == GIFT_WRAP_KIND {
             // A recipient declared in config (`INGRESS_RECIPIENTS`) is admitted
             // without a D1 row, so an operator reset cannot silence it. Every
             // other recipient still has to be whitelisted.
-            let ingress = crate::ingress::ingress_from_env(&self.env);
             let is_ingress = gift_wrap_recipient(&event)
                 .is_some_and(|pk| nostr_bbs_config::ingress::is_ingress_recipient(&ingress, &pk));
             if let Err(refusal) = self.gift_wrap_recipient_verdict(&event, is_ingress).await {
@@ -1280,6 +1283,16 @@ impl NostrRelayDO {
                 false,
                 "blocked: event kind not in federated_kinds allowlist",
             );
+            return;
+        }
+
+        // ADR-2058: a private message is taken only from members and the services
+        // the operator has configured, by who is signed in here.
+        if let Some(reason) = self
+            .private_message_refusal(session_id, &event, &ingress)
+            .await
+        {
+            Self::send_ok(ws, &event.id, false, reason);
             return;
         }
 

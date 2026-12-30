@@ -16,6 +16,12 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 
 **Changes**
 
+- **Members and the services the operator has configured send private messages to members**, `nostr-bbs-relay-worker`. No
+  schema change ([ADR-2058](docs/adr/ADR-2058-members-and-configured-services-send-private-messages.md)).
+  - Whoever is signed in on the connection has to be a member, a device key of one, an admin or a key of the `[[ingress]]`
+    list, for kinds 4, 13, 14 and 1059. Nothing changes for members.
+  - A gift wrap for `[[ingress]]` recipients only, such as a website's form, is taken from anyone, as before.
+  - With `AUTH_MODE=allowlist`, a connection signs in before it sends a private message to a member.
 - **A section's reply counts are kept, not counted again each time**, `nostr-bbs-relay-worker`. New table
   `topic_reply_counts` with two triggers on `events` (migration 0022); the relay creates them itself on its first request
   after a deploy.

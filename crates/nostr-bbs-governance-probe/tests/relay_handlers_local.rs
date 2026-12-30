@@ -68,6 +68,7 @@ fn print_the_keys() {
         ("MEMBER_PK", "RELAY_MEMBER_SK"),
         ("WRITER_PK", "RELAY_WRITER_SK"),
         ("READER_PK", "RELAY_READER_SK"),
+        ("SERVICE_PK", "RELAY_SERVICE_SK"),
     ] {
         println!("{name}={}", Identity::from_env(var).unwrap().pubkey());
     }
@@ -1529,6 +1530,101 @@ fn every_form_of_reference_is_judged_by_where_it_leads() {
                 let seen = r.query(json!({"ids": [said.id]})).await.unwrap().len();
                 assert_eq!(seen, 1, "open, by {tag}");
             }
+        }
+    });
+}
+
+/// Members, and the services the operator has configured, send private messages
+/// to members. Anyone writes to a configured service, and to nobody else with it.
+/// Whoever has just joined is a member on the connection they have.
+#[test]
+#[ignore = "needs a local relay: scripts/tests/relay-handlers-local-relay.sh"]
+fn members_and_configured_services_send_private_messages() {
+    const MEMBERS_ONLY: &str = "restricted: only members can send private messages to members";
+    let url = local_relay();
+    let [admin, writer, reader, service, newcomer, one_time] = [
+        "ADMIN", "WRITER", "READER", "SERVICE", "NEWCOMER", "ONE_TIME",
+    ]
+    .map(|who| Identity::from_env(&format!("RELAY_{who}_SK")).unwrap());
+    let sent = std::cell::Cell::new(0);
+    let wrap = |to: &[&Identity]| {
+        sent.set(sent.get() + 1);
+        let named: Vec<[&str; 2]> = to.iter().map(|who| ["p", who.pubkey()]).collect();
+        let named: Vec<&[&str]> = named.iter().map(|tag| tag.as_slice()).collect();
+        let text = format!("message {}", sent.get());
+        signed(&one_time, 1059, now_secs(), &named, &text)
+    };
+    let join = || {
+        let group: &[&[&str]] = &[&["h", "a-section"]];
+        signed(&newcomer, 9021, now_secs(), group, "Please let me in")
+    };
+    on_one_thread(async {
+        let mut a = RelaySession::connect(&url, &admin).await.unwrap();
+        let mut w = RelaySession::connect(&url, &writer).await.unwrap();
+        let mut r = RelaySession::connect(&url, &reader).await.unwrap();
+        let mut s = RelaySession::connect(&url, &service).await.unwrap();
+        let mut n = RelaySession::connect(&url, &newcomer).await.unwrap();
+        let mut nobody = RelaySession::open(&url).await.unwrap();
+
+        // Members to each other, to an admin and to themselves, and an admin.
+        for to in [&reader, &admin, &writer] {
+            accepted(&w.publish(&wrap(&[to]), &writer).await.unwrap());
+        }
+        accepted(&a.publish(&wrap(&[&reader]), &admin).await.unwrap());
+
+        // Somebody who has signed in and is no member.
+        for to in [&[&reader][..], &[&admin], &[&service, &reader]] {
+            let message = wrap(to);
+            let answer = n.publish(&message, &newcomer).await.unwrap();
+            assert_eq!(answer.message, MEMBERS_ONLY);
+            let kept = r.query(json!({"ids": [message.id]})).await.unwrap();
+            assert!(kept.is_empty(), "stored");
+        }
+        for kind in [4, 13, 14] {
+            let to: &[&[&str]] = &[&["p", reader.pubkey()]];
+            let message = signed(&writer, kind, now_secs(), to, "secret");
+            let answer = n.publish(&message, &newcomer).await.unwrap();
+            assert_eq!(answer.message, MEMBERS_ONLY, "{kind}");
+            accepted(&w.publish(&message, &writer).await.unwrap());
+        }
+        accepted(&n.publish(&wrap(&[&service]), &newcomer).await.unwrap());
+        let message = wrap(&[&reader]);
+        let answer = nobody.publish(&message, &one_time).await.unwrap();
+        refused(&answer, "auth-required");
+        let answer = n.publish(&join(), &newcomer).await.unwrap();
+        assert_eq!(answer.message, "restricted: pubkey not in allowlist");
+
+        // A configured service, which is no member either.
+        let message = wrap(&[&reader]);
+        accepted(&s.publish(&message, &service).await.unwrap());
+        let read = r.query(json!({"ids": [message.id]})).await.unwrap();
+        assert_eq!(read.len(), 1);
+
+        // Joining makes them a member of no section: they may ask for one, and write.
+        let http = Http::new().unwrap();
+        let add = url.replacen("ws://", "http://", 1) + "/api/whitelist/add";
+        let who = json!({ "pubkey": newcomer.pubkey(), "cohorts": ["members"] });
+        let answer = http.post_signed(&admin, &add, &who).await.unwrap();
+        assert_eq!(answer.status, 200, "{}", answer.body);
+        accepted(&n.publish(&join(), &newcomer).await.unwrap());
+        for to in [&admin, &reader] {
+            accepted(&n.publish(&wrap(&[to]), &newcomer).await.unwrap());
+        }
+
+        // A sanction holds for a configured service as for anybody.
+        let t: &[&[&str]] = &[&["d", "s"], &["p", service.pubkey()], &["reason", "test"]];
+        let ban = signed(&admin, 30910, now_secs(), t, "test");
+        accepted(&a.publish(&ban, &admin).await.unwrap());
+        // Remembered for up to a minute that there was none.
+        let start = std::time::Instant::now();
+        loop {
+            let answer = s.publish(&wrap(&[&reader]), &service).await.unwrap();
+            if !answer.accepted {
+                assert_eq!(answer.message, BANNED_OR_MUTED_REFUSAL);
+                break;
+            }
+            assert!(start.elapsed().as_secs() < 70, "still accepted");
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
         }
     });
 }
