@@ -7,6 +7,14 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 
 ## [Unreleased]
 
+- **A section's reply counts are kept, not counted again each time**, `nostr-bbs-relay-worker`. New table
+  `topic_reply_counts` with two triggers on `events` (migration 0022); the relay creates them itself on its first request
+  after a deploy.
+  - Counting every topic's replies for each `SECTION-STATS` answer was three quarters of the relay's database time. The
+    triggers now add and take away as posts are stored and removed, by whatever path ([ADR-2057](docs/adr/ADR-2057-the-database-keeps-each-topic-s-reply-count.md)).
+  - A topic is counted once, when it is first listed. A topic with replies that expire, or with something dated ahead of the
+    relay's clock, is still counted live.
+  - A topic that passes 1,000 replies after it was first counted keeps an exact count instead of losing it.
 - **Threads open without freezing the page or being turned away**, `nostr-bbs-client-core`, `nostr-bbs-forum-client`,
   `nostr-bbs-relay-worker`. No schema change.
   - The wallet validates its chains in slices of 8 ms and hands the page back between them (`wallet::chain::Replay`). Every
