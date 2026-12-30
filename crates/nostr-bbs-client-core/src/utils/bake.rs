@@ -352,8 +352,17 @@ pub(crate) mod for_tests {
         static RECORD: Cell<Option<[u8; 32]>> = const { Cell::new(None) };
         /// The key cannot be read, though there is a record.
         static UNREADABLE: Cell<bool> = const { Cell::new(false) };
+        /// What another window does while the key is being read.
+        static MEANWHILE: Cell<Option<fn()>> = const { Cell::new(None) };
     }
     pub(super) fn secret() -> Option<zeroize::Zeroizing<[u8; 32]>> {
+        let secret = read();
+        if let Some(meanwhile) = MEANWHILE.with(Cell::take) {
+            meanwhile();
+        }
+        secret
+    }
+    fn read() -> Option<zeroize::Zeroizing<[u8; 32]>> {
         if UNREADABLE.with(Cell::get) {
             return None;
         }
@@ -376,6 +385,11 @@ pub(crate) mod for_tests {
     #[cfg(test)]
     pub(crate) fn unreadable(is: bool) {
         UNREADABLE.with(|u| u.set(is));
+    }
+    /// Let another window do this the next time the key is read.
+    #[cfg(test)]
+    pub(crate) fn meanwhile(does: fn()) {
+        MEANWHILE.with(|m| m.set(Some(does)));
     }
     /// Make `secret` the stored key.
     #[cfg(test)]
