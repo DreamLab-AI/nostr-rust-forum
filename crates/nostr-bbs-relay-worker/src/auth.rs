@@ -99,7 +99,16 @@ impl AdminCache {
     /// Look up admin status for `pubkey`, using the cache when the entry is
     /// fresh (within `ADMIN_CACHE_TTL_SECS`). On a miss or expiry, queries
     /// D1 and stores the result.
+    ///
+    /// A failed lookup grants nothing. Whoever refuses for want of an admin asks
+    /// [`Self::lookup`] and says that it can be tried again.
     pub async fn is_admin(&self, pubkey: &str, env: &Env) -> bool {
+        self.lookup(pubkey, env).await.unwrap_or(false)
+    }
+
+    /// [`Self::is_admin`], or that it could not be looked up, which is not
+    /// remembered.
+    pub(crate) async fn lookup(&self, pubkey: &str, env: &Env) -> Result<bool, LookupFailed> {
         let now = js_now_secs();
 
         // Fast path: cache hit within TTL.
@@ -107,16 +116,13 @@ impl AdminCache {
             let entries = self.entries.borrow();
             if let Some(entry) = entries.get(pubkey) {
                 if now.saturating_sub(entry.fetched_at) < ADMIN_CACHE_TTL_SECS {
-                    return entry.is_admin;
+                    return Ok(entry.is_admin);
                 }
             }
         }
 
-        // Cache miss or expired — query D1. A failed lookup grants nothing and is
-        // not remembered.
-        let Ok(result) = is_admin(pubkey, env).await else {
-            return false;
-        };
+        // Cache miss or expired — query D1.
+        let result = is_admin(pubkey, env).await?;
 
         // Store result.
         {
@@ -130,7 +136,7 @@ impl AdminCache {
             );
         }
 
-        result
+        Ok(result)
     }
 
     /// Drop the cached admin-status entry for `pubkey`, forcing the next

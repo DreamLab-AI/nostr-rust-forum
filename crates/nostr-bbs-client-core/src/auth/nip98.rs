@@ -29,7 +29,8 @@ const HTTP_AUTH_KIND: u64 = 27235;
 /// Create a NIP-98 authorization token (base64-encoded signed event).
 ///
 /// Uses `js_sys::Date::now()` for the timestamp since `SystemTime::now()`
-/// is not available in wasm32-unknown-unknown.
+/// is not available in wasm32-unknown-unknown. Each token has its own `nonce`
+/// (see [`nip98_unsigned_event`]).
 pub fn create_nip98_token(
     secret_key: &[u8; 32],
     url: &str,
@@ -37,7 +38,8 @@ pub fn create_nip98_token(
     body: Option<&[u8]>,
 ) -> Result<String, Nip98ClientError> {
     let now_secs = (Date::now() / 1000.0) as u64;
-    nostr_bbs_core::nip98::create_token_at(secret_key, url, method, body, now_secs)
+    let nonce = next_nonce();
+    nostr_bbs_core::nip98::create_token_with_nonce(secret_key, url, method, body, now_secs, &nonce)
         .map_err(|e| Nip98ClientError::TokenCreation(e.to_string()))
 }
 

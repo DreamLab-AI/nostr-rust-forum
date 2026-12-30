@@ -3529,6 +3529,7 @@ dependencies = [
  "nostr-bbs-ascii",
  "nostr-bbs-core",
  "nostr-bbs-rate-limit",
+ "oxttl",
  "proptest",
  "rusqlite",
  "serde",

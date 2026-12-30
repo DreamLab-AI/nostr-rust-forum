@@ -125,3 +125,16 @@ should follow it.
 ## Close-out 2026-10-30
 
 No status change; `review_trigger` now leads with the activation event. Sidestr work is parked by the owner, so this record stays staged until that event is recorded.
+
+## Note, 2026-12-28: three open findings from an external review
+
+Read at `3edb9955` ([record](../audit/external-review-2026-12-28.md)); nothing was built or run. No status changes. The
+rows are in `docs/security/known-findings.md`.
+
+- KF-84: a reload installs whatever valid chain the mirror serves, so an older prefix takes the wallet's view back
+  (decision 3). No balance can be invented.
+- KF-85: the fee shown before a transfer is a constant, 250 sats; the fee charged is the transaction's size times the
+  chain's `minFeeRate`, plus any change below dust.
+- KF-86: decision 5 defines a tip as a transfer to the author's script. The tip control builds one; the replay counts
+  the first output that is not an OP_RETURN of any transaction that carries the record, whoever it pays, when the assets
+  rule held.

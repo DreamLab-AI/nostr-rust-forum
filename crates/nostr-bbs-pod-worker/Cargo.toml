@@ -61,6 +61,9 @@ zeroize = { workspace = true }
 # wasm32-unknown-unknown. `nip98-schnorr` keeps the BIP-340 verifier
 # available for the worker's auth path.
 solid-pod-rs = { workspace = true }
+# The Turtle parser solid-pod-rs has already: strict, so it says whether a stored
+# rule in which nothing was found is Turtle at all (`acl::cannot_be_read`).
+oxttl = "0.1.8"
 
 # uuid is a transitive dep from solid-pod-rs; on wasm32-unknown-unknown it
 # needs the `js` feature for randomness (getrandom → crypto.getRandomValues).

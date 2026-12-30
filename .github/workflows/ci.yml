@@ -354,6 +354,11 @@ jobs:
           MODULES="$RUNNER_TEMP/node/node_modules" OUT="$RUNNER_TEMP/pod"
           node crates/nostr-bbs-pod-worker/tests/zone_files_e2e.mjs
 
+      - name: Put right an access rule that cannot be read
+        run: >-
+          MODULES="$RUNNER_TEMP/node/node_modules" OUT="$RUNNER_TEMP/pod"
+          node crates/nostr-bbs-pod-worker/tests/acl_repair_e2e.mjs
+
   # ---------------------------------------------------------------------------
   # Composer in a browser — the built forum client in Chromium, with a relay and
   # a pod that exist only in the script. playwright-core fixes the browser's

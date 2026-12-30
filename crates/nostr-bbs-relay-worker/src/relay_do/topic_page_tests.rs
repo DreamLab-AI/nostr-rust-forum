@@ -1523,6 +1523,7 @@ fn viewer(cohorts: &[&str], authed: bool, admin: bool) -> ViewerContext {
         viewer_cohorts: cohorts.iter().map(|c| c.to_string()).collect(),
         viewer_is_admin: admin,
         recipient_keys: vec![],
+        reads_reports: Default::default(),
     }
 }
 

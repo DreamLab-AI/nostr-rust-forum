@@ -1127,6 +1127,7 @@ fn who_may_read(envelopes: &[Row]) -> Vec<(&'static str, bool)> {
         viewer_cohorts: cohorts.iter().map(|c| c.to_string()).collect(),
         viewer_is_admin: admin,
         recipient_keys: vec![],
+        reads_reports: Default::default(),
     };
     [
         ("zone member", viewer(Some("member"), &["m"], false), false),
