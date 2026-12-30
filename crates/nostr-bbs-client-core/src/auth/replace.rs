@@ -897,7 +897,7 @@ mod tests {
                 virtual_time::advance(10);
                 assert_eq!(bake::boot_profile().is_some(), stays, "{of:?}");
                 if stays {
-                    let mut wait = Box::pin(done.wait());
+                    let mut wait = std::pin::pin!(done.wait());
                     let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
                     assert!(wait.as_mut().poll(&mut cx).is_ready(), "the page goes on");
                 }
