@@ -235,12 +235,33 @@ stop
 rm "$config"
 
 cd "$search"
+store="$state/search"
 wrangle d1 execute nostr-bbs-auth --command "$replay"
+wrangle d1 execute nostr-bbs-relay --file "$relay/migrations/0008_whitelist.sql"
+wrangle d1 execute nostr-bbs-relay --command "INSERT INTO whitelist (pubkey, added_at, is_admin, cohorts) VALUES ('$admin_pk', 1, 1, '[]');"
 unquoted SEARCH_DEBUG_OPS=true
 start /health --config "$config" --var "ADMIN_PUBKEYS:$admin_pk"
-log "running the search test"
+log "running the search tests"
 run_test every_search_route_but_the_status_asks_for_an_admin
 run_test the_search_worker_reads_a_switch_without_quotes
+busy="error: the relay is busy and could not check membership; try again"
+GATES_REFUSAL="" run_test a_sanctioned_admin_uses_no_search_route
+standing "suspended_until = 99999999999"
+GATES_REFUSAL="blocked: account suspended" run_test a_sanctioned_admin_uses_no_search_route
+standing "suspended_until = 1, silenced = 1"
+GATES_REFUSAL="blocked: account silenced (read-only)" run_test a_sanctioned_admin_uses_no_search_route
+standing "silenced = 0"
+wrangle d1 execute nostr-bbs-relay --command "ALTER TABLE whitelist RENAME COLUMN silenced TO was_silenced;"
+GATES_REFUSAL="$busy" run_test a_sanctioned_admin_uses_no_search_route
+wrangle d1 execute nostr-bbs-relay --command "ALTER TABLE whitelist RENAME COLUMN was_silenced TO silenced;"
+GATES_REFUSAL="" run_test a_sanctioned_admin_uses_no_search_route
+stop
+# A deployment without the binding.
+sed -i '/^binding = "RELAY_DB"/,/^database_id/d' "$config"
+sed -i ':a;N;$!ba;s/\[\[d1_databases\]\]\n\n\[vars\]/[vars]/' "$config"
+if grep -v '^#' "$config" | grep -q RELAY_DB; then log "RELAY_DB is still in $config"; exit 1; fi
+start /health --config "$config" --var "ADMIN_PUBKEYS:$admin_pk"
+GATES_REFUSAL="$busy" GATES_MISSING=RELAY_DB run_test a_sanctioned_admin_uses_no_search_route
 stop
 rm "$config"
 

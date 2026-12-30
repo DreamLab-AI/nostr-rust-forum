@@ -205,6 +205,46 @@ if [ -n "$NATIVE_POD_RES" ]; then
   EXIT=1
 fi
 
+# --- Rule 5: the search worker only reads the relay's database -------------
+# It is bound there for one question, whether an admin is in good standing, and D1 has
+# no read-only binding. So: the binding is named once and goes to `admin_refusal` and
+# nowhere else, no source of the worker holds a statement that writes, and neither does
+# the shared module that asks the question.
+SEARCH_SRC=crates/nostr-bbs-search-worker/src
+STANDING=crates/nostr-bbs-rate-limit/src/admin_standing.rs
+WRITES='(INSERT|REPLACE)[[:space:]]+(OR[[:space:]]+[A-Z]+[[:space:]]+)?INTO|UPDATE[[:space:]]+[A-Za-z_]+[[:space:]]+SET|DELETE[[:space:]]+FROM|(CREATE|DROP|ALTER)[[:space:]]+(TABLE|INDEX|UNIQUE|TRIGGER|VIEW)'
+# Code without comments. The worker's tests are held to it too; the shared module's,
+# at its end, fill a database of their own.
+code() { awk '!/^[[:space:]]*\/\// { printf "%s:%d:%s\n", FILENAME, FNR, $0 }' "$@"; }
+SEARCH_CODE="$(code $(find "$SEARCH_SRC" -name '*.rs' | sort))"
+STANDING_CODE="$(code "$STANDING" | sed '/:#\[cfg(test)\]$/,$d')"
+SEARCH_RES="$(
+  { printf '%s\n' "$SEARCH_CODE"; printf '%s\n' "$STANDING_CODE"; } | grep -iE "$WRITES" || true
+  printf '%s\n' "$SEARCH_CODE" | grep 'RELAY_DB' | grep -vE \
+    'const RELAY_DB: &str = "RELAY_DB";|\[REPLAY_DB, RELAY_DB\]|admin_refusal\(&token\.pubkey, None, env, RELAY_DB\)' || true
+)"
+if [ -n "$SEARCH_RES" ] || ! grep -q 'env, RELAY_DB)' <<<"$SEARCH_CODE" \
+  || ! grep -q 'SELECT' <<<"$STANDING_CODE"; then
+  echo "::error::The search worker may only read the relay's database, through admin_refusal."
+  echo "$SEARCH_RES"
+  EXIT=1
+fi
+
+# --- Rule 6: members' search does not ask the search worker ----------------
+# Text search asks the relay, and an encrypted zone is searched on the device
+# (ADR-2047). The worker's routes are the admins': a client that called them would
+# stop finding things whenever they are closed.
+CLIENT_RES=$(
+  grep -rnE 'search_api|SEARCH_(API|URL|BASE_URL)' crates/nostr-bbs-forum-client/src \
+    crates/nostr-bbs-bbs-client/src crates/nostr-bbs-client-core/src \
+    | grep -v '^crates/nostr-bbs-bbs-client/src/config.rs:' || true
+)
+if [ -n "$CLIENT_RES" ]; then
+  echo "::error::ADR-2047: a client uses the search worker's address."
+  echo "$CLIENT_RES"
+  EXIT=1
+fi
+
 if [ $EXIT -eq 0 ]; then
   echo "anti-drift lint (forum): clean."
 fi
