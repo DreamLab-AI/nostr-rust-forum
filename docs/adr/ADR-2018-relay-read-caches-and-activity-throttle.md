@@ -80,3 +80,17 @@ gate rule), `cargo clippy -p nostr-bbs-relay-worker --all-targets -D warnings`
 and `cargo check --target wasm32-unknown-unknown` all pass at the verified
 commit. Live evidence is the D1 analytics floor after deploy: the pre-change
 quiet-hour floor was ~13.5 k read queries and ~1,440 writes an hour.
+
+## Note, 2026-12-28: a revoked device key acts for up to the same minute
+
+Read at `3edb9955` for an external review ([record](../audit/external-review-2026-12-28.md)); nothing was built or run.
+No status changes.
+
+The device-link memo (`relay_do/read_cache.rs:41`, `relay_do/nip_handlers.rs:3880` `cached_device_link`) is never
+invalidated. A revocation is a write by the auth worker (`auth-worker/src/devices.rs:501` `handle_revoke`), which has no
+path to the relay's Durable Object. The link is read for each event but a gift wrap (`nip_handlers.rs:5479`
+`effective_pubkey`; `needs_owner_lookup`, `:153-155`), not only at AUTH, so a revoked device key goes on acting for its
+owner for at most 60 seconds. This record accepts that window for cohort and zone changes. No record accepts it for a
+device revocation, and this note does not: it is open. Device keys ship off (`DEVICE_KEYS_ENABLED = "false"`,
+ADR-2004). Closing the window needs a signal from the auth worker to the relay, which is a design decision to take
+before device keys are switched on.

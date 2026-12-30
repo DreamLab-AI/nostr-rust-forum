@@ -709,6 +709,11 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
         header("Authorization").as_deref(),
         header("Origin").as_deref(),
     );
+    let asks = matches!(req.method(), Method::Get | Method::Head | Method::Options);
+    let root = req.url().ok().and_then(|url| {
+        let (_, resource_path) = parse_pod_route(url.path())?;
+        acl::root_headers(resource_path)
+    });
     let answer = match route(req, env.clone()).await {
         Ok(answer) => answer,
         // Answered here, so that a failure carries the same headers.
@@ -717,6 +722,12 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
             json_error(&env, "Internal error", 500)?
         }
     };
+    let status = answer.status_code();
+    if (asks && (200..300).contains(&status)) || status == 405 {
+        for (name, value) in root.into_iter().flatten() {
+            answer.headers().set(name, value).ok();
+        }
+    }
     Ok(finalise_response(answer, read))
 }
 
@@ -1805,11 +1816,19 @@ async fn fetch_inner(
         };
         let relay = env.d1("RELAY_DB").ok();
         match zone_gate::judge(&worker_vars(&env), relay.as_ref(), zp, &gate).await {
-            // The gate lets an admin delete another's file. It is a change like
-            // their others.
+            // The gate lets an admin delete another's file, and whoever keeps a
+            // zone's search files write them. Both are changes like an admin's
+            // others.
             Ok(accepted) => {
-                let by = requester_pubkey.as_deref().filter(|by| *by != owner_pubkey);
-                if let Some(by) = by.filter(|_| method == Method::Delete) {
+                let search = matches!(zp, zone_media::ZoneMediaPath::Search { .. });
+                let asked = match method {
+                    Method::Put => search,
+                    Method::Delete => {
+                        search || requester_pubkey.as_deref() != Some(owner_pubkey.as_str())
+                    }
+                    _ => false,
+                };
+                if let Some(by) = requester_pubkey.as_deref().filter(|_| asked) {
                     if let Err(reason) = admin_change(&env, by, true).await {
                         return admin_refused(&env, reason);
                     }
@@ -1822,13 +1841,21 @@ async fn fetch_inner(
         }
     }
 
+    // A pod's root and the rule there are not deleted, by anybody and whatever is
+    // stored: without the rule nobody has any access to the pod, its owner included.
+    // Solid Protocol, "Deleting Resources": `405`. `Allow` is set in `fetch`.
+    if method == Method::Delete && acl::root_headers(&resource_path).is_some() {
+        let why = match resource_path.as_str() {
+            acl::ROOT_ACL => "The ACL at the root of a pod cannot be deleted; PUT another over it",
+            _ => "The root of a pod cannot be deleted",
+        };
+        return json_error(&env, why, 405);
+    }
+
     // -----------------------------------------------------------------------
     // ACL CRUD: paths ending with .acl
     // -----------------------------------------------------------------------
     if is_acl_path(&resource_path) {
-        if method == Method::Delete && resource_path == acl::ROOT_ACL {
-            return root_rule_stays(&env);
-        }
         // An owner's own change to an ACL sidecar ensures the row first too.
         // (Authorisation of a non-owner is decided inside the handler, so only
         // the owner, who always passes, is recorded here.)
@@ -3035,17 +3062,6 @@ async fn repair_condition(
     let has_pod = !provision::nothing_stored(bucket, owner_pubkey).await.ok()?;
     acl::owner_may_start_over(owner_pubkey, requester_pubkey, old.as_deref(), has_pod)
         .then(create_only_condition)
-}
-
-/// The answer to deleting the rule at a pod's root, for everybody and whatever is
-/// stored there: without it nobody has any access to the pod, its owner included.
-/// Solid Protocol, "Deleting Resources": a `DELETE` of the root container's ACL
-/// resource is answered `405`, and `Allow` leaves `DELETE` out.
-fn root_rule_stays(env: &Env) -> Result<Response> {
-    let why = "The ACL at the root of a pod cannot be deleted; PUT another over it";
-    let resp = json_error(env, why, 405)?;
-    resp.headers().set("Allow", "GET, HEAD, PUT").ok();
-    Ok(resp)
 }
 
 /// Handle GET/PUT/DELETE on `.acl` sidecar resources.

@@ -15,6 +15,10 @@ use std::rc::Rc;
 /// busy like one that found every computation slot taken.
 pub(crate) const MAX_WAITERS: usize = 64;
 
+/// Most requests that may wait for a computation slot to come free. Past this
+/// a request is refused busy.
+pub(crate) const MAX_QUEUED: usize = 64;
+
 /// What the leader hands its waiters: its value, or the error text.
 pub(crate) type Flown<V> = Result<V, String>;
 
@@ -63,6 +67,8 @@ impl<V> Slot<V> {
 pub(crate) struct SingleFlight<V, const MAX: u32> {
     inflight: RefCell<HashMap<String, Vec<Rc<Slot<V>>>>>,
     running: Cell<u32>,
+    /// Requests waiting for a slot, oldest first.
+    queued: RefCell<Vec<Rc<Slot<()>>>>,
 }
 
 impl<V, const MAX: u32> Default for SingleFlight<V, MAX> {
@@ -70,6 +76,7 @@ impl<V, const MAX: u32> Default for SingleFlight<V, MAX> {
         Self {
             inflight: RefCell::new(HashMap::new()),
             running: Cell::new(0),
+            queued: RefCell::new(Vec::new()),
         }
     }
 }
@@ -109,6 +116,25 @@ impl<V: Clone, const MAX: u32> SingleFlight<V, MAX> {
             key: key.to_string(),
         })
     }
+
+    /// Queue for a computation slot after [`Role::Busy`]: the slot is filled
+    /// when a computation ends, and the request then starts again from
+    /// [`SingleFlight::begin`]. `None` when queueing cannot help: a slot is
+    /// free (the request was refused for its key's [`MAX_WAITERS`]), or
+    /// [`MAX_QUEUED`] requests wait already.
+    ///
+    /// Every queued request is woken each time, oldest first, and those that
+    /// find the slots taken again queue again. Waking only one would strand
+    /// the rest whenever that one no longer needs the slot.
+    pub(crate) fn queue(&self) -> Option<Rc<Slot<()>>> {
+        let mut queued = self.queued.borrow_mut();
+        if self.running.get() < MAX || queued.len() >= MAX_QUEUED {
+            return None;
+        }
+        let slot = Slot::new();
+        queued.push(slot.clone());
+        Some(slot)
+    }
 }
 
 /// The leader's hold on its key and on one concurrency slot, released on
@@ -136,5 +162,8 @@ impl<V: Clone, const MAX: u32> Drop for LeadGuard<'_, V, MAX> {
     fn drop(&mut self) {
         self.release(Err("computation abandoned".into()));
         self.sf.running.set(self.sf.running.get().saturating_sub(1));
+        for w in self.sf.queued.take() {
+            w.fill(Ok(()));
+        }
     }
 }

@@ -77,7 +77,7 @@ We commit to a thread being a sequence of numbered pages of 25 posts, in which t
    | `restricted: topic not readable` (`REFUSE_RESTRICTED`, `:192`) | the same three cases for an authenticated reader. One text per reader |
    | `invalid: …` (`REFUSE_INVALID`, `:194`) | malformed request |
    | `too-large: topic exceeds the paging cap` (`REFUSE_TOO_LARGE`, `:197`) | decision 4; given only to an admitted reader of an existing topic |
-   | `error: topic pages unavailable, try again` (`REFUSE_BUSY`, `:199`) | D1 error, or every walk slot busy; a topic that does not exist still gets the `restricted`/`auth-required` text then |
+   | `error: topic pages unavailable, try again` (`REFUSE_BUSY`, `:199`) | D1 error, or every walk slot busy with 64 requests already queued for one (a request that finds the slots busy waits; the client retries this refusal three times before showing it); a topic that does not exist still gets the `restricted`/`auth-required` text then |
    | `rate-limited: slow down` (`REFUSE_RATE`, `:201`) | the frame limiter |
 
    NIP-11 advertises it beside `section_stats` (`nip11.rs:323`, built by `topic_page_advert`, `relay_do/mod.rs:147-155`): `"nostr_bbs": {"topic_page": {"verb":"TOPIC-PAGE","version":1,"per_page":25,"walk_cap":30000,"memo_secs":30}}`. A client sends the verb only when it is advertised (`advertised`, `pages.rs`, which also needs a version it speaks), after AUTH OK in a gated zone, and gives up after 8 s (`TOPIC_PAGE_TIMEOUT_MS`, `pages.rs:53`).

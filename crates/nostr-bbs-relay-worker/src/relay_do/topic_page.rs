@@ -195,7 +195,8 @@ pub(crate) const REFUSE_INVALID: &str =
     "invalid: expected {channel, root, and one of page, at, focus, after}";
 /// The topic is past [`WALK_CAP`], [`WALK_VISIT_CAP`] or [`WALK_TAGS_CHARS`].
 pub(crate) const REFUSE_TOO_LARGE: &str = "too-large: topic exceeds the paging cap";
-/// D1 could not answer, or the relay is busy: try again later; not an absence.
+/// D1 could not answer, or too many requests already wait for a walk slot:
+/// try again later; not an absence.
 pub(crate) const REFUSE_BUSY: &str = "error: topic pages unavailable, try again";
 /// The per-IP frame budget is spent.
 pub(crate) const REFUSE_RATE: &str = "rate-limited: slow down";
@@ -1722,12 +1723,20 @@ impl TopicPages {
     pub(crate) async fn serve<D: TopicDb>(&self, db: &D, request: &Request, now: u64) -> Reply {
         let (channel, root) = (request.channel.as_str(), request.root.as_str());
         let flight_key = memo_key(channel, root);
-        for _ in 0..SERVE_ROUNDS {
+        let mut rounds = 0;
+        while rounds < SERVE_ROUNDS {
             if let Some(reply) = self.memo.get(channel, root, now, |w| w.reply(request)) {
                 return reply;
             }
             match self.flight.begin(&flight_key) {
                 Role::Busy => {
+                    // Every slot is walking another topic: wait for one, as
+                    // two readers opening topics must not turn a third away.
+                    // Not a round: this topic has not been read yet.
+                    if let Some(slot) = self.flight.queue() {
+                        let _ = slot.wait().await;
+                        continue;
+                    }
                     return Err(match resolve(db, channel, root, now).await {
                         Ok(None) => Refusal::Missing,
                         Ok(Some(_)) => Refusal::Unavailable("every walk slot is in use".into()),
@@ -1738,7 +1747,7 @@ impl TopicPages {
                     // Walked: the memo has it, unless a write to this topic
                     // overtook the walk, in which case this request walks
                     // in its turn.
-                    Ok(Outcome::Walked) => {}
+                    Ok(Outcome::Walked) => rounds += 1,
                     Ok(Outcome::Missing) => return Err(Refusal::Missing),
                     Err(e) => return Err(Refusal::Unavailable(e)),
                 },
@@ -1803,6 +1812,12 @@ impl TopicPages {
             Role::Lead(guard) => guard,
             _ => panic!("no free slot for {key}"),
         }
+    }
+
+    /// Fill the queue for a slot, every slot being held.
+    #[cfg(test)]
+    pub(crate) fn fill_queue(&self) {
+        while self.flight.queue().is_some() {}
     }
 
     /// Rows the memo holds.

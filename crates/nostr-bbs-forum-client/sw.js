@@ -237,8 +237,9 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Network-only for everything else (API calls, WebSocket upgrades).
-  event.respondWith(fetch(event.request));
+  // Everything else (the manifest, JSON data) is network-only: left to the
+  // browser. Answering with a bare fetch() here added nothing, and turned
+  // each dropped or cancelled request into an uncaught error of this worker.
 });
 
 // Allow the page to ask a waiting worker to activate immediately.

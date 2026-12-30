@@ -2,12 +2,14 @@
 //! modifies a signed post and never needs a zone key.
 use super::{section_stats as stats, writes_closed, NostrRelayDO};
 use crate::{auth, trust::admin_refusal, zone_config::ZoneConfig};
+use nostr_bbs_core::admin_standing::LOOKUP_FAILED_REASON;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 const INVALID: &str = "invalid: choose 2 to 8 different, unmerged topics from this section";
 const BUSY: &str = "error: could not save or load topic groups. Refresh and try again";
 const STALE: &str = "conflict: topic groups changed. Refresh and try again";
+const ADMIN_REQUIRED: &str = "restricted: administrator required";
 const LIMIT: usize = 32;
 const MAX_BYTES: usize = 48 * 1024;
 
@@ -94,8 +96,8 @@ impl NostrRelayDO {
         }
         match auth::is_admin(author, &self.env).await {
             Ok(true) => {}
-            Ok(false) => return Err("restricted: administrator required"),
-            Err(_) => return Err(nostr_bbs_core::admin_standing::LOOKUP_FAILED_REASON),
+            Ok(false) => return Err(ADMIN_REQUIRED),
+            Err(_) => return Err(LOOKUP_FAILED_REASON),
         }
         // A title and a merge are read by all, as a post is.
         if let Some(refusal) = admin_refusal(author, None, &self.env).await {
@@ -186,9 +188,17 @@ impl NostrRelayDO {
         let result = if body["op"] == "list" {
             self.groups_for(&channel).await
         } else {
-            let Some(author) = pk.filter(|_| ctx.is_admin) else {
-                return Self::send_closed(ws, id, "restricted: administrator required");
+            let Some(author) = pk else {
+                return Self::send_closed(ws, id, ADMIN_REQUIRED);
             };
+            // The remembered flag also says no when it could not be looked up.
+            if !ctx.is_admin {
+                match auth::is_admin(&author, &self.env).await {
+                    Ok(true) => {}
+                    Ok(false) => return Self::send_closed(ws, id, ADMIN_REQUIRED),
+                    Err(_) => return Self::send_closed(ws, id, LOOKUP_FAILED_REASON),
+                }
+            }
             // One writer at a time across awaits in this relay object. A stale
             // revision can never overwrite another moderator's work.
             if self.group_write.replace(true) {

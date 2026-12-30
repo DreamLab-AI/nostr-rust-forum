@@ -56,7 +56,7 @@ pub const POD_CORS_HEADERS: &[CorsHeader] = &[
     ("Access-Control-Max-Age", "86400"),
     (
         "Access-Control-Expose-Headers",
-        "Accept-Patch, Accept-Post, Accept-Ranges, Allow, Content-Length, Content-Range, Content-Type, ETag, Link, Location, Updates-Via, WAC-Allow, X-Cost, X-Balance, X-Pay-Currency",
+        "Accept-Patch, Accept-Post, Accept-Put, Accept-Ranges, Allow, Content-Length, Content-Range, Content-Type, ETag, Link, Location, Updates-Via, WAC-Allow, X-Cost, X-Balance, X-Pay-Currency",
     ),
 ];
 

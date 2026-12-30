@@ -192,7 +192,8 @@ panels and signs action responses.
 **Note (NIP-56/65/90):** NIP-56 reports (kind-1984) are relay-enforced: below TL1
 the relay refuses them, and an accepted report is projected into the `reports`
 table for the moderation queue and auto-hide (`relay_do/nip_handlers.rs`,
-`moderation.rs`). NIP-65 relay lists (kind-10002) are stored as replaceable events
+`moderation.rs`). Over `REQ`, `COUNT` and live delivery a report is shown only to its
+writer and to admins in good standing. NIP-65 relay lists (kind-10002) are stored as replaceable events
 with no NIP-65-specific validation. NIP-90 (data vending machines) is not
 implemented: the `nip90` module was removed in the R4 sweep, no DVM kind gets
 special handling (such events meet the same write gates as any other kind), and

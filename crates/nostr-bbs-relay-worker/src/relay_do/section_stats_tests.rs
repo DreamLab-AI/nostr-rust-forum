@@ -42,6 +42,9 @@ fn db_without_index() -> Connection {
     for s in crate::PAGING_INDEX_STMTS {
         c.execute_batch(s).unwrap();
     }
+    for s in crate::topic_counts::SCHEMA_STMTS {
+        c.execute_batch(s).unwrap();
+    }
     c
 }
 
@@ -172,6 +175,36 @@ impl StatsDb for Sqlite<'_> {
             ],
         )
     }
+    async fn counts(
+        &self,
+        channel: &str,
+        now: u64,
+        list: &[String],
+    ) -> Result<Vec<CountRow>, String> {
+        self.rows(
+            "counts",
+            COUNTS_SQL,
+            vec![
+                Value::Text(channel.into()),
+                Value::Integer(now as i64),
+                ids(list),
+            ],
+        )
+    }
+    async fn seed(&self, channel: &str, list: &[String]) {
+        let none: Vec<serde_json::Value> = self
+            .rows(
+                "seed",
+                &seed_sql(),
+                vec![
+                    Value::Text(channel.into()),
+                    ids(list),
+                    Value::Integer(COUNT_VISIT_CAP as i64),
+                ],
+            )
+            .unwrap();
+        assert!(none.is_empty());
+    }
     async fn exists(&self, channel: &str) -> Result<bool, String> {
         let n: i64 = self
             .c
@@ -186,13 +219,40 @@ impl StatsDb for Sqlite<'_> {
     }
 }
 
+/// The answer, found to be the same counted live, counted for the first time
+/// (which stores the counts) and from the stored counts.
 fn answer(c: &Connection, channel: &str) -> SectionAnswer {
-    run(&Sqlite::new(c), channel, true)
+    let live = live_at(c, channel, NOW).expect("the section exists");
+    let first = run(&Sqlite::new(c), channel, true);
+    let stored = run(&Sqlite::new(c), channel, true);
+    assert_eq!(first, live, "first count = live count");
+    assert_eq!(stored, live, "stored count = live count");
+    stored
+}
+
+const BOTH: Parts = Parts {
+    index: true,
+    counts: true,
+};
+
+/// The answer at `now` with every reply counted live, as before ADR-2057.
+fn live_at(c: &Connection, channel: &str, now: u64) -> Option<SectionAnswer> {
+    let with = Parts {
+        index: true,
+        counts: false,
+    };
+    block_on(compute(&Sqlite::new(c), channel, now, with))
+        .unwrap()
+        .0
 }
 
 /// The answer through `db`, indexed or not; panics for a missing section.
 fn run(db: &Sqlite<'_>, channel: &str, indexed: bool) -> SectionAnswer {
-    block_on(compute(db, channel, NOW, indexed))
+    let with = Parts {
+        index: indexed,
+        counts: true,
+    };
+    block_on(compute(db, channel, NOW, with))
         .unwrap()
         .0
         .expect("the section exists")
@@ -512,14 +572,14 @@ fn answer_equals_classify_topics_on_seeded_sections() {
 fn a_missing_index_falls_back_to_the_walk_and_says_so() {
     let c = db_without_index();
     store(&c, &[root(&hex(1), C, &hex(7), 100)]);
-    let (a, absent) = block_on(compute(&Sqlite::new(&c), C, NOW, true)).unwrap();
+    let (a, missing) = block_on(compute(&Sqlite::new(&c), C, NOW, BOTH)).unwrap();
     assert!(
-        absent,
+        missing.index && !missing.counts,
         "the index error is reported for the caller to remember"
     );
     assert_eq!(a.unwrap().topics.len(), 1);
     // A section with no roots and no kind-40 does not exist.
-    let (none, _) = block_on(compute(&Sqlite::new(&c), D, NOW, false)).unwrap();
+    let (none, _) = block_on(compute(&Sqlite::new(&c), D, NOW, Parts::default())).unwrap();
     assert_eq!(none, None);
 }
 
@@ -551,7 +611,7 @@ fn deleted_root_and_newest_reply_are_not_counted() {
     delete(&c, &r);
     // No root and no kind-40 left: the section is unknown, refused like a
     // gated one. With its kind-40 stored it is an empty, existing section.
-    let (gone, _) = block_on(compute(&Sqlite::new(&c), C, NOW, true)).unwrap();
+    let (gone, _) = block_on(compute(&Sqlite::new(&c), C, NOW, BOTH)).unwrap();
     assert_eq!(gone, None);
     store(&c, &[ev(C, &hex(7), 1, 40, vec![])]);
     assert!(answer(&c, C).topics.is_empty());
@@ -737,7 +797,7 @@ fn counting_stops_at_the_budget() {
         }
     }
     store(&c, &events);
-    let a = answer(&c, C);
+    let a = run(&Sqlite::new(&c), C, true);
     let counted: Vec<bool> = a.topics.iter().map(|t| t.replies.is_some()).collect();
     let k = counted.iter().take_while(|x| **x).count();
     assert!(
@@ -750,6 +810,9 @@ fn counting_stops_at_the_budget() {
         a.topics.iter().all(|t| t.last_at.is_some()),
         "activity for all"
     );
+    // The counts found are stored, so the next answer counts the rest.
+    let next = run(&Sqlite::new(&c), C, true);
+    assert!(next.topics.iter().all(|t| t.replies == Some(200)));
 }
 
 #[test]
@@ -929,6 +992,7 @@ fn viewer(cohorts: &[&str], authed: bool, admin: bool) -> ViewerContext {
         viewer_cohorts: cohorts.iter().map(|c| c.to_string()).collect(),
         viewer_is_admin: admin,
         recipient_keys: vec![],
+        reads_reports: Default::default(),
     }
 }
 
@@ -1374,8 +1438,22 @@ fn emit_local_d1_check() {
         ));
     }
     std::fs::write(dir.join("02-seed.sql"), seed).unwrap();
+    // The schema as the relay leaves it, less the index and the counts, which
+    // come from their migration files.
+    let schema: Vec<String> = c
+        .prepare(
+            "SELECT sql || ';' FROM sqlite_master WHERE sql IS NOT NULL \
+             AND name NOT LIKE '%topic_reply_counts%' \
+             AND name <> 'idx_events_topic_root_channel'",
+        )
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    std::fs::write(dir.join("00-schema.sql"), schema.join("\n")).unwrap();
     std::fs::write(dir.join("01-0017.sql"), MIGRATION_0017).unwrap();
-    let a = answer(&c, C);
+    let a = run(&Sqlite::new(&c), C, true);
     let keys: Vec<String> = a.topics.iter().map(|t| t.id.clone()).collect();
     let inline = |sql: &str, params: &[String]| {
         let mut out = sql.to_string();
@@ -1418,7 +1496,27 @@ fn emit_local_d1_check() {
                 ],
             ),
         ),
+        (
+            "q_counts",
+            inline(
+                COUNTS_SQL,
+                &[
+                    ch.clone(),
+                    now.clone(),
+                    quote(&serde_json::to_string(&keys).unwrap()),
+                ],
+            ),
+        ),
     ];
+    let seed = inline(
+        &seed_sql(),
+        &[
+            ch.clone(),
+            quote(&serde_json::to_string(&keys).unwrap()),
+            COUNT_VISIT_CAP.to_string(),
+        ],
+    );
+    std::fs::write(dir.join("03-seed-counts.sql"), format!("{seed};\n")).unwrap();
     let mut expected = serde_json::Map::new();
     for (name, sql) in &stmts {
         std::fs::write(dir.join(format!("{name}.sql")), format!("{sql};\n")).unwrap();
@@ -1489,4 +1587,241 @@ fn a_busy_relay_answers_a_missing_section_like_a_gated_one() {
     assert_eq!(busy_answer(Ok(false)), Ok(None));
     assert!(busy_answer(Ok(true)).is_err());
     assert!(busy_answer(Err("d1".into())).is_err());
+}
+
+// ---------------------------------------------------------------------------
+// Stored reply counts (ADR-2057)
+// ---------------------------------------------------------------------------
+
+/// The answer at `now` from the stored counts.
+fn stored_at(c: &Connection, channel: &str, now: u64) -> Option<SectionAnswer> {
+    block_on(compute(&Sqlite::new(c), channel, now, BOTH))
+        .unwrap()
+        .0
+}
+
+fn stored_rows(c: &Connection) -> Vec<(String, String, Option<i64>, i64)> {
+    c.prepare("SELECT topic, channel, replies, expiring FROM topic_reply_counts ORDER BY 1, 2")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+/// Stored rows equal what counting from nothing gives now.
+fn assert_rows_equal_a_recount(c: &Connection) {
+    let kept = stored_rows(c);
+    let tx = c.unchecked_transaction().unwrap();
+    tx.execute("DELETE FROM topic_reply_counts", []).unwrap();
+    for (topic, channel, _, _) in &kept {
+        block_on(Sqlite::new(c).seed(channel, std::slice::from_ref(topic)));
+    }
+    let recounted = stored_rows(c);
+    tx.rollback().unwrap();
+    assert_eq!(kept, recounted);
+}
+
+#[test]
+fn stored_counts_follow_every_kind_of_write() {
+    std::thread::scope(|scope| {
+        for seed in 1..=6u64 {
+            scope.spawn(move || follow_writes(seed));
+        }
+    });
+}
+
+/// Forty random writes, the stored counts checked against live ones after each.
+fn follow_writes(seed: u64) {
+    let c = db();
+    let mut all = seeded(&c, seed);
+    let mut rng = Lcg(seed ^ 0x5eed);
+    stored_at(&c, C, NOW);
+    stored_at(&c, D, NOW);
+    let topics: Vec<String> = stored_rows(&c).into_iter().map(|r| r.0).collect();
+    let mut next = 9_000_000u64;
+    for step in 0..40u64 {
+        let topic = topics[rng.below(topics.len() as u64) as usize].clone();
+        let pk = hex(0xa000 + rng.below(7));
+        next += 1;
+        let ts = 1_200_000 + rng.below(700_000);
+        match rng.below(10) {
+            0..=2 => all.push(reply(&hex(next), C, &topic, &pk, ts)),
+            3 => {
+                // Dated ahead of the relay's clock.
+                all.push(reply(&hex(next), C, &topic, &pk, NOW + rng.below(200)));
+            }
+            4 => {
+                let mut e = reply(&hex(next), C, &topic, &pk, ts);
+                let at = NOW - 100 + rng.below(200);
+                e.tags.push(tag(&["expiration", &at.to_string()]));
+                all.push(e);
+            }
+            5 => all.push(edit(&hex(next), C, &topic, &topic, &pk, ts)),
+            6 => all.push(reply(&hex(next), D, &topic, &pk, ts)),
+            7 => all.push(sealed(
+                &hex(next),
+                C,
+                &hex(next + 500_000),
+                Some(&topic),
+                ts,
+            )),
+            8 => {
+                // One post, whichever it is: a kind-5, a report, a sweep.
+                let gone = all.remove(rng.below(all.len() as u64) as usize);
+                delete(&c, &gone.id);
+                // A deletion of what is no longer there changes nothing.
+                delete(&c, &gone.id);
+            }
+            _ => {
+                // Everything by one author (`user_admin.rs`).
+                c.execute("DELETE FROM events WHERE pubkey = ?1", [&pk])
+                    .unwrap();
+                all.retain(|e| e.pubkey != pk);
+            }
+        }
+        let stored: i64 = c
+            .query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))
+            .unwrap();
+        if stored < all.len() as i64 {
+            let e = all.last().unwrap().clone();
+            store(&c, std::slice::from_ref(&e));
+            // The same post sent again is not stored again.
+            c.execute(
+                "INSERT INTO events (id, pubkey, created_at, kind, tags, content, sig) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, '', '') ON CONFLICT (id) DO NOTHING",
+                rusqlite::params![
+                    e.id,
+                    e.pubkey,
+                    e.created_at as i64,
+                    e.kind as i64,
+                    serde_json::to_string(&e.tags).unwrap()
+                ],
+            )
+            .unwrap();
+        }
+        if step % 3 == 0 {
+            assert_rows_equal_a_recount(&c);
+        }
+        // Before, at and after the dates the expiring and future posts carry.
+        let times = [NOW, NOW - 150, NOW + 90, NOW + 300];
+        for &now in &times[..if step % 6 == 0 { 4 } else { 1 }] {
+            assert_eq!(
+                stored_at(&c, C, now),
+                live_at(&c, C, now),
+                "seed {seed}, step {step}, at {now}"
+            );
+        }
+    }
+    assert_rows_equal_a_recount(&c);
+    // A reset of the database.
+    c.execute("DELETE FROM events", []).unwrap();
+    assert!(stored_rows(&c).iter().all(|r| r.2 == Some(0) && r.3 == 0));
+    assert_eq!(stored_at(&c, C, NOW), None);
+}
+
+#[test]
+fn a_rolled_back_write_leaves_the_count_alone() {
+    let c = db();
+    let r = hex(1);
+    store(
+        &c,
+        &[
+            root(&r, C, &hex(7), 100),
+            reply(&hex(2), C, &r, &hex(8), 110),
+        ],
+    );
+    assert_eq!(answer(&c, C).topics[0].replies, Some(1));
+    let tx = c.unchecked_transaction().unwrap();
+    tx.execute("DELETE FROM events WHERE id = ?1", [hex(2)])
+        .unwrap();
+    tx.rollback().unwrap();
+    assert_eq!(answer(&c, C).topics[0].replies, Some(1));
+}
+
+#[test]
+fn a_database_without_the_table_is_counted_live() {
+    let c = db();
+    store(
+        &c,
+        &[
+            root(&hex(1), C, &hex(7), 100),
+            reply(&hex(2), C, &hex(1), &hex(8), 110),
+        ],
+    );
+    c.execute_batch(
+        "DROP TRIGGER trg_topic_reply_counts_ai; DROP TRIGGER trg_topic_reply_counts_ad; \
+         DROP TABLE topic_reply_counts;",
+    )
+    .unwrap();
+    let (a, missing) = block_on(compute(&Sqlite::new(&c), C, NOW, BOTH)).unwrap();
+    assert_eq!(
+        missing,
+        Parts {
+            index: false,
+            counts: true
+        }
+    );
+    assert_eq!(a, live_at(&c, C, NOW));
+    assert_eq!(a.unwrap().topics[0].replies, Some(1));
+}
+
+#[test]
+fn a_topic_that_grows_past_the_cap_keeps_an_exact_count() {
+    let c = db();
+    let r = hex(1);
+    let mut events = vec![root(&r, C, &hex(7), 100)];
+    for n in 0..COUNT_VISIT_CAP - 1 {
+        events.push(reply(&hex(10 + n), C, &r, &hex(8), 200 + n));
+    }
+    store(&c, &events);
+    assert_eq!(answer(&c, C).topics[0].replies, Some(COUNT_VISIT_CAP - 1));
+    for n in 0..5 {
+        store(&c, &[reply(&hex(5_000 + n), C, &r, &hex(8), 5_000 + n)]);
+    }
+    let a = run(&Sqlite::new(&c), C, true);
+    assert_eq!(a.topics[0].replies, Some(COUNT_VISIT_CAP + 4));
+}
+
+#[test]
+fn a_stored_count_costs_the_same_whatever_the_topic_holds() {
+    let steps = |replies: u64| {
+        let c = db();
+        let mut events = Vec::new();
+        for t in 0..50u64 {
+            events.push(root(&hex(1 + t), C, &hex(7), 100 + t));
+            for k in 0..replies {
+                let id = hex(1_000 + t * 1_000 + k);
+                events.push(reply(&id, C, &hex(1 + t), &hex(8), 1_000 + k));
+            }
+        }
+        store(&c, &events);
+        let first = Sqlite::new(&c);
+        run(&first, C, true);
+        let again = Sqlite::new(&c);
+        run(&again, C, true);
+        assert_eq!(again.steps("seed"), 0, "nothing left to count");
+        let total = |s: &Sqlite<'_>| s.steps("counts") + s.steps("stats");
+        (total(&first), total(&again))
+    };
+    let (_, small) = steps(10);
+    let (first, large) = steps(400);
+    println!("steps: 10 replies {small}, 400 replies {large}, first count {first}");
+    assert!(large * 10 < small * 12, "{small} -> {large}");
+    assert!(large * 50 < first, "first {first}, then {large}");
+}
+
+#[test]
+fn migration_0022_is_what_the_schema_pass_runs() {
+    let squash = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let file: String = include_str!("../../migrations/0022_topic_reply_counts.sql")
+        .lines()
+        .filter(|l| !l.starts_with("--"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let pass: String = crate::topic_counts::SCHEMA_STMTS
+        .iter()
+        .map(|s| format!("{s}; "))
+        .collect();
+    assert_eq!(squash(&file), squash(&pass));
 }
