@@ -108,6 +108,11 @@ fn replay(flags: SchemaFlags, aliases_need_upgrade: bool) -> Vec<(Role, &'static
     v.push((Role::AddColumnTableMayBeAbsent, EVENT_TAGS_TIME_COLUMN_SQL));
     v.extend(PROBE_BLIND_STMTS.iter().map(|s| (Role::Ignored, *s)));
     v.extend(PAGING_INDEX_STMTS.iter().map(|s| (Role::Ignored, *s)));
+    v.extend(
+        crate::topic_counts::SCHEMA_STMTS
+            .iter()
+            .map(|s| (Role::Ignored, *s)),
+    );
     if aliases_need_upgrade {
         v.extend(
             PUBKEY_ALIASES_UPGRADE_STMTS
@@ -350,6 +355,10 @@ const DESTRUCTIVE_ALLOWED: &[(&str, &str)] = &[
     (
         "0016_pubkey_aliases_many_to_one.sql",
         "rebuilds pubkey_aliases through pubkey_aliases_v2 (DROP, RENAME) keeping every row; the same rebuild as PUBKEY_ALIASES_UPGRADE_STMTS in ensure_schema; documented in the file",
+    ),
+    (
+        "0022_topic_reply_counts.sql",
+        "empties topic_reply_counts, the table it creates: figures derived from events that the relay counts again when asked; documented in the file; idempotent",
     ),
 ];
 

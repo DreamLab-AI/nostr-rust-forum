@@ -53,14 +53,17 @@
 //! See [`compute`]. The roots statement reads only this channel's topic
 //! roots through migration 0017's partial index (until it is applied, a
 //! walk of at most [`ROOTS_VISIT_CAP`] topic-marked rows that reports
-//! `truncated` when it stops). One [`stats_sql`] statement per
-//! [`STATS_BATCH`] ids gives each id its last activity (a walk of at most
-//! [`ACTIVITY_WALK_ROWS`] `e`-tag rows) and, until [`COUNT_BUDGET`] count
-//! rows have been visited, its reply count (a walk of at most
-//! [`COUNT_VISIT_CAP`] rows; past it `null`). Every walk counts the rows it
+//! `truncated` when it stops). [`COUNTS_SQL`] reads the reply counts the
+//! database keeps (ADR-2057, [`crate::topic_counts`]). One [`stats_sql`]
+//! statement per [`STATS_BATCH`] ids gives each id its last activity (a walk
+//! of at most [`ACTIVITY_WALK_ROWS`] `e`-tag rows). A topic is counted live
+//! only the first time it is listed, while it has replies that expire or
+//! something naming it is dated ahead of the relay's clock: a walk of at most
+//! [`COUNT_VISIT_CAP`] rows (past it `null`), until [`COUNT_BUDGET`] such rows
+//! have been visited. Every walk counts the rows it
 //! visits, not only the ones that qualify, so reactions, quotes or crafted
 //! references naming a topic cannot make an answer expensive. A section of
-//! 300 topics costs 4 statements. Answers are memoised per channel for
+//! 300 topics costs 5 statements. Answers are memoised per channel for
 //! [`MEMO_TTL_SECS`] (admission is decided before the memo is read), one
 //! computation per channel runs at a time with every concurrent reader
 //! waiting for it, and at most [`MAX_CONCURRENT`] run at once.
@@ -75,7 +78,7 @@ use super::nip_handlers::{channel_read_decision_for, ReadDecision, ViewerContext
     allow(unused_imports, reason = "SQL is run through D1 only")
 )]
 use super::post_rules::{
-    expired, has_sealed, is_edit, marked_e, own_channel, sealed_inner, SEALED_COLUMN,
+    expired, has_sealed, has_tag, is_edit, marked_e, own_channel, sealed_inner, SEALED_COLUMN,
 };
 use super::single_flight;
 use crate::trust::ZoneLookupError;
@@ -195,19 +198,28 @@ pub(crate) fn refusal_for(ctx: &ViewerContext) -> &'static str {
 // SQL
 // ---------------------------------------------------------------------------
 
+/// Whether `r` is a reply to `value` in channel `?1`, expired or not. The
+/// triggers of [`crate::topic_counts`] apply the same rule.
+#[cfg_attr(
+    not(any(test, target_arch = "wasm32")),
+    allow(dead_code, reason = "SQL is run through D1 only")
+)]
+fn is_reply(value: &str) -> String {
+    format!(
+        "r.kind = 42 AND {} = ?1 AND {} = {value} AND NOT {}",
+        own_channel("r"),
+        marked_e("r", "reply"),
+        is_edit("r"),
+    )
+}
+
 /// Whether `r` is a reply to `value` in channel `?1` at time `?2`.
 #[cfg_attr(
     not(any(test, target_arch = "wasm32")),
     allow(dead_code, reason = "SQL is run through D1 only")
 )]
 fn qualifies(value: &str) -> String {
-    format!(
-        "r.kind = 42 AND {} = ?1 AND {} = {value} AND NOT {} AND NOT {}",
-        own_channel("r"),
-        marked_e("r", "reply"),
-        is_edit("r"),
-        expired("r", "?2"),
-    )
+    format!("{} AND NOT {}", is_reply(value), expired("r", "?2"))
 }
 
 #[cfg_attr(
@@ -336,6 +348,52 @@ pub(crate) fn stats_sql(with_counts: bool) -> String {
     )
 }
 
+/// The stored reply counts ([`crate::topic_counts`]) of the ids in `?3` (JSON
+/// array) for channel `?1` as of `?2`. Columns: `v`; `counted` (1 when the id
+/// has a row); `replies` (NULL: too many to count); `live` (1 when the figure
+/// does not answer for `?2`: the topic has replies that expire, or something
+/// naming it is dated after `?2` and may be a reply not to be counted yet).
+/// Reads a few index entries per id, whatever the topic's size.
+#[cfg_attr(
+    not(any(test, target_arch = "wasm32")),
+    allow(dead_code, reason = "SQL is run through D1 only")
+)]
+pub(crate) const COUNTS_SQL: &str = "SELECT jv.value AS v, \
+     c.topic IS NOT NULL AS counted, c.replies AS replies, \
+     (COALESCE(c.expiring, 0) > 0 OR EXISTS (SELECT 1 FROM event_tags w \
+        WHERE w.name = 'e' AND w.value = jv.value AND w.created_at > ?2)) AS live \
+     FROM json_each(?3) jv \
+     LEFT JOIN topic_reply_counts c ON c.topic = jv.value AND c.channel = ?1";
+
+/// Count and store the ids in `?2` (JSON array) that have no row yet for
+/// channel `?1`, each by a walk of at most `?3` ([`COUNT_VISIT_CAP`]) rows
+/// naming it. One statement, so no write falls between the count and the row
+/// the triggers then keep; a row stored meanwhile stands.
+#[cfg_attr(
+    not(any(test, target_arch = "wasm32")),
+    allow(dead_code, reason = "SQL is run through D1 only")
+)]
+pub(crate) fn seed_sql() -> String {
+    format!(
+        "INSERT INTO topic_reply_counts (topic, channel, replies, expiring) \
+         WITH s AS MATERIALIZED (SELECT jv.value AS v, \
+           (SELECT json_array(COUNT(*), TOTAL(q.reply), TOTAL(q.reply AND q.expires)) FROM ( \
+              SELECT CASE WHEN {} THEN 1 ELSE 0 END AS reply, {} AS expires \
+              FROM (SELECT w.event_id AS eid FROM event_tags w \
+                    WHERE w.name = 'e' AND w.value = jv.value \
+                    ORDER BY w.created_at DESC, w.event_id DESC LIMIT ?3) y \
+              LEFT JOIN events r ON r.id = y.eid) q) AS a \
+           FROM json_each(?2) jv) \
+         SELECT s.v, ?1, \
+           CASE WHEN json_extract(s.a, '$[0]') >= ?3 THEN NULL \
+                ELSE CAST(json_extract(s.a, '$[1]') - json_extract(s.a, '$[2]') AS INTEGER) END, \
+           CAST(json_extract(s.a, '$[2]') AS INTEGER) \
+         FROM s WHERE true ON CONFLICT (topic, channel) DO NOTHING",
+        is_reply("jv.value"),
+        has_tag("r", "expiration"),
+    )
+}
+
 /// Whether the section exists: a stored kind-40 or a creator row. `?1`.
 #[cfg_attr(
     not(any(test, target_arch = "wasm32")),
@@ -370,6 +428,24 @@ pub(crate) struct StatsRow {
     pub(crate) visited: Option<f64>,
 }
 
+/// One row of [`COUNTS_SQL`].
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct CountRow {
+    pub(crate) v: String,
+    pub(crate) counted: f64,
+    pub(crate) replies: Option<f64>,
+    pub(crate) live: f64,
+}
+
+/// What of the optional schema a computation may use, or found missing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct Parts {
+    /// Migration 0017's roots index.
+    pub(crate) index: bool,
+    /// The stored reply counts, [`crate::topic_counts`].
+    pub(crate) counts: bool,
+}
+
 /// The statements [`compute`] runs, so the pipeline is the same against D1
 /// and against SQLite in tests.
 #[allow(async_fn_in_trait)]
@@ -390,6 +466,16 @@ pub(crate) trait StatsDb {
         ids: &[String],
         with_counts: bool,
     ) -> Result<Vec<StatsRow>, String>;
+    /// [`COUNTS_SQL`].
+    async fn counts(
+        &self,
+        channel: &str,
+        now: u64,
+        ids: &[String],
+    ) -> Result<Vec<CountRow>, String>;
+    /// [`seed_sql`]. The answer in hand does not need it, so a failure is only
+    /// logged: the next answer finds the ids uncounted and tries again.
+    async fn seed(&self, channel: &str, ids: &[String]);
     /// [`EXISTS_SQL`]: whether the section exists.
     async fn exists(&self, channel: &str) -> Result<bool, String>;
 }
@@ -527,10 +613,8 @@ struct Found {
     /// The activity walk ran out of rows without a reply.
     exhausted: bool,
     last: Option<Newest>,
-    /// Replies, when counted and the count walk did not reach its cap.
+    /// Replies, stored or counted live; `None` when neither gave a figure.
     replies: Option<u64>,
-    /// Count rows visited (0 without counts).
-    visited: u64,
 }
 
 /// The answer for a request refused a computation slot (all
@@ -553,29 +637,33 @@ pub(crate) fn index_missing(err: &str) -> bool {
 }
 
 /// Compute the answer for `channel` at `now`; `None` when the section does
-/// not exist. `indexed`: try migration 0017's index first (the caller
-/// remembers [`index_missing`] errors). Returns the answer and whether the
-/// index was found missing.
+/// not exist. `with`: the optional schema to try first (the caller remembers
+/// what was missing). Returns the answer and what was found missing.
 ///
 /// Statements per uncached answer: one roots statement (a second, the
-/// fallback walk, only when the index is missing), one [`stats_sql`] per
-/// [`STATS_BATCH`] ids, and [`EXISTS_SQL`] only when no root was found. A
-/// section of 300 topics costs 4. Rows visited: this channel's roots (index
-/// path) or at most [`ROOTS_VISIT_CAP`] topic-marked rows (walk); per id at
-/// most [`ACTIVITY_WALK_ROWS`] activity rows and, until [`COUNT_BUDGET`]
-/// count rows have been visited, at most [`COUNT_VISIT_CAP`] count rows.
+/// fallback walk, only when the index is missing), one [`COUNTS_SQL`], one
+/// [`stats_sql`] per [`STATS_BATCH`] ids, and [`EXISTS_SQL`] only when no root
+/// was found. A section of 300 topics costs 5. A batch holding a topic whose
+/// stored count does not answer costs one more, which counts it live, and one
+/// to store the counts of topics seen for the first time.
+///
+/// Rows visited: this channel's roots (index path) or at most
+/// [`ROOTS_VISIT_CAP`] topic-marked rows (walk); per id a few for the stored
+/// count and at most [`ACTIVITY_WALK_ROWS`] activity rows. Only an id counted
+/// live visits up to [`COUNT_VISIT_CAP`] more, until [`COUNT_BUDGET`] such rows
+/// have been visited; twice that when its count is stored too.
 pub(crate) async fn compute<D: StatsDb>(
     db: &D,
     channel: &str,
     now: u64,
-    indexed: bool,
-) -> Result<(Option<SectionAnswer>, bool), String> {
-    let mut index_absent = false;
-    let rows = if indexed {
+    with: Parts,
+) -> Result<(Option<SectionAnswer>, Parts), String> {
+    let mut missing = Parts::default();
+    let rows = if with.index {
         match db.roots(channel, now, MAX_TOPICS + 1, true).await {
             Ok(rows) => rows,
             Err(e) if index_missing(&e) => {
-                index_absent = true;
+                missing.index = true;
                 db.roots(channel, now, MAX_TOPICS + 1, false).await?
             }
             Err(e) => return Err(e),
@@ -601,11 +689,35 @@ pub(crate) async fn compute<D: StatsDb>(
     let truncated = roots.len() > MAX_TOPICS || walk_capped;
     roots.truncate(MAX_TOPICS);
     if roots.is_empty() && !walk_capped && !db.exists(channel).await? {
-        return Ok((None, index_absent));
+        return Ok((None, missing));
     }
     let mut topics = plan_topics(roots);
 
-    // Activity for every id, counts until the budget is spent.
+    // The stored counts: `known` holds those that answer for `now`, `unseen`
+    // the ids never counted.
+    let mut known: HashMap<String, Option<u64>> = HashMap::new();
+    let mut unseen: HashSet<String> = HashSet::new();
+    if with.counts && !topics.is_empty() {
+        let all: Vec<String> = topics.iter().flat_map(|t| t.keys.clone()).collect();
+        match db.counts(channel, now, &all).await {
+            Ok(rows) => {
+                for r in rows {
+                    if r.counted == 0.0 {
+                        unseen.insert(r.v);
+                    } else if r.replies.is_none() || r.live == 0.0 {
+                        // Too many to count stays so: a live count would only
+                        // walk to its cap again.
+                        known.insert(r.v, r.replies.map(|n| n.max(0.0) as u64));
+                    }
+                }
+            }
+            Err(e) if crate::topic_counts::table_missing(&e) => missing.counts = true,
+            Err(e) => return Err(e),
+        }
+    }
+
+    // Activity for every id; live counts, for the ids without a stored one,
+    // until the budget is spent.
     let mut found: HashMap<String, Found> = HashMap::new();
     let mut spent: u64 = 0;
     let mut start = 0;
@@ -616,22 +728,33 @@ pub(crate) async fn compute<D: StatsDb>(
             ids.extend(topics[end].keys.iter().cloned());
             end += 1;
         }
-        let with_counts = spent < COUNT_BUDGET;
-        for row in db.stats(channel, now, &ids, with_counts).await? {
-            let visited = row.visited.unwrap_or(0.0).max(0.0) as u64;
-            spent += visited;
-            found.insert(
-                row.v,
-                Found {
-                    exhausted: row.walked.unwrap_or(0.0) as i64 >= ACTIVITY_WALK_ROWS,
-                    last: row.last.as_deref().and_then(parse_last),
-                    replies: row
-                        .n
-                        .filter(|_| with_counts && visited < COUNT_VISIT_CAP)
-                        .map(|n| n.max(0.0) as u64),
-                    visited,
-                },
-            );
+        let (live, plain): (Vec<String>, Vec<String>) = ids
+            .into_iter()
+            .partition(|id| spent < COUNT_BUDGET && !known.contains_key(id));
+        for (ids, with_counts) in [(&plain, false), (&live, true)] {
+            if ids.is_empty() {
+                continue;
+            }
+            for row in db.stats(channel, now, ids, with_counts).await? {
+                let visited = row.visited.unwrap_or(0.0).max(0.0) as u64;
+                spent += visited;
+                let counted = row
+                    .n
+                    .filter(|_| with_counts && visited < COUNT_VISIT_CAP)
+                    .map(|n| n.max(0.0) as u64);
+                found.insert(
+                    row.v.clone(),
+                    Found {
+                        exhausted: row.walked.unwrap_or(0.0) as i64 >= ACTIVITY_WALK_ROWS,
+                        last: row.last.as_deref().and_then(parse_last),
+                        replies: known.get(&row.v).copied().unwrap_or(counted),
+                    },
+                );
+            }
+        }
+        let first: Vec<String> = live.into_iter().filter(|id| unseen.contains(id)).collect();
+        if !first.is_empty() {
+            db.seed(channel, &first).await;
         }
         start = end;
     }
@@ -653,7 +776,6 @@ pub(crate) async fn compute<D: StatsDb>(
                         None => unknown |= f.exhausted,
                     }
                     replies = replies.zip(f.replies).map(|(a, b)| a + b);
-                    let _ = f.visited;
                 }
                 None => {
                     unknown = true;
@@ -685,7 +807,7 @@ pub(crate) async fn compute<D: StatsDb>(
             truncated,
             topics,
         }),
-        index_absent,
+        missing,
     ))
 }
 
@@ -780,6 +902,38 @@ mod d1 {
             .await
         }
 
+        async fn counts(
+            &self,
+            channel: &str,
+            now: u64,
+            ids: &[String],
+        ) -> Result<Vec<CountRow>, String> {
+            self.all(
+                COUNTS_SQL,
+                &[
+                    JsValue::from_str(channel),
+                    JsValue::from_f64(now as f64),
+                    ids_json(ids),
+                ],
+            )
+            .await
+        }
+
+        async fn seed(&self, channel: &str, ids: &[String]) {
+            let bound = self.0.prepare(seed_sql()).bind(&[
+                JsValue::from_str(channel),
+                ids_json(ids),
+                JsValue::from_f64(COUNT_VISIT_CAP as f64),
+            ]);
+            let ran = match bound {
+                Ok(stmt) => stmt.run().await.map(|_| ()),
+                Err(e) => Err(e),
+            };
+            if let Err(e) = ran {
+                worker::console_error!("SECTION-STATS: reply counts not stored: {e}");
+            }
+        }
+
         async fn exists(&self, channel: &str) -> Result<bool, String> {
             #[derive(Deserialize)]
             struct Hit {
@@ -804,6 +958,10 @@ impl StatsDb for NoD1 {
     async fn stats(&self, _: &str, _: u64, _: &[String], _: bool) -> Result<Vec<StatsRow>, String> {
         Err("no D1 binding in a native build".into())
     }
+    async fn counts(&self, _: &str, _: u64, _: &[String]) -> Result<Vec<CountRow>, String> {
+        Err("no D1 binding in a native build".into())
+    }
+    async fn seed(&self, _: &str, _: &[String]) {}
     async fn exists(&self, _: &str) -> Result<bool, String> {
         Err("no D1 binding in a native build".into())
     }
@@ -853,12 +1011,18 @@ impl super::NostrRelayDO {
             Role::Busy => busy_answer(self.section_exists(&channel).await),
             Role::Wait(slot) => slot.wait().await,
             Role::Lead(guard) => {
-                let indexed = now >= self.section_stats_index_retry.get();
-                let result = match self.compute_section_stats(&channel, now, indexed).await {
-                    Ok((answer, index_absent)) => {
-                        if index_absent {
-                            self.section_stats_index_retry
-                                .set(now.saturating_add(INDEX_RETRY_SECS));
+                let with = Parts {
+                    index: now >= self.section_stats_index_retry.get(),
+                    counts: now >= self.section_stats_counts_retry.get(),
+                };
+                let result = match self.compute_section_stats(&channel, now, with).await {
+                    Ok((answer, missing)) => {
+                        let retry_at = now.saturating_add(INDEX_RETRY_SECS);
+                        if missing.index {
+                            self.section_stats_index_retry.set(retry_at);
+                        }
+                        if missing.counts {
+                            self.section_stats_counts_retry.set(retry_at);
                         }
                         Ok(answer.map(|a| a.payload()))
                     }
@@ -884,16 +1048,16 @@ impl super::NostrRelayDO {
     }
 
     /// The answer for an admitted request (`None`: no such section), and
-    /// whether the roots index was found missing.
+    /// what of the optional schema was found missing.
     #[cfg(target_arch = "wasm32")]
     async fn compute_section_stats(
         &self,
         channel: &str,
         now: u64,
-        indexed: bool,
-    ) -> Result<(Option<SectionAnswer>, bool), String> {
+        with: Parts,
+    ) -> Result<(Option<SectionAnswer>, Parts), String> {
         let db = self.env.d1("DB").map_err(|e| e.to_string())?;
-        compute(&d1::D1Stats(&db), channel, now, indexed).await
+        compute(&d1::D1Stats(&db), channel, now, with).await
     }
 
     /// Native builds have no D1: the pipeline runs against [`NoD1`], so
@@ -903,9 +1067,9 @@ impl super::NostrRelayDO {
         &self,
         channel: &str,
         now: u64,
-        indexed: bool,
-    ) -> Result<(Option<SectionAnswer>, bool), String> {
-        compute(&NoD1, channel, now, indexed).await
+        with: Parts,
+    ) -> Result<(Option<SectionAnswer>, Parts), String> {
+        compute(&NoD1, channel, now, with).await
     }
 
     /// [`EXISTS_SQL`] through D1.

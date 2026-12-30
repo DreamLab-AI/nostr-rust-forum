@@ -110,6 +110,7 @@ mod push;
 mod recipient_keys;
 mod relay_do;
 mod signed_event_backfill;
+mod topic_counts;
 mod triage;
 mod trust;
 mod trust_sweep;
@@ -1939,6 +1940,18 @@ async fn ensure_schema(env: &Env, flags: SchemaFlags) -> Vec<String> {
     }
     for stmt in PAGING_INDEX_STMTS {
         let _ = db.prepare(stmt).run().await;
+    }
+
+    // --- Stored reply counts (ADR-2057, migration 0022) ---
+    // One batch, so the table never exists without the triggers that keep it.
+    // Additive: without it the relay counts live, so a failure is logged and
+    // does not count against the pass.
+    let counts: Vec<D1PreparedStatement> = topic_counts::SCHEMA_STMTS
+        .iter()
+        .map(|s| db.prepare(*s))
+        .collect();
+    if let Err(e) = db.batch(counts).await {
+        console_error!("ensure_schema: topic reply counts failed: {e}");
     }
 
     // pubkey_aliases: rebuild a table created with the earlier new_pubkey
