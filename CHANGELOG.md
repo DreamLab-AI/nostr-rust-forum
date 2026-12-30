@@ -17,6 +17,10 @@ move to keep one version.
 
 - The relay adds the table `topic_reply_counts` and two triggers on `events` on its first request (migration 0022). Nothing
   is applied by hand.
+- **Bind the relay's database to the search worker** before deploying it: a `[[d1_databases]]` entry `RELAY_DB` with the relay's
+  database, the same as the pod worker's. Without it `/search`, `/embed`, `/ingest` and `/admin/purge` answer 503, `/status` names
+  it under `missingBindings`, and nothing else changes. Members' search does not use these routes. A deployment without a search
+  worker has nothing to do.
 
 **Changes**
 
@@ -38,6 +42,9 @@ move to keep one version.
     could not be loaded" only after the last.
   - The service worker leaves requests it has no use for, such as the manifest, to the browser. A dropped one was an uncaught
     "Failed to fetch" in `sw.js`.
+- **An admin's standing on the search worker**, `nostr-bbs-search-worker`. No schema change. Its four admin routes take an admin
+  of `ADMIN_PUBKEYS` who is neither suspended nor silenced, by the rule of the other workers. The worker only reads the relay's
+  database.
 - **The owner of a pod puts right an access rule that cannot be read or is missing**, `nostr-bbs-pod-worker`. No schema change.
   - A stored rule that is broken, too large or refused by the parser lets nobody in. The pod's owner, by the key the pod is
     named for, may put a rule that can be read over it, at a folder, a file or the pod's root, and may delete one that is not

@@ -789,7 +789,7 @@ async fn v1_rows(env: &Env) -> Result<Vec<shard::Row>> {
 }
 
 /// NIP-98 admin check for a request (body hashed when present). `Ok(None)`
-/// lets the request through; `Ok(Some(resp))` is the 401/403 to return.
+/// lets the request through; `Ok(Some(resp))` is the 401, 403 or 503 to return.
 async fn require_admin(req: &Request, env: &Env) -> Result<Option<Response>> {
     let url = req.url()?.to_string();
     let auth = req.headers().get("Authorization")?;
@@ -889,6 +889,8 @@ async fn handle_status(req: &Request, env: &Env) -> Result<Response> {
             "runtime": "workers-rs",
             "format": format,
             "shards": shards,
+            // What keeps the admin routes closed: they answer 503 without it.
+            "missingBindings": auth::missing_bindings(env),
         }),
         200,
     )
