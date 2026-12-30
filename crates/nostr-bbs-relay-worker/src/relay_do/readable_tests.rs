@@ -374,8 +374,8 @@ fn an_answer_is_that_of_a_store_without_what_the_viewer_may_not_read() {
     assert!(told, "{shorter} {found} {counted}");
 }
 
-/// The walk over the tag index and its order are those of the same filter without
-/// a viewer: the condition is applied to the rows found, it never finds them.
+/// For these filters, the walk over the events and its order are those of the same
+/// filter without a viewer: the condition is applied to the rows found.
 #[test]
 fn the_condition_changes_no_index() {
     let c = db(&store(&mut Dice(7)));
@@ -436,6 +436,24 @@ fn the_condition_changes_no_index() {
         );
         for viewer in viewers() {
             assert_eq!(plan(&f, Some(&viewer.readable())), without, "{f}");
+        }
+    }
+}
+
+/// [`super::is_in`] says what the plain comparison says, of nothing too, and of a
+/// list that holds nothing or a NULL.
+#[test]
+fn being_in_a_list_is_never_unknown() {
+    let c = Connection::open_in_memory().unwrap();
+    let value = |sql: &str| -> Option<i64> { c.query_row(sql, [], |r| r.get(0)).unwrap() };
+    for x in ["'a'", "'b'", "NULL"] {
+        for list in ["('a')", "('a', NULL)", "(NULL)", "(SELECT 1 WHERE 0)"] {
+            let plain = value(&format!("SELECT {x} IN {list}"));
+            let is_in = |answers| value(&format!("SELECT {}", super::is_in(x, list, answers)));
+            // Closed, as `IS NOT TRUE` has it, and open, as a WHERE takes it.
+            let closed = value(&format!("SELECT ({x} IN {list}) IS NOT TRUE"));
+            assert_eq!(is_in(["0", "1"]), closed, "{x} {list}");
+            assert_eq!(is_in(["1", "0"]), Some(plain.unwrap_or(0)), "{x} {list}");
         }
     }
 }

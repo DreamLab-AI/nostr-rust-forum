@@ -111,6 +111,13 @@ fn listed(doc: &str, name: &str) -> String {
     format!("(SELECT value FROM json_each({doc}, '$.{name}'))")
 }
 
+/// `found` when the SQL expression `value` is in `list`, else `other`, also when
+/// it is NULL. As the condition of a `CASE`: when SQLite has to tell "not in it"
+/// from NULL, it reads another row of the list for each value it does not find.
+fn is_in(value: &str, list: &str, [found, other]: [&str; 2]) -> String {
+    format!("CASE WHEN ({value}) IN {list} THEN {found} ELSE {other} END")
+}
+
 /// Whether the channel that the SQL expression `channel` names is open: a pinned
 /// one when it is among `pins`, any other when it is in no zone or in one of
 /// `zones`.
@@ -131,10 +138,13 @@ fn channel_is_open(
                 "NOT EXISTS (SELECT 1 FROM channel_zones z WHERE z.channel_id = {channel} \
                  AND z.zone NOT IN {open_zones})"
             ),
-            // `IS NOT TRUE`: an event that names no channel is in no zone.
-            ZoneLookup::Once => format!(
-                "(({channel}) IN (SELECT z.channel_id FROM channel_zones z \
-                 WHERE z.zone NOT IN {open_zones})) IS NOT TRUE"
+            // An event that names no channel is in no zone.
+            ZoneLookup::Once => is_in(
+                channel,
+                &format!(
+                    "(SELECT z.channel_id FROM channel_zones z WHERE z.zone NOT IN {open_zones})"
+                ),
+                ["0", "1"],
             ),
         }
     };
@@ -169,7 +179,7 @@ impl Readable {
         let mut arms: Vec<(Vec<u64>, String)> = Vec::new();
 
         if !self.reads_reports && asked(&KIND_REPORT_NIP56) {
-            let own = format!("events.pubkey IN {}", listed(doc, "own"));
+            let own = is_in("events.pubkey", &listed(doc, "own"), ["1", "0"]);
             arms.push((vec![KIND_REPORT_NIP56], own));
         }
         if !self.channels.all() {
@@ -207,7 +217,8 @@ impl Readable {
             let to_viewer = if self.wrap_keys.is_empty() {
                 "0".to_string()
             } else {
-                format!("lower({SQL_FIRST_P_TAG}) IN {}", listed(doc, "wraps"))
+                let to = format!("lower({SQL_FIRST_P_TAG})");
+                is_in(&to, &listed(doc, "wraps"), ["1", "0"])
             };
             arms.push((wraps, to_viewer));
         }
