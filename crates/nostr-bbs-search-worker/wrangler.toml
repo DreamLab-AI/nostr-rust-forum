@@ -26,6 +26,14 @@ binding = "REPLAY_DB"
 database_name = "nostr-bbs-auth"
 database_id = "e3981999-e8f0-4c07-9e4b-2e50859b8524"
 
+# The relay's database: whether an admin is suspended or silenced. This worker only
+# reads it. Without it the admin routes (/search, /embed, /ingest, /admin/purge) answer
+# 503 and /status names it. Instance overlays must supply their relay D1 database id.
+[[d1_databases]]
+binding = "RELAY_DB"
+database_name = "nostr-bbs-relay"
+database_id = "00000000-0000-0000-0000-000000000000"
+
 [vars]
 
 ALLOWED_ORIGIN = "https://example.com"
