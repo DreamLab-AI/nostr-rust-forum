@@ -38,7 +38,7 @@ fn key(c: char) -> String {
 }
 
 /// Every channel an event may name.
-const CHANNELS: [char; 9] = ['1', '2', '3', '4', 'b', 'c', 'd', 'e', '8'];
+const CHANNELS: [char; 10] = ['1', '2', '3', '4', 'b', 'c', 'd', 'e', 'f', '8'];
 
 const ROWS: [(char, &str); 5] = [
     ('1', "open"),
@@ -48,12 +48,12 @@ const ROWS: [(char, &str); 5] = [
     ('b', "hidden"),
 ];
 
-/// Channels c and d are pinned, e is pinned twice, 8 is in no zone. Channel c has
+/// Channels c, d and f are pinned, e is pinned twice, 8 is in no zone. Channel c has
 /// a row too, which the pin overrules. A pin holds in any case, a row in its own.
 fn zones() -> ZoneConfig {
     let raw = json!([
         {"id": "open", "visibility": "public", "required_cohorts": [], "channels": [key('d'), key('e')]},
-        {"id": "locked", "visibility": "locked", "required_cohorts": ["a"], "channels": [key('e')]},
+        {"id": "locked", "visibility": "locked", "required_cohorts": ["a"], "channels": [key('e'), key('f')]},
         {"id": "hidden", "visibility": "hidden", "required_cohorts": ["b"], "channels": [key('c')]},
     ]);
     ZoneConfig::from_json(&raw.to_string())
@@ -259,7 +259,7 @@ fn store(dice: &mut Dice) -> Vec<NostrEvent> {
             }
             // A definition is its channel.
             let id = match (kind, n) {
-                (40, 0..=8) => channels[n].clone(),
+                (40, 0..=9) => channels[n].clone(),
                 _ => format!("{n:064x}"),
             };
             NostrEvent {
