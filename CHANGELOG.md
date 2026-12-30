@@ -60,9 +60,8 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 - **The BBS shows nothing of an account that is only stored on the device**, `nostr-bbs-bbs-client`. While nobody is signed in
   its header, Settings, notifications, bookmarks and wallet are a visitor's. Settings says that an account is stored on this
   device and offers every way to sign in.
-- **Leaving a page early no longer stops the client**, both clients. A page's timer that fires after the page has been left
-  does nothing: on the login page within two and a half seconds of opening it, and on a note, the events list and two admin
-  lists within ten.
+- **A page's timer that fires after the page has been left does nothing**, both clients. This covers the login page, a note,
+  the events list and two admin lists.
 - **The relay socket always belongs to the account on the page**, `nostr-bbs-client-core` (both clients) and the forum's
   `/connect` page. No relay or schema change.
   - Switching account signs the first account out and opens a fresh page for the second
