@@ -922,6 +922,45 @@ fn every_search_route_but_the_status_asks_for_an_admin() {
     });
 }
 
+/// The search worker's admin routes, for an admin in the state the script has set:
+/// each is refused with `GATES_REFUSAL`, or by none of that when it is empty. The
+/// status page is served in every state and names `GATES_MISSING`.
+#[test]
+#[ignore = "needs a local search worker: scripts/tests/worker-gates-local.sh"]
+fn a_sanctioned_admin_uses_no_search_route() {
+    let base = local("GATES_SEARCH");
+    let refusal = std::env::var("GATES_REFUSAL").unwrap();
+    let missing: Vec<String> = std::env::var("GATES_MISSING").into_iter().collect();
+    let id = |name: &str| Identity::from_env(&format!("GATES_{name}_SK")).unwrap();
+    let (admin, other) = (id("ADMIN"), id("OTHER"));
+    let status = match refusal.as_str() {
+        why if why.starts_with("error: ") => 503,
+        _ => 403,
+    };
+    on_one_thread(async {
+        let http = Http::new().unwrap();
+        for path in ["/search", "/embed", "/ingest", "/admin/purge"] {
+            let url = format!("{base}{path}");
+            // Whoever is no admin is told that, and nothing of the lookup.
+            let answer = http.post_signed(&other, &url, &json!({})).await.unwrap();
+            assert_eq!(answer.status, 403, "{path}: {}", answer.body);
+            assert_eq!(answer.body["error"], "Not authorized", "{path}");
+            assert_eq!(unsigned(&url).await, 401, "{path}");
+            let answer = http.post_signed(&admin, &url, &json!({})).await.unwrap();
+            if refusal.is_empty() {
+                let refused = [401, 403, 404, 503].contains(&answer.status);
+                assert!(!refused, "{path}: {} {}", answer.status, answer.body);
+            } else {
+                assert_eq!(answer.status, status, "{path}: {}", answer.body);
+                assert_eq!(answer.body["error"], json!(refusal), "{path}");
+            }
+        }
+        let answer = http.get_plain(&format!("{base}/status")).await.unwrap();
+        assert_eq!(answer.status, 200);
+        assert_eq!(answer.body["missingBindings"], json!(missing));
+    });
+}
+
 /// A kanban case is served to admins and whoever asked, and a kanban decision to
 /// admins; every other case and decision to any signed caller. The script stored
 /// one case of each form, all asked for by the owner, and three decisions.
