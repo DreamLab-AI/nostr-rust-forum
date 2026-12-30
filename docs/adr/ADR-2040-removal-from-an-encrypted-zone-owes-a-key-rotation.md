@@ -150,3 +150,23 @@ Decision 12 says exactly `"true"`. In the relay and auth workers `ZONE_ROTATION_
 workers' on/off variables share (`nostr_bbs_core::switches`), so `1`, `yes`, `on` and `enabled` switch it on too, in any
 case. The clients take only exactly `"true"`. It is off when it is not set, and a value that is neither on nor off
 counts as off and logs `unclear_setting`.
+
+## Note, 2026-12-28: what a removed member keeps while this record is inactive
+
+Read at `3edb9955` for an external review ([record](../audit/external-review-2026-12-28.md)); nothing was built or run.
+No status changes.
+
+- The templates ship `ZONE_ROTATION_ENABLED = "false"` (relay `wrangler.toml:79`, auth worker `wrangler.toml:66`). With it
+  off a removal reads no scope and records no debt (`relay-worker/src/user_admin.rs:359-369`; `whitelist.rs:399`, `:468`,
+  `:606`, `:698`), the rotation routes answer 404 (`lib.rs:961`) and the cron pass does nothing (`zone_rotation.rs:1352`).
+- A removed member keeps every zone key they were granted. Those keys read the zone's earlier posts from any copy the
+  member holds. They also read its later posts, which go on being encrypted to the same key until an admin rotates it by
+  hand.
+- The relay's read gate is the only barrier to those later posts: it stops serving the member (`zone_config.rs:500`
+  `can_read`, `relay_do/nip_handlers.rs:3464` `zone_read_permitted`). Ciphertext that reaches them any other way is
+  readable.
+- This adds to KF-16 (`docs/security/known-findings.md`): a member delete with `delete_events` removes what the member's
+  own key signed, except their governance events that have taken effect (`… AND NOT governance_taken_effect`,
+  `relay-worker/src/governance_evidence.rs:228`), and leaves what their device keys signed.
+- The order of enabling is the one in Consequences and in the relay template: the relay worker, the auth worker, then the
+  client. A relay that is on with a client that is off records debts that nothing clears.

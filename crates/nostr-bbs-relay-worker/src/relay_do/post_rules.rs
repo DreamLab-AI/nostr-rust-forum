@@ -59,9 +59,18 @@ pub(super) fn is_edit(alias: &str) -> String {
     allow(dead_code, reason = "SQL is run through D1 only")
 )]
 pub(super) fn has_sealed(alias: &str) -> String {
+    has_tag(alias, "sealed")
+}
+
+/// Whether the event carries any tag named `name`.
+#[cfg_attr(
+    not(any(test, target_arch = "wasm32")),
+    allow(dead_code, reason = "SQL is run through D1 only")
+)]
+pub(super) fn has_tag(alias: &str, name: &str) -> String {
     format!(
         "EXISTS (SELECT 1 FROM json_each({alias}.tags) jt \
-          WHERE json_type(jt.value) = 'array' AND json_extract(jt.value, '$[0]') = 'sealed')"
+          WHERE json_type(jt.value) = 'array' AND json_extract(jt.value, '$[0]') = '{name}')"
     )
 }
 

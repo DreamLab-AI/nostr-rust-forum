@@ -243,6 +243,8 @@ pub struct NostrRelayDO {
     /// ADR-2038: until when (seconds) to skip migration 0017's roots index
     /// after finding it missing.
     pub(crate) section_stats_index_retry: std::cell::Cell<u64>,
+    /// ADR-2057: the same for the stored reply counts' table.
+    pub(crate) section_stats_counts_retry: std::cell::Cell<u64>,
     /// ADR-2039: the walked topics behind `TOPIC-PAGE` (read only after
     /// admission; told of every save and deletion) and their single flight.
     pub(crate) topic_pages: topic_page::TopicPages,
@@ -286,6 +288,7 @@ impl DurableObject for NostrRelayDO {
             group_write: Default::default(),
             section_stats_flight: section_stats::SingleFlight::default(),
             section_stats_index_retry: std::cell::Cell::new(0),
+            section_stats_counts_retry: std::cell::Cell::new(0),
             topic_pages: topic_page::TopicPages::default(),
         }
     }

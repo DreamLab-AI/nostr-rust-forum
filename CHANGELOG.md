@@ -7,6 +7,24 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 
 ## [Unreleased]
 
+- **A section's reply counts are kept, not counted again each time**, `nostr-bbs-relay-worker`. New table
+  `topic_reply_counts` with two triggers on `events` (migration 0022); the relay creates them itself on its first request
+  after a deploy.
+  - Counting every topic's replies for each `SECTION-STATS` answer was three quarters of the relay's database time. The
+    triggers now add and take away as posts are stored and removed, by whatever path ([ADR-2057](docs/adr/ADR-2057-the-database-keeps-each-topic-s-reply-count.md)).
+  - A topic is counted once, when it is first listed. A topic with replies that expire, or with something dated ahead of the
+    relay's clock, is still counted live.
+  - A topic that passes 1,000 replies after it was first counted keeps an exact count instead of losing it.
+- **Threads open without freezing the page or being turned away**, `nostr-bbs-client-core`, `nostr-bbs-forum-client`,
+  `nostr-bbs-relay-worker`. No schema change.
+  - The wallet validates its chains in slices of 8 ms and hands the page back between them (`wallet::chain::Replay`). Every
+    post loads the chains for its tips, and validating one of 8.9 MB in one go froze the page for over half a minute.
+  - A `TOPIC-PAGE` request that finds both walk slots taken waits for one, with at most 64 waiting, instead of being refused
+    at once with "try again".
+  - The client asks again after 0.7, 1.5 and 3 seconds when the relay answers `error` or `rate-limited`, and shows "This page
+    could not be loaded" only after the last.
+  - The service worker leaves requests it has no use for, such as the manifest, to the browser. A dropped one was an uncaught
+    "Failed to fetch" in `sw.js`.
 - **The owner of a pod puts right an access rule that cannot be read or is missing**, `nostr-bbs-pod-worker`. No schema change.
   - A stored rule that is broken, too large or refused by the parser lets nobody in. The pod's owner, by the key the pod is
     named for, may put a rule that can be read over it, at a folder, a file or the pod's root, and may delete one that is not

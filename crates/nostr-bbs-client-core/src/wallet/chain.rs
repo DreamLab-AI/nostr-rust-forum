@@ -34,6 +34,7 @@ use bitcoin::{OutPoint, Script, ScriptBuf, Txid};
 use sidestr_core::assets::{AssetView, Issued};
 use sidestr_core::block::{HeaderFamily, SidestrBlock};
 use sidestr_core::document::ChainDocument;
+use sidestr_core::mirror::{records, RECORD_HEADER};
 use sidestr_core::records::records_of;
 use sidestr_core::rules::Utxo;
 use sidestr_core::{Family, State, StateOf, Stock};
@@ -393,14 +394,6 @@ impl std::fmt::Debug for Snapshot {
     }
 }
 
-/// What one family's replay produced, before it is wrapped in a [`ChainState`].
-struct Replayed<F: HeaderFamily> {
-    state: StateOf<F>,
-    assets: AssetView,
-    txs: Vec<TxSummary>,
-    tips: HashMap<String, TipTotal>,
-}
-
 /// Units of `asset` an output's carry holds.
 fn units(carry: Option<&sidestr_core::assets::Carry>, asset: Option<&Txid>) -> u64 {
     match (carry, asset) {
@@ -412,51 +405,187 @@ fn units(carry: Option<&sidestr_core::assets::Carry>, asset: Option<&Txid>) -> u
 /// Replay a mirror's `blocks.dat` against `pin`'s sealed document, reading
 /// `asset` (if any) under the assets rule. `now` is the clock for the
 /// future-time rule.
+///
+/// Every block is validated in this one call, which takes seconds on a chain
+/// of a few megabytes. On a browser's main thread step a [`Replay`] instead.
 pub fn replay(
     pin: &Pin,
     asset: Option<Txid>,
     dat: &[u8],
     now: Option<u32>,
 ) -> Result<Snapshot, String> {
-    let doc = pin.document()?;
-    let family = doc.family().map_err(|e| format!("chain document: {e}"))?;
-    Ok(match family {
-        Family::Stock => {
-            let r = replay_in::<Stock>(doc, asset, dat, now)?;
-            Snapshot {
-                state: ChainState::Stock(r.state),
-                assets: r.assets,
-                asset,
-                txs: r.txs,
-                tips: r.tips,
-            }
-        }
-        Family::Blake2b => {
-            let r = replay_in::<Blake2bV2>(doc, asset, dat, now)?;
-            Snapshot {
-                state: ChainState::Blake2b(r.state),
-                assets: r.assets,
-                asset,
-                txs: r.txs,
-                tips: r.tips,
-            }
-        }
-    })
+    let mut replay = Replay::new(pin, asset, dat.to_vec(), now)?;
+    while replay.step()? {}
+    replay.finish()
 }
 
-fn replay_in<F: HeaderFamily>(
+/// A replay taken one block at a time, so a caller on a browser's main thread
+/// can hand the thread back between blocks. The rules are those of
+/// [`replay`]: every block is validated, and nothing can be read from a
+/// replay until its last block has passed ([`Replay::finish`]).
+pub struct Replay(ReplayFamily);
+
+enum ReplayFamily {
+    Stock(ReplayOf<Stock>),
+    Blake2b(ReplayOf<Blake2bV2>),
+}
+
+impl Replay {
+    /// Start replaying `dat`, a mirror's whole `blocks.dat`. No block is
+    /// validated yet; a file cut short or not starting at the genesis is
+    /// refused here.
+    pub fn new(
+        pin: &Pin,
+        asset: Option<Txid>,
+        dat: Vec<u8>,
+        now: Option<u32>,
+    ) -> Result<Self, String> {
+        let doc = pin.document()?;
+        let family = doc.family().map_err(|e| format!("chain document: {e}"))?;
+        Ok(Self(match family {
+            Family::Stock => ReplayFamily::Stock(ReplayOf::new(doc, asset, dat, now)?),
+            Family::Blake2b => ReplayFamily::Blake2b(ReplayOf::new(doc, asset, dat, now)?),
+        }))
+    }
+
+    /// Validate and apply the next block: whether any are left after it. An
+    /// error ends the replay, and every later call repeats it.
+    pub fn step(&mut self) -> Result<bool, String> {
+        match &mut self.0 {
+            ReplayFamily::Stock(r) => r.step(),
+            ReplayFamily::Blake2b(r) => r.step(),
+        }
+    }
+
+    /// The snapshot, once every block has been applied; an error before.
+    pub fn finish(self) -> Result<Snapshot, String> {
+        match self.0 {
+            ReplayFamily::Stock(r) => r.finish(ChainState::Stock),
+            ReplayFamily::Blake2b(r) => r.finish(ChainState::Blake2b),
+        }
+    }
+}
+
+/// [`Replay`] under one header family.
+struct ReplayOf<F: HeaderFamily> {
+    family: F,
     doc: ChainDocument,
     asset: Option<Txid>,
-    dat: &[u8],
     now: Option<u32>,
-) -> Result<Replayed<F>, String> {
-    let family = F::default();
-    let asset = asset.as_ref();
-    let mut assets = AssetView::new();
-    let mut txs = Vec::new();
-    let mut tips: HashMap<String, TipTotal> = HashMap::new();
-    let state = StateOf::<F>::replay_with(doc, dat, now, |before, height, block| {
-        let time = family.time(block.header());
+    dat: Vec<u8>,
+    /// Each record's height and where its block lies in `dat`.
+    blocks: Vec<(u32, std::ops::Range<usize>)>,
+    /// The next record to apply.
+    next: usize,
+    /// Why the replay stopped, once a block was refused.
+    refused: Option<String>,
+    /// The state after the last block applied; `None` before the genesis.
+    state: Option<StateOf<F>>,
+    assets: AssetView,
+    txs: Vec<TxSummary>,
+    tips: HashMap<String, TipTotal>,
+}
+
+fn invalid(e: impl std::fmt::Display) -> String {
+    format!("the mirror's blocks do not validate: {e}")
+}
+
+impl<F: HeaderFamily> ReplayOf<F> {
+    fn new(
+        doc: ChainDocument,
+        asset: Option<Txid>,
+        dat: Vec<u8>,
+        now: Option<u32>,
+    ) -> Result<Self, String> {
+        let mut at = 0;
+        let blocks: Vec<_> = records(&dat)
+            .map_err(invalid)?
+            .iter()
+            .map(|r| {
+                let start = at + RECORD_HEADER;
+                at = start + r.bytes.len();
+                (r.height, start..at)
+            })
+            .collect();
+        match blocks.first() {
+            None => return Err(invalid("the block file is empty: no genesis")),
+            Some((0, _)) => {}
+            Some((h, _)) => {
+                return Err(invalid(format!(
+                    "the block file starts at height {h}, not the genesis"
+                )))
+            }
+        }
+        Ok(Self {
+            family: F::default(),
+            doc,
+            asset,
+            now,
+            dat,
+            blocks,
+            next: 0,
+            refused: None,
+            state: None,
+            assets: AssetView::new(),
+            txs: Vec::new(),
+            tips: HashMap::new(),
+        })
+    }
+
+    fn step(&mut self) -> Result<bool, String> {
+        if let Some(e) = &self.refused {
+            return Err(e.clone());
+        }
+        let Some((height, range)) = self.blocks.get(self.next).cloned() else {
+            return Ok(false);
+        };
+        if let Err(e) = self.apply(height, range) {
+            self.refused = Some(e.clone());
+            return Err(e);
+        }
+        self.next += 1;
+        Ok(self.next < self.blocks.len())
+    }
+
+    fn apply(&mut self, height: u32, range: std::ops::Range<usize>) -> Result<(), String> {
+        let block = F::Block::decode(&self.dat[range]).map_err(invalid)?;
+        // the block is read against the state before it, then applied
+        self.read(height, &block);
+        match &mut self.state {
+            None => {
+                let genesis = StateOf::from_genesis(self.doc.clone(), &block, None);
+                self.state = Some(genesis.map_err(invalid)?);
+            }
+            Some(state) => {
+                state
+                    .apply(height, &block, None, self.now)
+                    .map_err(invalid)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(self, wrap: impl FnOnce(StateOf<F>) -> ChainState) -> Result<Snapshot, String> {
+        if let Some(e) = self.refused {
+            return Err(e);
+        }
+        match self.state {
+            Some(state) if self.next == self.blocks.len() => Ok(Snapshot {
+                state: wrap(state),
+                assets: self.assets,
+                asset: self.asset,
+                txs: self.txs,
+                tips: self.tips,
+            }),
+            _ => Err("the chain has not been replayed to its tip".into()),
+        }
+    }
+
+    /// Read what `block` does into the summaries, before it is applied.
+    fn read(&mut self, height: u32, block: &F::Block) {
+        let asset = self.asset.as_ref();
+        let before = &self.state;
+        let time = self.family.time(block.header());
         let txdata = block.txdata();
         // inputs are read before the block is applied (afterwards they are
         // gone); one that spends an output of an earlier transaction in the
@@ -467,17 +596,17 @@ fn replay_in<F: HeaderFamily>(
                 tx.input
                     .iter()
                     .map(|i| {
-                        let c = before?.utxo().get(&i.previous_output)?;
+                        let c = before.as_ref()?.utxo().get(&i.previous_output)?;
                         Some(Leg {
                             script: c.output.script_pubkey.to_hex_string(),
                             sats: c.output.value.to_sat(),
-                            asset: units(assets.carried(&i.previous_output), asset),
+                            asset: units(self.assets.carried(&i.previous_output), asset),
                         })
                     })
                     .collect()
             })
             .collect();
-        let outcomes = assets.apply_transactions(txdata, height);
+        let outcomes = self.assets.apply_transactions(txdata, height);
         let ids: Vec<Txid> = txdata.iter().map(|t| t.compute_txid()).collect();
         for (ti, tx) in txdata.iter().enumerate() {
             for (ii, inp) in tx.input.iter().enumerate() {
@@ -544,12 +673,12 @@ fn replay_in<F: HeaderFamily>(
             if let (Some(ev), None) = (&tip_event, &broken) {
                 let n = outs.first().map(|l| l.asset).unwrap_or(0);
                 if n > 0 {
-                    let t = tips.entry(ev.clone()).or_default();
+                    let t = self.tips.entry(ev.clone()).or_default();
                     t.asset += n;
                     t.count += 1;
                 }
             }
-            txs.push(TxSummary {
+            self.txs.push(TxSummary {
                 txid: txid.to_string(),
                 height,
                 time,
@@ -562,14 +691,7 @@ fn replay_in<F: HeaderFamily>(
                 coinbase,
             });
         }
-    })
-    .map_err(|e| format!("the mirror's blocks do not validate: {e}"))?;
-    Ok(Replayed {
-        state,
-        assets,
-        txs,
-        tips,
-    })
+    }
 }
 
 /// A member's balances.
@@ -855,6 +977,47 @@ mod tests {
             None,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn a_stepped_replay_yields_between_blocks_and_nothing_before_the_tip() {
+        let dat = include_bytes!("testdata/blocks.dat");
+        let whole = dreamlab_snap();
+        let start = || Replay::new(&DREAMLAB, Some(dream()), dat.to_vec(), None).unwrap();
+
+        let mut r = start();
+        let mut steps = 1;
+        while r.step().unwrap() {
+            steps += 1;
+        }
+        assert_eq!(steps, whole.height() + 1, "one block a step");
+        assert!(!r.step().unwrap(), "past the tip there is nothing to do");
+        let stepped = r.finish().unwrap();
+        assert_eq!(stepped.height(), whole.height());
+        assert_eq!(stepped.tip_time(), whole.tip_time());
+        assert_eq!(stepped.txs.len(), whole.txs.len());
+
+        assert!(start().finish().is_err(), "no block applied");
+        let mut part = start();
+        assert!(part.step().unwrap());
+        assert!(part.finish().is_err(), "half a chain is not a snapshot");
+    }
+
+    #[test]
+    fn a_stepped_replay_stops_for_good_at_a_refused_block() {
+        // the last block altered: its seal no longer holds
+        let mut dat = include_bytes!("testdata/blocks.dat").to_vec();
+        *dat.last_mut().unwrap() ^= 1;
+        let mut r = Replay::new(&DREAMLAB, Some(dream()), dat, None).unwrap();
+        let refused = loop {
+            match r.step() {
+                Ok(true) => {}
+                Ok(false) => panic!("an altered block was accepted"),
+                Err(e) => break e,
+            }
+        };
+        assert_eq!(r.step(), Err(refused.clone()));
+        assert_eq!(r.finish().err(), Some(refused));
     }
 
     #[test]

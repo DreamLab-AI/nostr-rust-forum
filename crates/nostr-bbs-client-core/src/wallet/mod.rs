@@ -339,6 +339,29 @@ async fn fetch_bytes(url: &str) -> Result<Vec<u8>, String> {
     Ok(js_sys::Uint8Array::new(&buf).to_vec())
 }
 
+/// How long a chain replay may hold the main thread before it hands it back:
+/// half a frame at 60 Hz.
+const REPLAY_SLICE_MS: f64 = 8.0;
+
+/// Replay a chain without freezing the page. Validating every block of a
+/// chain of several megabytes takes tens of seconds, and every post loads the
+/// chains for its tips: done in one go, no click, relay answer or timer runs
+/// until it ends, and pages being opened meanwhile time out.
+async fn replay_in_slices(profile: &ChainProfile, dat: Vec<u8>) -> Result<Snapshot, String> {
+    let mut replay =
+        chain::Replay::new(profile.pin(), profile.asset(), dat, Some(now_secs() as u32))?;
+    loop {
+        let slice_end = js_sys::Date::now() + REPLAY_SLICE_MS;
+        while js_sys::Date::now() < slice_end {
+            if !replay.step()? {
+                return replay.finish();
+            }
+        }
+        // a task, not a microtask: input, sockets and painting come first
+        crate::utils::pod_client::sleep_ms(0).await;
+    }
+}
+
 fn random_32() -> Option<[u8; 32]> {
     let mut b = [0u8; 32];
     web_sys::window()?
@@ -435,12 +458,7 @@ impl WalletStore {
             let profile = store.profile;
             let url = format!("{}/blocks.dat?t={}", profile.mirror, now_secs() / 15);
             let result = match fetch_bytes(&url).await {
-                Ok(dat) => chain::replay(
-                    profile.pin(),
-                    profile.asset(),
-                    &dat,
-                    Some(now_secs() as u32),
-                ),
+                Ok(dat) => replay_in_slices(profile, dat).await,
                 Err(e) => Err(e),
             };
             match result {
