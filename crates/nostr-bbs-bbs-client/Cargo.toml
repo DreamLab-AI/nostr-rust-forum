@@ -85,20 +85,6 @@ web-sys = { workspace = true, features = [
     "DomRect",
     "ScrollIntoViewOptions",
     "ScrollLogicalPosition",
-    "Crypto",
-    "SubtleCrypto",
-    "CryptoKey",
-    "AesKeyGenParams",
-    "AesGcmParams",
-    "IdbFactory",
-    "IdbDatabase",
-    "IdbObjectStore",
-    "IdbObjectStoreParameters",
-    "IdbOpenDbRequest",
-    "IdbRequest",
-    "IdbTransaction",
-    "IdbTransactionMode",
-    "IdbVersionChangeEvent",
     "UrlSearchParams",
     "Url",
     "ServiceWorkerContainer",
@@ -124,7 +110,6 @@ web-sys = { workspace = true, features = [
 ] }
 console_error_panic_hook = "0.1"
 hex = { workspace = true }
-zeroize = { workspace = true }
 gloo = { workspace = true }
 send_wrapper = "0.6"
 url = { workspace = true }

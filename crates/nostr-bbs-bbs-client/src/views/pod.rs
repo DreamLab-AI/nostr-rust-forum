@@ -43,7 +43,7 @@ pub fn PodView(path: String) -> impl IntoView {
     let path_fetch = path.clone();
     let pod_api_fetch = pod_api.clone();
     Effect::new(move |_| {
-        let Some(pk) = auth.pubkey().get() else {
+        let Some(pk) = auth.member().get() else {
             return;
         };
         let Some(signer) = auth.get_signer() else {
@@ -69,7 +69,7 @@ pub fn PodView(path: String) -> impl IntoView {
     let refresh_git = {
         let pod_api = pod_api.clone();
         move || {
-            let Some(pk) = auth.pubkey().get_untracked() else {
+            let Some(pk) = auth.member().get_untracked() else {
                 return;
             };
             let Some(signer) = auth.get_signer() else {
@@ -104,7 +104,7 @@ pub fn PodView(path: String) -> impl IntoView {
             if msg.is_empty() {
                 return;
             }
-            let Some(pk) = auth.pubkey().get_untracked() else {
+            let Some(pk) = auth.member().get_untracked() else {
                 return;
             };
             let Some(signer) = auth.get_signer() else {
@@ -152,7 +152,7 @@ pub fn PodView(path: String) -> impl IntoView {
                 </div>
             </div>
 
-            {move || match auth.pubkey().get() {
+            {move || match auth.member().get() {
                 None => view! {
                     <EmptyCard
                         title="Sign in to browse your Solid pod"

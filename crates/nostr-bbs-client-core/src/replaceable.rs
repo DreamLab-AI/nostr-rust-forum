@@ -165,15 +165,21 @@ pub async fn sign_first(
     signed.map(Some).map_err(|e| e.to_string())
 }
 
+/// Whether the relay says that `author` has no event of `kind`.
+pub async fn has_none(relay: &RelayConnection, author: &str, kind: u64) -> Result<bool, ReadError> {
+    Ok(read_current(relay, author, kind, None).await?.is_none())
+}
+
 /// For a member with a signing extension: look whether the relay holds a
 /// profile (kind 0) of theirs, which asks the extension nothing, and if there
 /// is none, offer to sign a first one in the next run the member starts
 /// ([`Extra::FirstProfile`]). The run looks again before it signs. `content`
-/// is asked for then; `publish` gets the signed event.
+/// is asked for then, and nothing is signed when it gives none; `publish` gets
+/// the signed event.
 pub async fn offer_first_profile(
     relay: RelayConnection,
     signer: Rc<dyn Signer>,
-    content: Rc<dyn Fn() -> String>,
+    content: Rc<dyn Fn() -> Option<String>>,
     publish: Rc<dyn Fn(NostrEvent)>,
 ) -> Result<(), ReadError> {
     let author = signer.public_key().to_string();
@@ -184,6 +190,10 @@ pub async fn offer_first_profile(
         let (relay, signer) = (relay.clone(), signer.clone());
         let (content, publish) = (content(), publish.clone());
         Box::pin(async move {
+            let Some(content) = content else {
+                withdraw_extra(Extra::FirstProfile);
+                return true;
+            };
             let first = sign_first(&relay, &*signer, 0, vec![], content);
             let Some(Ok(event)) = in_time(first).await else {
                 return false;
@@ -283,12 +293,24 @@ mod tests {
         Rc<RefCell<Vec<NostrEvent>>>,
         Rc<std::cell::Cell<[usize; 3]>>,
     ) {
+        load_with_a_name(true)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn load_with_a_name(
+        named: bool,
+    ) -> (
+        RelayConnection,
+        String,
+        Rc<RefCell<Vec<NostrEvent>>>,
+        Rc<std::cell::Cell<[usize; 3]>>,
+    ) {
         withdraw_extra(Extra::FirstProfile);
         let (relay, me) = (RelayConnection::for_tests(), member());
         let (asked, published) = (me.asked.clone(), Rc::new(RefCell::new(Vec::new())));
         let (conn, out) = (relay.clone(), published.clone());
         host::spawn_local(async move {
-            let content = Rc::new(|| "{}".to_string());
+            let content = Rc::new(move || named.then(|| "{}".to_string()));
             let publish = Rc::new(move |e| out.borrow_mut().push(e));
             let _ = offer_first_profile(conn, Rc::new(me), content, publish).await;
         });
@@ -315,6 +337,17 @@ mod tests {
         settle();
         assert_eq!((offered(), asked.get()), (0, [0, 0, 1]));
         assert_eq!(published.borrow().len(), 1);
+    }
+
+    #[test]
+    fn nothing_is_signed_for_a_member_without_a_name() {
+        let (relay, id, published, asked) = load_with_a_name(false);
+        relay.test_receipt(&id, true);
+        settle();
+        crate::dm::opening::check_keys();
+        settle();
+        assert_eq!((offered(), asked.get()), (0, [0, 0, 0]));
+        assert!(published.borrow().is_empty() && relay.test_subscriptions().is_empty());
     }
 
     #[test]

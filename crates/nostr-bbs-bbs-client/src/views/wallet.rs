@@ -89,7 +89,7 @@ pub fn WalletView() -> impl IntoView {
             })}
 
             {move || {
-                let Some(pk) = auth.pubkey().get() else {
+                let Some(pk) = auth.member().get() else {
                     return view! {
                         <EmptyCard
                             title="SIGN IN TO OPEN WALLET"

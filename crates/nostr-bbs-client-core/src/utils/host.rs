@@ -129,6 +129,13 @@ pub mod virtual_time {
         TIMERS.with(|t| t.borrow_mut().push(Timer { due, seq, run }));
     }
 
+    /// The page goes: what it had still to do is not done.
+    #[cfg(test)]
+    pub(crate) fn close_page() {
+        TASKS.with(|t| t.borrow_mut().clear());
+        TIMERS.with(|t| t.borrow_mut().clear());
+    }
+
     /// Take the console lines written so far.
     pub fn take_console() -> Vec<String> {
         CONSOLE.with(|c| std::mem::take(&mut *c.borrow_mut()))

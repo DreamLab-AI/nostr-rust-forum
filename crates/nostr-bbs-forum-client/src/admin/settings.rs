@@ -10,6 +10,8 @@ use wasm_bindgen_futures::spawn_local;
 
 use crate::auth::nip98::{fetch_with_nip98_get_signer, fetch_with_nip98_post_signer};
 use crate::auth::use_auth;
+use nostr_bbs_client_core::utils::host::now_ms;
+use nostr_bbs_client_core::utils::web_storage::Area;
 
 // -- Types --------------------------------------------------------------------
 
@@ -206,38 +208,31 @@ const CACHE_TTL_MS: f64 = 5.0 * 60.0 * 1000.0; // 5 minutes
 
 // -- localStorage cache -------------------------------------------------------
 
-fn get_local_storage() -> Option<web_sys::Storage> {
-    web_sys::window()
-        .and_then(|w| w.local_storage().ok())
-        .flatten()
-}
-
 #[derive(Serialize, Deserialize)]
 struct CachedSettings {
+    /// The administrator who read them.
+    #[serde(default)]
+    reader: String,
     settings: Vec<SettingEntry>,
     timestamp: f64,
 }
 
-fn load_cached_settings() -> Option<Vec<SettingEntry>> {
-    let storage = get_local_storage()?;
-    let raw = storage.get_item(CACHE_KEY).ok()??;
-    let cached: CachedSettings = serde_json::from_str(&raw).ok()?;
-    let now = js_sys::Date::now();
-    if now - cached.timestamp > CACHE_TTL_MS {
+fn load_cached_settings(reader: &str) -> Option<Vec<SettingEntry>> {
+    let cached: CachedSettings = serde_json::from_str(&Area::Local.get(CACHE_KEY)?).ok()?;
+    if cached.reader != reader || now_ms() - cached.timestamp > CACHE_TTL_MS {
         return None;
     }
     Some(cached.settings)
 }
 
-fn save_cached_settings(settings: &[SettingEntry]) {
-    if let Some(storage) = get_local_storage() {
-        let cached = CachedSettings {
-            settings: settings.to_vec(),
-            timestamp: js_sys::Date::now(),
-        };
-        if let Ok(json) = serde_json::to_string(&cached) {
-            let _ = storage.set_item(CACHE_KEY, &json);
-        }
+fn save_cached_settings(reader: &str, settings: &[SettingEntry]) {
+    let cached = CachedSettings {
+        reader: reader.to_string(),
+        settings: settings.to_vec(),
+        timestamp: now_ms(),
+    };
+    if let Ok(json) = serde_json::to_string(&cached) {
+        Area::Local.set(CACHE_KEY, &json);
     }
 }
 
@@ -262,7 +257,8 @@ pub fn SettingsTab() -> impl IntoView {
     let zone_access = crate::stores::zone_access::use_zone_access();
     Effect::new(move |_| {
         // Try cache first
-        if let Some(cached) = load_cached_settings() {
+        let me = auth_for_load.pubkey().get_untracked().unwrap_or_default();
+        if let Some(cached) = load_cached_settings(&me) {
             if let Some(entry) = cached
                 .iter()
                 .find(|s| s.key == "stratum_federation_enabled")
@@ -287,7 +283,7 @@ pub fn SettingsTab() -> impl IntoView {
                             {
                                 zone_access.set_stratum_federation_enabled(entry.value != "false");
                             }
-                            save_cached_settings(&resp.settings);
+                            save_cached_settings(signer.public_key(), &resp.settings);
                             settings.set(resp.settings);
                         } else {
                             // API may not exist yet -- populate with defaults
@@ -386,7 +382,7 @@ pub fn SettingsTab() -> impl IntoView {
                             zone_access_for_save
                                 .set_stratum_federation_enabled(entry.value != "false");
                         }
-                        save_cached_settings(&settings_for_save);
+                        save_cached_settings(signer.public_key(), &settings_for_save);
                         settings.set(settings_for_save);
                         edited.set(std::collections::HashMap::new());
                         save_success.set(Some("Settings saved successfully".to_string()));
@@ -650,5 +646,23 @@ fn category_icon(category: &str) -> impl IntoView {
                 <polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/>
             </svg>
         }.into_any(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cached_settings_are_shown_only_to_the_administrator_who_read_them() {
+        let entry = SettingEntry {
+            key: "k".into(),
+            value: "v".into(),
+            category: "c".into(),
+            description: String::new(),
+        };
+        save_cached_settings("aa", &[entry]);
+        let read = |reader| load_cached_settings(reader).map(|s| s.len());
+        assert_eq!((read("aa"), read("bb")), (Some(1), None));
     }
 }

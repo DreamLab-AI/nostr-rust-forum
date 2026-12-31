@@ -374,6 +374,11 @@ fn every_way_to_sign_out_settles_the_stored_keys_first() {
             code(include_str!("components/welcome_onboarding.rs")),
             "leave.request(",
         ),
+        // A switch of account is a sign-out too.
+        (
+            code(include_str!("pages/connect.rs")),
+            "sign_out.switch_to(",
+        ),
     ] {
         assert!(page.contains(call));
         assert!(!page.contains(".logout()") && !page.contains(".logout_to("));
@@ -383,6 +388,25 @@ fn every_way_to_sign_out_settles_the_stored_keys_first() {
     assert!(dialog.contains("let stay = Callback::new(move |()| sign_out.choose(Choice::Stay));"));
     assert!(dialog.contains("show_what_stayed();"));
     assert!(dialog.contains("on:click=move |_| sign_out.choose(choice)"));
+}
+
+#[test]
+fn the_relay_socket_is_kept_to_the_account_on_the_page() {
+    let app = code(include_str!("app.rs"));
+    assert!(app.contains("auth.keep_relay_signed_in(relay.clone(), false);"));
+    assert!(!app.contains("set_auth_signer") && !app.contains(".connect();"));
+    // The other account's key is asked for, never signed in over it.
+    let connect = code(include_str!("pages/connect.rs"));
+    assert!(connect.contains("PriorIdentity::None | PriorIdentity::Same => import(),"));
+    assert_eq!(connect.matches("import()").count(), 1);
+    // The app's key is stored again unless it is known to be this account's.
+    assert!(app.contains("if of.is_some() && of == current { return; }"));
+    assert_eq!(
+        connect
+            .matches("on:click=move |_| switch(agreed.clone())")
+            .count(),
+        1
+    );
 }
 
 #[test]
@@ -580,4 +604,100 @@ fn a_form_that_waits_for_the_relay_can_be_left_and_sends_once() {
     assert!(comment.contains("if content.trim().is_empty() || sending.get_untracked()"));
     assert!(report.contains("if reason.is_empty() || submitting.get_untracked()"));
     assert!(category.contains("if creating.get_untracked() { return; }"));
+}
+
+/// Every way to sign in may have to ask first, on any page.
+#[test]
+fn the_question_before_a_key_is_removed_is_on_every_page() {
+    let app = code(include_str!("app.rs"));
+    assert!(app.contains("<crate::components::replace_dialog::ReplaceDialog />"));
+    let dialog = code(include_str!("components/replace_dialog.rs"));
+    // Escape, the backdrop and the close button cancel.
+    assert!(dialog.contains("let cancel = Callback::new(move |()| answer(false));"));
+    assert!(dialog.contains("on_close=cancel"));
+    assert_eq!(dialog.matches("answer(true)").count(), 1);
+    // After the click, whose other listeners go with the dialog.
+    assert_eq!(dialog.matches("answer_question(").count(), 1);
+    assert!(dialog.contains("set_timeout_once(move || answer_question(go_on), 0);"));
+    let (_, after_cancel) = dialog.split_once("{CANCEL}").unwrap();
+    assert!(after_cancel.contains("answer(true)"), "last");
+    // The page of a sign-in code asks in the same words, before it signs
+    // anybody out.
+    let connect = code(include_str!("pages/connect.rs"));
+    assert!(connect.contains("{REMOVE_QUESTION.title}"));
+    let (confirm, _) = connect.split_once("{CONTINUE}").unwrap();
+    assert!(confirm.contains("{CANCEL}"));
+}
+
+/// The login page is left by one effect, once.
+#[test]
+fn a_sign_in_navigates_once() {
+    let login = code(include_str!("pages/login.rs"));
+    assert_eq!(login.matches("nav(&dest").count(), 1);
+    for page in [login, code(include_str!("pages/signup.rs"))] {
+        assert!(page.contains("safe_return_to(&query.read_untracked()"));
+    }
+}
+
+/// A member without a name is asked for one, and nothing is published.
+#[test]
+fn a_member_without_a_name_is_asked_for_one() {
+    let app = code(include_str!("app.rs"));
+    let unasked = between(
+        &app,
+        "let content = move || {",
+        "if signer.raw_key_bytes().is_none()",
+    );
+    assert!(unasked.contains("if content().is_none() { match has_none(&relay, &me, 0).await {"));
+    assert!(unasked.contains("Ok(true) => { let _ = name_wanted.try_set(Some(me)); }"));
+    let notice = code(include_str!("components/sign_in_notice.rs"));
+    assert!(notice.contains("<Show when=move || name_wanted.get()>"));
+}
+
+/// A timer may fire after its page has gone, and with it the page's signals.
+/// Reading one then stops the page with "already been disposed".
+#[test]
+fn a_timer_never_reads_a_signal_that_may_be_gone() {
+    // `table.rs` stops first when its page has gone; the search is on every page.
+    let checked_otherwise = ["table.rs", "global_search.rs", "wiring_tests.rs"];
+    let clients = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let mut folders = ["nostr-bbs-forum-client/src", "nostr-bbs-bbs-client/src"]
+        .map(|c| clients.join(c))
+        .to_vec();
+    let mut timers = 0;
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(&folder).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            if path.is_dir() {
+                folders.push(path);
+                continue;
+            }
+            if !name.ends_with(".rs") || checked_otherwise.contains(&name.as_str()) {
+                continue;
+            }
+            let source = code(&std::fs::read_to_string(&path).unwrap());
+            for timer in ["set_timeout(", "set_timeout_once("] {
+                for (at, _) in source.match_indices(timer) {
+                    let call = &source[at + timer.len()..];
+                    let mut open = 1;
+                    let end = call.find(|c| {
+                        open += i32::from(c == '(') - i32::from(c == ')');
+                        open == 0
+                    });
+                    let call = &call[..end.unwrap_or(call.len())];
+                    timers += 1;
+                    for read in [
+                        ".get_untracked()",
+                        ".get()",
+                        ".with_untracked(",
+                        ".get_value()",
+                    ] {
+                        assert!(!call.contains(read), "{}: {read} in {call}", path.display());
+                    }
+                }
+            }
+        }
+    }
+    assert!(timers > 20, "{timers} timers found");
 }

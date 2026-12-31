@@ -35,6 +35,7 @@ use crate::stores::read_position::use_read_positions;
 use crate::stores::zone_access::use_zone_access;
 use crate::types::KeyRef;
 use crate::utils::shorten_pubkey;
+use crate::utils::web_storage::Area;
 
 /// Prefix of the visible notification list. The owning pubkey is appended (see
 /// [`items_key`]), exactly as for [`SYNC_STATE_KEY`], so a second account on a
@@ -1625,10 +1626,10 @@ fn should_burn(permanent: bool, would_notify: bool, level_allows: bool) -> bool 
 /// baseline and dedup history, not content a successor could read.
 pub fn clear_persisted_for_logout(pubkey: Option<&str>) {
     if let Some(pk) = pubkey {
-        LocalStorage::delete(items_key(pk));
+        Area::Local.remove(&items_key(pk));
     }
-    LocalStorage::delete(items_key(ANON_OWNER));
-    LocalStorage::delete(ITEMS_KEY);
+    Area::Local.remove(&items_key(ANON_OWNER));
+    Area::Local.remove(ITEMS_KEY);
 }
 
 /// Whether a `storage` event on `changed_key` should reload the notification

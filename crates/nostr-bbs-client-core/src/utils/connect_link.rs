@@ -198,6 +198,24 @@ pub fn take_stashed() -> Option<Zeroizing<String>> {
     PENDING.with(|p| p.borrow_mut().take())
 }
 
+/// Set in this window's sessionStorage while a switch of account loads the
+/// page afresh. Holds no key and no account.
+const SWITCHED_KEY: &str = "nostr_bbs_switched";
+
+/// Note for the next page load that it completes a switch of account.
+pub fn mark_switched() {
+    use gloo::storage::Storage;
+    let _ = gloo::storage::SessionStorage::set(SWITCHED_KEY, true);
+}
+
+/// Whether this page load completes a switch of account. Answers once.
+pub fn take_switched() -> bool {
+    use gloo::storage::Storage;
+    let switched = gloo::storage::SessionStorage::get(SWITCHED_KEY).unwrap_or(false);
+    gloo::storage::SessionStorage::delete(SWITCHED_KEY);
+    switched
+}
+
 /// Take a sign-in key delivered by the current page load, if any.
 ///
 /// 1. The `index.html` capture script's one-shot getter. The script has

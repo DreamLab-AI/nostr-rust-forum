@@ -184,7 +184,7 @@ pub fn AgentsView() -> impl IntoView {
                 let st = registry.state.get();
                 let proj = projections.state.get();
                 let is_admin = zone_access.is_admin.get();
-                let viewer_pk = auth.pubkey().get();
+                let viewer_pk = auth.member().get();
                 let tab = active_tab.get();
                 let low_ok = show_low_tier.get();
 

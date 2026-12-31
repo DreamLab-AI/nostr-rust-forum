@@ -94,7 +94,7 @@ pub fn BookmarksView() -> impl IntoView {
 
             {move || {
                 let _ = tick.get();
-                let pk = auth.pubkey().get();
+                let pk = auth.member().get();
                 let list = load_bookmarks(pk.as_deref());
                 if list.is_empty() {
                     return view! {
@@ -137,7 +137,7 @@ pub fn BookmarksView() -> impl IntoView {
                                             type="button"
                                             class="bbs-btn bbs-btn-ghost bbs-btn-sm"
                                             on:click=move |_| {
-                                                let pk = auth.pubkey().get_untracked();
+                                                let pk = auth.member().get_untracked();
                                                 toggle_bookmark(pk.as_deref(), b_rm.clone());
                                                 tick.update(|n| *n += 1);
                                             }
