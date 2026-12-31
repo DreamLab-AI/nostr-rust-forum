@@ -831,19 +831,34 @@ fn what_is_no_message_of_the_section_uses_up_no_cap() {
         events
     };
     let elsewhere = tag(&["e", D, "", "root"]);
+    let long = tag(&["x", &"y".repeat(TAGS_READ_MAX)]);
     let others = [
         (1984, vec![tag(&["e", &r])]),
         (4, vec![tag(&["e", &r]), tag(&["p", &hex(7)])]),
         (42, vec![elsewhere.clone(), tag(&["e", &r])]),
         (42, vec![elsewhere.clone(), tag(&["e", C]), tag(&["e", &r])]),
-        (42, vec![elsewhere, tag(&["e", &r, "", "reply"])]),
+        (42, vec![elsewhere.clone(), tag(&["e", &r, "", "reply"])]),
         (7, vec![tag(&["e", &r])]),
         (7, vec![tag(&["e", &r]), tag(&["e", &other])]),
         (1111, vec![tag(&["E", &other]), tag(&["e", &r])]),
         (1111, vec![tag(&["a", "30301:x:y"]), tag(&["e", &r])]),
         (1, vec![tag(&["e", &r])]),
+        (1984, vec![tag(&["e", C, "", "root"]), tag(&["e", &r])]),
+        (1984, vec![tag(&["e", C]), tag(&["e", &r])]),
+        (42, vec![elsewhere.clone(), tag(&["e", &r]), long.clone()]),
     ];
-    let one_more = (42, vec![tag(&["e", C, "", "root"]), tag(&["e", &r])]);
+    // Messages that count: the channel's own, and what names it without saying
+    // first, in tags of the usual length, that it is filed elsewhere.
+    let counting = [
+        (42, vec![tag(&["e", C, "", "root"]), tag(&["e", &r])]),
+        (42, vec![tag(&["e", &r]), tag(&["e", C, "", "root"])]),
+        (42, vec![tag(&["e", C]), tag(&["e", &r])]),
+        (
+            42,
+            vec![tag(&["e", C, "", "root"]), tag(&["e", &r]), long.clone()],
+        ),
+        (42, vec![elsewhere, tag(&["e", C]), tag(&["e", &r]), long]),
+    ];
     let walk = ACTIVITY_WALK_ROWS as u64 - 1;
     for (edits, replies) in [(walk, 1), (COUNT_VISIT_CAP - 21, 20)] {
         let answers = |more: Option<&(u64, Vec<Vec<String>>)>| {
@@ -874,7 +889,9 @@ fn what_is_no_message_of_the_section_uses_up_no_cap() {
         for more in &others {
             assert_eq!(answers(Some(more)), before, "{edits}: {more:?}");
         }
-        assert_ne!(answers(Some(&one_more)), before, "{edits}: at the cap");
+        for more in &counting {
+            assert_ne!(answers(Some(more)), before, "{edits}, at the cap: {more:?}");
+        }
     }
 }
 

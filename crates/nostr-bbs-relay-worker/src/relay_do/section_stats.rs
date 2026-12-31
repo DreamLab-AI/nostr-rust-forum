@@ -63,8 +63,8 @@
 //! have been visited. Every walk counts the messages of the channel that it
 //! visits, not only the ones that qualify, so edits cannot make an answer
 //! expensive. Whatever else names a topic does not count towards those limits
-//! ([`counts_towards_limit`]), so it changes no answer; [`WALK_ROWS_MAX`] bounds
-//! what one walk reads in all. A section of
+//! ([`counts_towards_limit`]); [`WALK_ROWS_MAX`] bounds what one walk reads in
+//! all. A section of
 //! 300 topics costs 5 statements. Answers are memoised per channel for
 //! [`MEMO_TTL_SECS`] (admission is decided before the memo is read), one
 //! computation per channel runs at a time with every concurrent reader
@@ -110,8 +110,7 @@ pub(crate) const COUNT_VISIT_CAP: u64 = 1_000;
 
 /// Most `e`-tag rows one walk reads, whoever may read them. Past it a walk that
 /// has not found its answer has none: the figure is unknown, as at the other two
-/// limits. It is far above them, so that what some readers of a channel may not
-/// read has to be thousands of events about one topic to tell.
+/// limits.
 pub(crate) const WALK_ROWS_MAX: i64 = 4_000;
 
 /// The longest `tags` text, in characters, of a message read to see where it is
@@ -211,24 +210,25 @@ pub(crate) fn refusal_for(ctx: &ViewerContext) -> &'static str {
 // ---------------------------------------------------------------------------
 
 /// Whether event `o`, which names a topic of channel `?1`, counts towards a
-/// walk's limit: it is a message filed in the channel, which every reader of the
-/// channel may read. What else names the topic (a reaction, a report, a private
-/// message, a post of another section) is passed over, so it changes no answer.
+/// walk's limit: it is a message of the channel. What else names the topic (a
+/// reaction, a report, a private message, a post of another section) is passed over.
 ///
-/// It costs two index reads, and reading the tags only of a message that names
-/// the channel. With more than [`TAGS_READ_MAX`] characters of tags such a message
-/// counts wherever it is filed: the limits then bound what is read of tags.
+/// The forum's clients write the channel a message is filed in as its first tag,
+/// marked `root`, and that tag decides. A message written otherwise, or with more
+/// than [`TAGS_READ_MAX`] characters of tags, counts when it names the channel.
 #[cfg_attr(
     not(any(test, target_arch = "wasm32")),
     allow(dead_code, reason = "SQL is run through D1 only")
 )]
 fn counts_towards_limit() -> String {
     format!(
-        "o.kind = 42 \
-         AND EXISTS (SELECT 1 FROM event_tags c \
-                     WHERE c.name = 'e' AND c.value = ?1 AND c.event_id = o.id) \
-         AND CASE WHEN length(o.tags) > {TAGS_READ_MAX} THEN 1 ELSE {} = ?1 END",
-        own_channel("o"),
+        "o.kind = 42 AND CASE \
+         WHEN length(o.tags) <= {TAGS_READ_MAX} \
+              AND json_extract(o.tags, '$[0][0]') = 'e' \
+              AND json_extract(o.tags, '$[0][3]') = 'root' \
+         THEN json_extract(o.tags, '$[0][1]') = ?1 \
+         ELSE EXISTS (SELECT 1 FROM event_tags c \
+              WHERE c.name = 'e' AND c.value = ?1 AND c.event_id = o.id) END"
     )
 }
 
