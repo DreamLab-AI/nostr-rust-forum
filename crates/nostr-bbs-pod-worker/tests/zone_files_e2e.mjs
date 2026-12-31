@@ -73,15 +73,19 @@ const signed = (method, path, body) => {
 async function start(vars) {
   const mf = worker(vars);
   const relay = await mf.getD1Database("RELAY_DB");
-  await relay
-    .prepare("CREATE TABLE whitelist (pubkey TEXT, cohorts TEXT, is_admin INTEGER, suspended_until INTEGER, expires_at INTEGER)")
-    .run();
-  await relay.prepare("INSERT INTO whitelist VALUES (?, '[\"m\"]', 0, NULL, NULL)").bind(owner).run();
+  for (const sql of [
+    "CREATE TABLE whitelist (pubkey TEXT, cohorts TEXT, is_admin INTEGER, suspended_until INTEGER, expires_at INTEGER, silenced INTEGER)",
+    "CREATE TABLE device_keys (device_pubkey TEXT PRIMARY KEY, owner_pubkey TEXT, revoked INTEGER)",
+    "CREATE TABLE moderation_actions (action TEXT, target_pubkey TEXT, expires_at INTEGER, created_at INTEGER)",
+  ])
+    await relay.prepare(sql).run();
+  await relay.prepare("INSERT INTO whitelist VALUES (?, '[\"m\"]', 0, NULL, NULL, 0)").bind(owner).run();
   const db = await mf.getD1Database("REPLAY_DB");
   const bucket = await mf.getR2Bucket("PODS");
   return {
     mf,
     db,
+    relay,
     async send(method, path, type, body) {
       const headers = { Authorization: signed(method, path, body) };
       if (body) Object.assign(headers, { "Content-Type": type, "Content-Length": `${body.length}` });
@@ -187,6 +191,16 @@ Object.assign(checks, {
     same(await w.send("PUT", at("sealed", "book.epub"), EPUB, book), [201, undefined]);
     const open = `/pods/${owner}/media/public/a.jpg`;
     same(await w.send("PUT", open, "image/jpeg", Buffer.from([0xff, 0xd8, 0xff])), [400, "public_purpose_required"]);
+    return w;
+  },
+  async "a banned member adds no file to a zone until the ban is lifted"() {
+    const w = await start({});
+    const act = (action, at) =>
+      w.relay.prepare("INSERT INTO moderation_actions VALUES (?, ?, NULL, ?)").bind(action, owner, at).run();
+    await act("ban", 1);
+    same(await w.send("PUT", at("plain", "book.epub"), EPUB, book), [403, "account_sanctioned"]);
+    await act("unban", 2);
+    same(await w.send("PUT", at("plain", "book.epub"), EPUB, book), [201, undefined]);
     return w;
   },
   async "an empty gate leaves encryption on"() {
