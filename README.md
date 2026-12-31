@@ -179,7 +179,7 @@ lists breaking library changes, and `[1.0.0-beta.31]` the current release; open 
 deployment of `fd31193`; the rest of that work has not been re-verified live for this page. The [decision
 ledger](docs/adr/README.md) records decisions, implementation and activation on independent axes.
 
-**Upgrading to [`v1.0.0-beta.31`](CHANGELOG.md):** The relay adds a table and two triggers by itself on its first request. When coming from before `v1.0.0-beta.29`, the relay, auth and pod workers share the rules for suspended and silenced administrators — deploy all three together, [check pending relay indexes](docs/runbooks/applying-pending-relay-schema-changes.md), and keep the four published library crates pinned in step.
+**Upgrading to [`v1.0.0-beta.31`](CHANGELOG.md):** There is no schema change from `v1.0.0-beta.30`. The relay accepts private messages only from members, their device keys, administrators and configured `[[ingress]]` keys, so list every service that sends them before deploying. Rust callers: `KanbanCard` and `CardInput` in `nostr-bbs-core` gain a public field `tags`. When coming from before `v1.0.0-beta.30`, the relay adds a table and two triggers by itself on its first request. When coming from before `v1.0.0-beta.29`, the relay, auth and pod workers share the rules for suspended and silenced administrators — deploy all three together, [check pending relay indexes](docs/runbooks/applying-pending-relay-schema-changes.md), and keep the four published library crates pinned in step.
 
 ## Where it sits in VisionFlow
 
