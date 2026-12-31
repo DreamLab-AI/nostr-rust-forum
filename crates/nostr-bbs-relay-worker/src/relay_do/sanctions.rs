@@ -25,7 +25,6 @@ use nostr_bbs_core::BANNED_OR_MUTED_REFUSAL;
 
 use super::mod_cache::Block;
 use super::nip_handlers::needs_owner_lookup;
-use super::session::signed_in_on;
 use super::{nip42, NostrRelayDO};
 use crate::auth;
 use crate::trust::{self, LookupFailed};
@@ -75,8 +74,6 @@ fn sanction_refusal(kind: u64, standings: &[Block], now: i64) -> Option<&'static
 
 /// What [`refusal`] asks of the relay.
 pub(crate) trait Standings {
-    /// Whoever is signed in on the connection.
-    fn signed_in(&self, session_id: u64) -> Option<String>;
     /// The member whose device key it is or, once revoked, was: a sanction on them
     /// holds for it all the same. Remembered for a minute.
     async fn owner(&self, key: &str) -> Result<Option<String>, LookupFailed>;
@@ -93,22 +90,21 @@ pub(crate) trait Standings {
     fn now(&self) -> i64;
 }
 
-/// Why `event`, sent on `session_id`, is refused because of a sanction on its
-/// author (`author`: the signing key, and its owner if that is known) or on
-/// whoever is signed in there.
+/// Why `event` is refused because of a sanction on its author (`author`: the
+/// signing key, and its owner if that is known) or on whoever is `signed_in` on the
+/// connection that brings it.
 ///
 /// Members sign their posts with the key they signed in with, and for those the
 /// owners in memory do. A gift wrap, and an event sent for another key, is taken
 /// from a connection whose key was registered a moment ago too: its owner is
 /// looked up now.
-async fn refusal<S: Standings>(
+pub(crate) async fn refusal<S: Standings>(
     relay: &S,
-    session_id: u64,
     event: &NostrEvent,
+    signed_in: Option<&str>,
     author: &[&str],
 ) -> Option<&'static str> {
     let wrap = !needs_owner_lookup(event.kind);
-    let signed_in = relay.signed_in(session_id);
     let mut connection: Vec<String> = Vec::new();
     let mut standings = Vec::new();
     let mut known = |owner: Result<Option<String>, LookupFailed>| {
@@ -117,18 +113,18 @@ async fn refusal<S: Standings>(
             None
         })
     };
-    if let Some(key) = &signed_in {
+    if let Some(key) = signed_in {
         let mut owner = relay.owner(key).await;
-        if owner == Ok(None) && (wrap || *key != event.pubkey) {
+        if owner == Ok(None) && (wrap || key != event.pubkey) {
             owner = relay.owner_now(key).await;
         }
         connection.extend(known(owner));
-        connection.push(key.clone());
+        connection.push(key.to_string());
     }
     let connection: Vec<&str> = connection.iter().map(String::as_str).collect();
     // The author of a gift wrap is nearly always a one-time key, so its owner is
     // not looked up before this. That of a revoked key is not in `author`.
-    let signed_for = if signed_in.as_ref() == Some(&event.pubkey) {
+    let signed_for = if signed_in == Some(event.pubkey.as_str()) {
         None
     } else if wrap {
         known(relay.owner_now(&event.pubkey).await)
@@ -149,14 +145,14 @@ async fn refusal<S: Standings>(
         return None;
     }
     let author_admin = relay.is_admin(&event.pubkey).await;
-    let connection_admin = match &signed_in {
+    let connection_admin = match signed_in {
         Some(key) => relay.is_admin(key).await,
         None => false,
     };
     // An admin's device key answers for its owner, who has to be there.
     for (is_admin, keys, signer) in [
-        (author_admin, &author, Some(&event.pubkey)),
-        (connection_admin, &connection, signed_in.as_ref()),
+        (author_admin, &author, Some(event.pubkey.as_str())),
+        (connection_admin, &connection, signed_in),
     ] {
         let owner = keys.iter().find(|key| signer.is_some_and(|s| s != **key));
         if let Some(owner) = owner.filter(|_| is_admin) {
@@ -175,10 +171,6 @@ async fn refusal<S: Standings>(
 }
 
 impl Standings for NostrRelayDO {
-    fn signed_in(&self, session_id: u64) -> Option<String> {
-        signed_in_on(&self.sessions.borrow(), session_id)
-    }
-
     async fn owner(&self, key: &str) -> Result<Option<String>, LookupFailed> {
         if !self.device_keys_enabled() {
             return Ok(None);
@@ -210,18 +202,6 @@ impl Standings for NostrRelayDO {
 
     fn now(&self) -> i64 {
         auth::js_now_secs() as i64
-    }
-}
-
-impl NostrRelayDO {
-    /// [`refusal`] of an incoming event.
-    pub(crate) async fn sanction_refusal(
-        &self,
-        session_id: u64,
-        event: &NostrEvent,
-        author: &[&str],
-    ) -> Option<&'static str> {
-        refusal(self, session_id, event, author).await
     }
 }
 

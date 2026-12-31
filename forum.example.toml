@@ -202,8 +202,9 @@ encrypted        = false
 # relay worker's INGRESS_RECIPIENTS binding with
 # `nostr_bbs_config::ingress::ingress_relay_var`.
 #
-# This only lets the relay ACCEPT wraps addressed to the key. It grants no cohort,
-# admin right or zone key; never give such a key the "agent" cohort.
+# This lets the relay ACCEPT wraps addressed to the key, from anyone, and lets the
+# key send private messages to members (ADR-2058). It grants no cohort, admin right
+# or zone key; never give such a key the "agent" cohort.
 #
 #   role:           "primary" (your inbox) | "copy" (a second recipient, e.g. a
 #                   monitoring key) | "agent" (an assistant that replies).

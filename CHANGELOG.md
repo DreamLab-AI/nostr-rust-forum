@@ -9,6 +9,21 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 
 **Changes**
 
+- **A sanction covers what is public in a member's pod**, `nostr-bbs-pod-worker`, `nostr-bbs-rate-limit`,
+  `nostr-bbs-relay-worker`, `nostr-bbs-client-core`. No schema change.
+  - While a member is suspended, silenced, banned or muted, nothing public is added or changed in their pod, by them or by
+    anybody they gave access to it: files that everyone or every signed-in agent may read, files in a zone, and access rules
+    that make something public ([ADR-2059](docs/adr/ADR-2059-a-sanctioned-member-changes-nothing-public-in-a-pod.md)).
+  - Reading, private storage, taking files away and access rules that make nothing public are as before.
+  - A pod made for them leaves the name they chose off the public card.
+  - The answer is `403` with the reason `account_sanctioned` or, to somebody else, `pod_restricted`. When a sanction cannot be
+    looked up it is `503`. The forum tells the member that their account is restricted.
+  - `nostr-bbs-rate-limit` has a new module, `ban_mute`, with the rule on bans and mutes that the relay had to itself.
+
+## [1.0.0-beta.31] — 2026-12-31
+
+**Changes**
+
 - **Another account's stored key is removed from a device only after a question**, `nostr-bbs-client-core` (both clients). No
   relay or schema change.
   - Signing in with an extension, a passkey or a key, creating an account, a sign-in code and the installed app's own key all
@@ -88,16 +103,13 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
   - A `COUNT` of messages that sit in more than eight channels is of what its reader may read, up to 10,000; more are given as
     `approximate`.
   - `GET /api/profile-stats` takes the newest 5,000 posts that the reader may read.
-- **A sanction covers what is public in a member's pod**, `nostr-bbs-pod-worker`, `nostr-bbs-rate-limit`,
-  `nostr-bbs-relay-worker`, `nostr-bbs-client-core`. No schema change.
-  - While a member is suspended, silenced, banned or muted, nothing public is added or changed in their pod, by them or by
-    anybody they gave access to it: files that everyone or every signed-in agent may read, files in a zone, and access rules
-    that make something public ([ADR-2059](docs/adr/ADR-2059-a-sanctioned-member-changes-nothing-public-in-a-pod.md)).
-  - Reading, private storage, taking files away and access rules that make nothing public are as before.
-  - A pod made for them leaves the name they chose off the public card.
-  - The answer is `403` with the reason `account_sanctioned` or, to somebody else, `pod_restricted`. When a sanction cannot be
-    looked up it is `503`. The forum tells the member that their account is restricted.
-  - `nostr-bbs-rate-limit` has a new module, `ban_mute`, with the rule on bans and mutes that the relay had to itself.
+- **Members and the services the operator has configured send private messages to members**, `nostr-bbs-relay-worker`. No
+  schema change ([ADR-2058](docs/adr/ADR-2058-members-and-configured-services-send-private-messages.md)).
+  - Whoever is signed in on the connection has to be a member, a device key of one, an admin or a key of the `[[ingress]]`
+    list, for kinds 4, 13, 14 and 1059. Nothing changes for members.
+  - A gift wrap for `[[ingress]]` recipients only, such as a website's form, is taken from anyone, as before.
+  - With `AUTH_MODE=allowlist`, a connection signs in before it sends a private message to a member.
+  - The signed-in key is read once for each event.
 - **A refusal, a count and a section's figures are not built from what their reader may not read**, `nostr-bbs-relay-worker`. No
   schema change. Who may read, write and delete what is unchanged, except that nobody writes about a report.
   - A member's refused deletion has one answer, whatever it names: `restricted: members delete only their own events that this
