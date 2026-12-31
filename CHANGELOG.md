@@ -7,6 +7,8 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 
 ## [Unreleased]
 
+## [1.0.0-beta.31] — 2026-12-31
+
 **Changes**
 
 - **Another account's stored key is removed from a device only after a question**, `nostr-bbs-client-core` (both clients). No
@@ -96,6 +98,22 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
   - A `COUNT` of messages that sit in more than eight channels is of what its reader may read, up to 10,000; more are given as
     `approximate`.
   - `GET /api/profile-stats` takes the newest 5,000 posts that the reader may read.
+- **Members and the services the operator has configured send private messages to members**, `nostr-bbs-relay-worker`. No
+  schema change ([ADR-2058](docs/adr/ADR-2058-members-and-configured-services-send-private-messages.md)).
+  - Whoever is signed in on the connection has to be a member, a device key of one, an admin or a key of the `[[ingress]]`
+    list, for kinds 4, 13, 14 and 1059. Nothing changes for members.
+  - A gift wrap for `[[ingress]]` recipients only, such as a website's form, is taken from anyone, as before.
+  - With `AUTH_MODE=allowlist`, a connection signs in before it sends a private message to a member.
+  - The signed-in key is read once for each event.
+- **A refusal, a count and a section's figures are not built from what their reader may not read**, `nostr-bbs-relay-worker`. No
+  schema change. Who may read, write and delete what is unchanged, except that nobody writes about a report.
+  - A member's refused deletion has one answer, whatever it names: `restricted: members delete only their own events that this
+    relay holds; ask a moderator for others`. It replaces three texts; a client that matched one of them needs the new one.
+  - A reaction, comment or report that names a report is refused as one that names an unknown event, for everyone. A
+    reaction or comment stored before is read by its writer only. The admins still read every report.
+  - A `COUNT` of a channel's or a topic's messages looks at whether the channel is open to its reader before it counts.
+  - The limits of `SECTION-STATS` count only messages of the section. Reactions no longer turn a topic's figures into
+    unknown ([ADR-2038](docs/adr/ADR-2038-one-request-returns-a-section-s-topic-stats.md)).
 
 ## [1.0.0-beta.30] — 2026-12-30
 

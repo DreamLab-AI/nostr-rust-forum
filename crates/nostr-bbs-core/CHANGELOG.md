@@ -6,6 +6,8 @@ All notable changes to `nostr-bbs-core` are recorded here. Format follows
 
 ## [Unreleased]
 
+## [1.0.0-beta.31] — 2026-12-31
+
 - **A new card version carries over the tags of the one it replaces.** `KanbanCard` and `CardInput` have a new field `tags`
   (breaking for a struct written out in full), and the new `KanbanCard::to_input` starts a version from the one before.
   Tags a field speaks for are written once, from the field, and keep their extra values when they still say the same. All

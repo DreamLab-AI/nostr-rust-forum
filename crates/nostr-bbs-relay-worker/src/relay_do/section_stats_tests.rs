@@ -815,6 +815,126 @@ fn counting_stops_at_the_budget() {
     assert!(next.topics.iter().all(|t| t.replies == Some(200)));
 }
 
+/// What is no message of the section changes nothing in its answer, though a topic
+/// is one message short of a cap. One more message of the section does.
+#[test]
+fn what_is_no_message_of_the_section_uses_up_no_cap() {
+    let (r, other) = (hex(1), hex(9_999));
+    let topic = |edits: u64, replies: u64| {
+        let mut events = vec![root(&r, C, &hex(7), 100)];
+        for n in 0..replies {
+            events.push(reply(&hex(10 + n), C, &r, &hex(8), 110 + n));
+        }
+        for n in 0..edits {
+            events.push(edit(&hex(2_000 + n), C, &r, &hex(10), &hex(8), 1_000 + n));
+        }
+        events
+    };
+    let elsewhere = tag(&["e", D, "", "root"]);
+    let long = tag(&["x", &"y".repeat(TAGS_READ_MAX)]);
+    // Too many bytes, but not too many characters.
+    let wide = tag(&["x", &"\u{e9}".repeat(TAGS_READ_MAX / 2)]);
+    let others = [
+        (1984, vec![tag(&["e", &r])]),
+        (4, vec![tag(&["e", &r]), tag(&["p", &hex(7)])]),
+        (42, vec![elsewhere.clone(), tag(&["e", &r])]),
+        (42, vec![elsewhere.clone(), tag(&["e", C]), tag(&["e", &r])]),
+        (42, vec![elsewhere.clone(), tag(&["e", &r, "", "reply"])]),
+        (7, vec![tag(&["e", &r])]),
+        (7, vec![tag(&["e", &r]), tag(&["e", &other])]),
+        (1111, vec![tag(&["E", &other]), tag(&["e", &r])]),
+        (1111, vec![tag(&["a", "30301:x:y"]), tag(&["e", &r])]),
+        (1, vec![tag(&["e", &r])]),
+        (1984, vec![tag(&["e", C, "", "root"]), tag(&["e", &r])]),
+        (1984, vec![tag(&["e", C]), tag(&["e", &r])]),
+        (42, vec![elsewhere.clone(), tag(&["e", &r]), long.clone()]),
+    ];
+    // Messages that count: the channel's own, and what names it without saying
+    // first, in tags of the usual length, that it is filed elsewhere.
+    let counting = [
+        (42, vec![tag(&["e", C, "", "root"]), tag(&["e", &r])]),
+        (42, vec![tag(&["e", &r]), tag(&["e", C, "", "root"])]),
+        (42, vec![tag(&["e", C]), tag(&["e", &r])]),
+        (
+            42,
+            vec![tag(&["e", C, "", "root"]), tag(&["e", &r]), long.clone()],
+        ),
+        (
+            42,
+            vec![elsewhere.clone(), tag(&["e", C]), tag(&["e", &r]), long],
+        ),
+        (42, vec![elsewhere, tag(&["e", C]), tag(&["e", &r]), wide]),
+    ];
+    let walk = ACTIVITY_WALK_ROWS as u64 - 1;
+    for (edits, replies) in [(walk, 1), (COUNT_VISIT_CAP - 21, 20)] {
+        let answers = |more: Option<&(u64, Vec<Vec<String>>)>| {
+            let mut events = topic(edits, replies);
+            if let Some((kind, tags)) = more {
+                events.push(ev(&hex(50_000), &hex(6), 9_000, *kind, tags.clone()));
+            }
+            // Counted as it is asked, and by the count kept when first listed.
+            let live = db();
+            store(&live, &events);
+            let kept = db();
+            store(&kept, &events);
+            [
+                answer(&live, C),
+                stored_at(&kept, C, NOW).unwrap(),
+                stored_at(&kept, C, NOW).unwrap(),
+            ]
+            .map(|a| {
+                let t = &a.topics[0];
+                (t.last_at, t.last_pubkey.clone(), t.replies)
+            })
+        };
+        let before = answers(None);
+        for one in &before {
+            assert_eq!(one.2, Some(replies), "{edits} edits");
+            assert_eq!(one.0.is_some(), edits == walk);
+        }
+        for more in &others {
+            assert_eq!(answers(Some(more)), before, "{edits}: {more:?}");
+        }
+        for more in &counting {
+            assert_ne!(answers(Some(more)), before, "{edits}, at the cap: {more:?}");
+        }
+    }
+}
+
+/// So many events about one topic that a walk may not read them all: its figures
+/// are unknown, not wrong, by either way of counting, and the work stops growing.
+#[test]
+fn a_walk_stops_after_so_many_rows_whoever_may_read_them() {
+    let r = hex(1);
+    let found = |reports: u64, newer: bool| {
+        let c = db();
+        let mut events = vec![
+            root(&r, C, &hex(7), 100),
+            reply(&hex(2), C, &r, &hex(8), if newer { 90_000 } else { 110 }),
+        ];
+        for n in 0..reports {
+            let tags = vec![tag(&["e", &r])];
+            events.push(ev(&hex(100 + n), &hex(6), 200 + n, 1984, tags));
+        }
+        store(&c, &events);
+        let s = Sqlite::new(&c);
+        let live = run(&s, C, true).topics[0].clone();
+        let again = stored_at(&c, C, NOW).unwrap().topics[0].clone();
+        assert_eq!((live.last_at, live.replies), (again.last_at, again.replies));
+        (live.last_at, live.replies, s.steps("stats"))
+    };
+    let most = WALK_ROWS_MAX as u64;
+    let (at, replies, _) = found(most - 2, false);
+    assert_eq!((at, replies), (Some(110), Some(1)), "all of them read");
+    let (at, replies, steps) = found(most, false);
+    assert_eq!((at, replies), (None, None), "not all of them read");
+    let (at, replies, more) = found(3 * most, false);
+    assert_eq!((at, replies), (None, None));
+    assert!(more * 10 < steps * 11, "steps {steps} -> {more}");
+    let (at, replies, _) = found(most, true);
+    assert_eq!((at, replies), (Some(90_000), None), "the newest is found");
+}
+
 #[test]
 fn a_walk_that_runs_out_reports_unknown_activity_not_a_wrong_one() {
     let c = db();
@@ -824,13 +944,7 @@ fn a_walk_that_runs_out_reports_unknown_activity_not_a_wrong_one() {
         reply(&hex(2), C, &r, &hex(8), 110),
     ];
     for n in 0..ACTIVITY_WALK_ROWS as u64 {
-        events.push(ev(
-            &hex(100 + n),
-            &hex(6),
-            200 + n,
-            7,
-            vec![tag(&["e", &r])],
-        ));
+        events.push(edit(&hex(100 + n), C, &r, &hex(2), &hex(8), 200 + n));
     }
     store(&c, &events);
     let t = answer(&c, C).topics[0].clone();
@@ -910,7 +1024,7 @@ fn stats_cost_stops_growing_with_topic_size() {
 /// Aliases of the base tables in the statements: a `SCAN` of any of them is
 /// a full table scan. (`SCAN x` reads the bounded walk subquery, `SCAN jv`
 /// / `jt` / `js` the JSON table-valued functions.)
-const TABLE_ALIASES: [&str; 8] = ["events", "event_tags", "ev", "r", "t", "c", "w", "s"];
+const TABLE_ALIASES: [&str; 9] = ["events", "event_tags", "ev", "r", "t", "c", "w", "s", "o"];
 
 #[test]
 fn no_statement_scans_events_or_the_channel() {

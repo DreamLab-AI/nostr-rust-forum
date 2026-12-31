@@ -68,6 +68,9 @@ fn print_the_keys() {
         ("MEMBER_PK", "RELAY_MEMBER_SK"),
         ("WRITER_PK", "RELAY_WRITER_SK"),
         ("READER_PK", "RELAY_READER_SK"),
+        ("SERVICE_PK", "RELAY_SERVICE_SK"),
+        ("DEVICE_PK", "RELAY_DEVICE_SK"),
+        ("CONFIGURED_PK", "RELAY_CONFIGURED_SK"),
     ] {
         println!("{name}={}", Identity::from_env(var).unwrap().pubkey());
     }
@@ -1533,6 +1536,118 @@ fn every_form_of_reference_is_judged_by_where_it_leads() {
     });
 }
 
+/// Members, and the services the operator has configured, send private messages
+/// to members. Anyone writes to a configured service, and to nobody else with it.
+/// Whoever has just joined is a member on the connection they have.
+#[test]
+#[ignore = "needs a local relay: scripts/tests/relay-handlers-local-relay.sh"]
+fn members_and_configured_services_send_private_messages() {
+    const MEMBERS_ONLY: &str = "restricted: only members can send private messages to members";
+    let url = local_relay();
+    let [admin, writer, reader, service, newcomer, one_time, device, configured] = [
+        "ADMIN",
+        "WRITER",
+        "READER",
+        "SERVICE",
+        "NEWCOMER",
+        "ONE_TIME",
+        "DEVICE",
+        "CONFIGURED",
+    ]
+    .map(|who| Identity::from_env(&format!("RELAY_{who}_SK")).unwrap());
+    let sent = std::cell::Cell::new(0);
+    let wrap = |to: &[&Identity]| {
+        sent.set(sent.get() + 1);
+        let named: Vec<[&str; 2]> = to.iter().map(|who| ["p", who.pubkey()]).collect();
+        let named: Vec<&[&str]> = named.iter().map(|tag| tag.as_slice()).collect();
+        let text = format!("message {}", sent.get());
+        signed(&one_time, 1059, now_secs(), &named, &text)
+    };
+    let join = || {
+        let group: &[&[&str]] = &[&["h", "a-section"]];
+        signed(&newcomer, 9021, now_secs(), group, "Please let me in")
+    };
+    on_one_thread(async {
+        let mut a = RelaySession::connect(&url, &admin).await.unwrap();
+        let mut w = RelaySession::connect(&url, &writer).await.unwrap();
+        let mut r = RelaySession::connect(&url, &reader).await.unwrap();
+        let mut s = RelaySession::connect(&url, &service).await.unwrap();
+        let mut n = RelaySession::connect(&url, &newcomer).await.unwrap();
+        let mut nobody = RelaySession::open(&url).await.unwrap();
+
+        // Members to each other, to an admin and to themselves, and an admin.
+        for to in [&reader, &admin, &writer] {
+            accepted(&w.publish(&wrap(&[to]), &writer).await.unwrap());
+        }
+        accepted(&a.publish(&wrap(&[&reader]), &admin).await.unwrap());
+
+        // Somebody who has signed in and is no member.
+        for to in [&[&reader][..], &[&admin], &[&service, &reader]] {
+            let message = wrap(to);
+            let answer = n.publish(&message, &newcomer).await.unwrap();
+            assert_eq!(answer.message, MEMBERS_ONLY);
+            let kept = r.query(json!({"ids": [message.id]})).await.unwrap();
+            assert!(kept.is_empty(), "stored");
+        }
+        for kind in [4, 13, 14] {
+            let to: &[&[&str]] = &[&["p", reader.pubkey()]];
+            let message = signed(&writer, kind, now_secs(), to, "secret");
+            let answer = n.publish(&message, &newcomer).await.unwrap();
+            assert_eq!(answer.message, MEMBERS_ONLY, "{kind}");
+            accepted(&w.publish(&message, &writer).await.unwrap());
+        }
+        accepted(&n.publish(&wrap(&[&service]), &newcomer).await.unwrap());
+        let message = wrap(&[&reader]);
+        let answer = nobody.publish(&message, &one_time).await.unwrap();
+        refused(&answer, "auth-required");
+        let answer = n.publish(&join(), &newcomer).await.unwrap();
+        assert_eq!(answer.message, "restricted: pubkey not in allowlist");
+
+        // A configured service, which is no member either.
+        let message = wrap(&[&reader]);
+        accepted(&s.publish(&message, &service).await.unwrap());
+        let read = r.query(json!({"ids": [message.id]})).await.unwrap();
+        assert_eq!(read.len(), 1);
+        // One of an older kind that a member signed, too.
+        let to: &[&[&str]] = &[&["p", reader.pubkey()]];
+        let message = signed(&writer, 4, now_secs(), to, "by way of the service");
+        accepted(&s.publish(&message, &service).await.unwrap());
+
+        // A member's device key, and an admin of the configuration with no member row.
+        for who in [&device, &configured] {
+            let mut session = RelaySession::connect(&url, who).await.unwrap();
+            accepted(&session.publish(&wrap(&[&reader]), who).await.unwrap());
+        }
+
+        // Joining makes them a member of no section: they may ask for one, and write.
+        let http = Http::new().unwrap();
+        let add = url.replacen("ws://", "http://", 1) + "/api/whitelist/add";
+        let who = json!({ "pubkey": newcomer.pubkey(), "cohorts": ["members"] });
+        let answer = http.post_signed(&admin, &add, &who).await.unwrap();
+        assert_eq!(answer.status, 200, "{}", answer.body);
+        accepted(&n.publish(&join(), &newcomer).await.unwrap());
+        for to in [&admin, &reader] {
+            accepted(&n.publish(&wrap(&[to]), &newcomer).await.unwrap());
+        }
+
+        // A sanction holds for a configured service as for anybody.
+        let t: &[&[&str]] = &[&["d", "s"], &["p", service.pubkey()], &["reason", "test"]];
+        let ban = signed(&admin, 30910, now_secs(), t, "test");
+        accepted(&a.publish(&ban, &admin).await.unwrap());
+        // Remembered for up to a minute that there was none.
+        let start = std::time::Instant::now();
+        loop {
+            let answer = s.publish(&wrap(&[&reader]), &service).await.unwrap();
+            if !answer.accepted {
+                assert_eq!(answer.message, BANNED_OR_MUTED_REFUSAL);
+                break;
+            }
+            assert!(start.elapsed().as_secs() < 70, "still accepted");
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        }
+    });
+}
+
 /// Only its sender and recipients write or read about a private message, and
 /// whoever may read a moderation event about that. A recipient's report reaches
 /// the admins. Once the message is deleted, what was said of it is its author's.
@@ -1616,6 +1731,134 @@ fn what_someone_cannot_read_they_cannot_write_about() {
                     }
                 }
             }
+        }
+    });
+}
+
+/// The relay's answer to `who` deleting `targets`.
+async fn deletes(session: &mut RelaySession, who: &Identity, targets: &[&str]) -> Ok_ {
+    let tags: Vec<[&str; 2]> = targets.iter().map(|id| ["e", *id]).collect();
+    let tags: Vec<&[&str]> = tags.iter().map(|t| &t[..]).collect();
+    let deletion = signed(who, 5, now_secs(), &tags, "");
+    session.publish(&deletion, who).await.unwrap()
+}
+
+/// Whoever deletes what is not theirs, or writes about a report, is told the same
+/// as of an id that nothing has. What is theirs they delete, twice if they like.
+#[test]
+#[ignore = "needs a local relay: scripts/tests/relay-handlers-local-relay.sh"]
+fn a_refusal_is_the_same_for_what_is_there_and_what_is_not() {
+    let url = local_relay();
+    let people = ["ADMIN", "WRITER", "READER", "MEMBER"]
+        .map(|who| Identity::from_env(&format!("RELAY_{who}_SK")).unwrap());
+    let one_time = Identity::from_env("RELAY_ONE_TIME_SK").unwrap();
+    let [_, writer, reader, member] = &people;
+    let (post, gone) = ("1d".repeat(32), "0e".repeat(32));
+    on_one_thread(async {
+        let mut sessions = Vec::new();
+        for who in &people {
+            sessions.push(RelaySession::connect(&url, who).await.unwrap());
+        }
+        let to: &[&str] = &["p", reader.pubkey()];
+        let report = signed(writer, 1984, now_secs(), &[&["e", &post], to], "spam");
+        let letter = signed(writer, 4, now_secs(), &[to], "secret");
+        let open = signed(writer, 1, now_secs(), &[], "open");
+        for event in [&report, &letter, &open] {
+            accepted(&sessions[1].publish(event, writer).await.unwrap());
+        }
+        let wrap = signed(&one_time, 1059, now_secs(), &[to], "secret");
+        accepted(&sessions[1].publish(&wrap, &one_time).await.unwrap());
+
+        let unknown = deletes(&mut sessions[3], member, &[&gone]).await;
+        refused(&unknown, "restricted: ");
+        let (hidden, original) = (
+            std::env::var("RELAY_SEALED_ENVELOPE").unwrap(),
+            sealed_original(),
+        );
+        let upper = report.id.to_uppercase();
+        for (what, id) in [
+            ("a report", &report.id),
+            ("a report in capitals", &upper),
+            ("a private message", &letter.id),
+            ("a gift wrap", &wrap.id),
+            ("a post of a hidden zone", &hidden),
+            ("an encrypted post's original", &original),
+            ("an open post", &open.id),
+        ] {
+            for targets in [&[id.as_str()][..], &[id, &gone], &[&gone, id]] {
+                let answer = deletes(&mut sessions[3], member, targets).await;
+                assert!(!answer.accepted, "{what}");
+                assert_eq!(answer.message, unknown.message, "{what}");
+            }
+        }
+        let own = signed(member, 1, now_secs(), &[], "mine");
+        accepted(&sessions[3].publish(&own, member).await.unwrap());
+        let mixed = deletes(&mut sessions[3], member, &[&own.id, &report.id]).await;
+        assert_eq!(mixed.message, unknown.message, "beside one's own");
+        accepted(&deletes(&mut sessions[3], member, &[&own.id]).await);
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        accepted(&deletes(&mut sessions[3], member, &[&own.id]).await);
+        for (reader, event) in [(1, &report), (2, &letter), (2, &wrap), (3, &open)] {
+            let asked = json!({ "ids": [event.id] });
+            let left = sessions[reader].query(asked).await.unwrap().len();
+            assert_eq!(left, 1, "kind {} is still there", event.kind);
+        }
+
+        for (session, who) in sessions.iter_mut().zip(&people) {
+            for kind in [7, 1111, 1984] {
+                accepted(
+                    &session
+                        .publish(&about(who, kind, &[&post]), who)
+                        .await
+                        .unwrap(),
+                );
+                let unknown = about(who, kind, &[&gone]);
+                let unknown = session.publish(&unknown, who).await.unwrap();
+                refused(&unknown, "referenced event unknown");
+                for targets in [&[report.id.as_str()][..], &[&post, &report.id]] {
+                    let said = about(who, kind, targets);
+                    let answer = session.publish(&said, who).await.unwrap();
+                    assert!(!answer.accepted, "kind {kind} on a report");
+                    assert_eq!(answer.message, unknown.message, "kind {kind}");
+                }
+            }
+        }
+    });
+}
+
+/// The script stored 50,000 posts in the channel `c` of a zone that the member is
+/// not in, all in one topic: too many to count in one go. The member's count, of the
+/// channel or of the topic, is of the one readable post that names it, as it is for
+/// an id that is not there.
+#[test]
+#[ignore = "needs a local relay: scripts/tests/relay-handlers-local-relay.sh"]
+fn a_count_of_a_closed_channel_is_that_of_no_channel() {
+    let url = local_relay();
+    let [reader, member] =
+        ["READER", "MEMBER"].map(|who| Identity::from_env(&format!("RELAY_{who}_SK")).unwrap());
+    let (closed, gone, open) = ("c".repeat(64), "0e".repeat(32), "0".repeat(64));
+    let topic = "0f".repeat(32);
+    on_one_thread(async {
+        let mut asking = RelaySession::connect(&url, &member).await.unwrap();
+        for named in [&topic, &closed, &gone] {
+            let tags: &[&[&str]] = &[&["e", &open, "", "root"], &["e", named, "", "mention"]];
+            let post = signed(&member, 42, now_secs(), tags, "names another channel");
+            accepted(&asking.publish(&post, &member).await.unwrap());
+            let count = counted(&mut asking, &json!({ "kinds": [42], "#e": [named] })).await;
+            assert_eq!(count, json!(1), "{named}");
+        }
+        // The reader is in the zone, and gets the count of all, taken in steps.
+        let mut asking = RelaySession::connect(&url, &reader).await.unwrap();
+        for named in [&closed, &topic] {
+            let count = json!(["COUNT", named, { "kinds": [42], "#e": [named] }]);
+            asking.send(count).await.unwrap();
+            let first = loop {
+                let frame = asking.recv().await.unwrap().unwrap();
+                if frame[1] == *named.as_str() {
+                    break frame;
+                }
+            };
+            assert_eq!(first[0], "CLOSED", "more than one go: {first:?}");
         }
     });
 }
