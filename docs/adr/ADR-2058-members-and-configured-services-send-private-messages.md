@@ -14,7 +14,7 @@ review_trigger: messages from outsiders are wanted (ADR-2027), the relay gains a
 repo: nostr-rust-forum
 domain: IDENTITY-keys-and-trust.md
 evidence_class: source+test
-acceptance_boundary: Unit tests show who is let through and what is refused with the relay's own member lookup, and the local relay script shows it on a local relay in the nip42 sign-in mode. The allowlist mode and device keys are covered by unit tests only. It does not establish that a deployed relay runs this.
+acceptance_boundary: Unit tests show who is let through and what is refused with the relay's own member lookup, and the local relay script shows it on a local relay in the nip42 sign-in mode. The allowlist mode is covered by unit tests only. It does not establish that a deployed relay runs this.
 ---
 
 # ADR-2058 — Members and the services the operator has configured send private messages to members
@@ -53,15 +53,15 @@ for configured recipients only. Once signed in, the same rule holds as in `nip42
   message and is as before.
 - A person who uses another Nostr client and is no member cannot write to a member here. ADR-2027's requests from outsiders,
   which are off, would need an exception to this rule.
-- Which keys are configured is the operator's choice. One that is a person's own inbox can be written to by anyone, and one
-  that is a service may write to every member.
+- An `[[ingress]]` key receives private messages from anyone and may send them to every member. List only keys meant for that.
 - A relay that federates would need a rule for its peers' connections. None connects today (`MESH_MODE`).
-- A private message costs one more indexed lookup, and one more for a device key.
+- A private message costs a member one more indexed lookup, and a device key three.
 
 ## Verification
 
 - `cargo test -p nostr-bbs-relay-worker --lib private_senders`: each kind from a member, a lapsed member, an admin of the
   configuration, a device key, a revoked one, one whose owner has left, a configured service and a stranger; a wrap for
   configured recipients, alone and beside a member; lookups that fail; every other kind.
-- `scripts/tests/relay-handlers-local-relay.sh` (`members_and_configured_services_send_private_messages`): the same on a local
-  relay, with somebody who joins meanwhile and a service that is banned.
+- `scripts/tests/relay-handlers-local-relay.sh` (`members_and_configured_services_send_private_messages`): on a local relay, a
+  member, a member's device key, an admin of the configuration with no member row, a service, somebody who joins meanwhile
+  and a service that is banned.

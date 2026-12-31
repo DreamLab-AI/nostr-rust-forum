@@ -69,6 +69,8 @@ fn print_the_keys() {
         ("WRITER_PK", "RELAY_WRITER_SK"),
         ("READER_PK", "RELAY_READER_SK"),
         ("SERVICE_PK", "RELAY_SERVICE_SK"),
+        ("DEVICE_PK", "RELAY_DEVICE_SK"),
+        ("CONFIGURED_PK", "RELAY_CONFIGURED_SK"),
     ] {
         println!("{name}={}", Identity::from_env(var).unwrap().pubkey());
     }
@@ -1542,8 +1544,15 @@ fn every_form_of_reference_is_judged_by_where_it_leads() {
 fn members_and_configured_services_send_private_messages() {
     const MEMBERS_ONLY: &str = "restricted: only members can send private messages to members";
     let url = local_relay();
-    let [admin, writer, reader, service, newcomer, one_time] = [
-        "ADMIN", "WRITER", "READER", "SERVICE", "NEWCOMER", "ONE_TIME",
+    let [admin, writer, reader, service, newcomer, one_time, device, configured] = [
+        "ADMIN",
+        "WRITER",
+        "READER",
+        "SERVICE",
+        "NEWCOMER",
+        "ONE_TIME",
+        "DEVICE",
+        "CONFIGURED",
     ]
     .map(|who| Identity::from_env(&format!("RELAY_{who}_SK")).unwrap());
     let sent = std::cell::Cell::new(0);
@@ -1599,6 +1608,16 @@ fn members_and_configured_services_send_private_messages() {
         accepted(&s.publish(&message, &service).await.unwrap());
         let read = r.query(json!({"ids": [message.id]})).await.unwrap();
         assert_eq!(read.len(), 1);
+        // One of an older kind that a member signed, too.
+        let to: &[&[&str]] = &[&["p", reader.pubkey()]];
+        let message = signed(&writer, 4, now_secs(), to, "by way of the service");
+        accepted(&s.publish(&message, &service).await.unwrap());
+
+        // A member's device key, and an admin of the configuration with no member row.
+        for who in [&device, &configured] {
+            let mut session = RelaySession::connect(&url, who).await.unwrap();
+            accepted(&session.publish(&wrap(&[&reader]), who).await.unwrap());
+        }
 
         // Joining makes them a member of no section: they may ask for one, and write.
         let http = Http::new().unwrap();

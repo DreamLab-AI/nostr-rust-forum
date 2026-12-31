@@ -77,7 +77,10 @@ RELAY_ONE_TIME_SK="$(openssl rand -hex 32)"
 # A configured recipient, and somebody who joins during a test.
 RELAY_SERVICE_SK="$(openssl rand -hex 32)"
 RELAY_NEWCOMER_SK="$(openssl rand -hex 32)"
-export RELAY_SERVICE_SK RELAY_NEWCOMER_SK
+# A device key of the writer's, and an admin of the configuration who has no member row.
+RELAY_DEVICE_SK="$(openssl rand -hex 32)"
+RELAY_CONFIGURED_SK="$(openssl rand -hex 32)"
+export RELAY_SERVICE_SK RELAY_NEWCOMER_SK RELAY_DEVICE_SK RELAY_CONFIGURED_SK
 export RELAY_ADMIN_SK RELAY_MEMBER_SK RELAY_WRITER_SK RELAY_READER_SK RELAY_ONE_TIME_SK RELAY_HANDLERS_LOCAL="$url"
 keys="$(run_test print_the_keys)"
 admin_pk="$(printf '%s\n' "$keys" | sed -n 's/^.*ADMIN_PK=//p')"
@@ -85,7 +88,10 @@ member_pk="$(printf '%s\n' "$keys" | sed -n 's/^.*MEMBER_PK=//p')"
 writer_pk="$(printf '%s\n' "$keys" | sed -n 's/^.*WRITER_PK=//p')"
 reader_pk="$(printf '%s\n' "$keys" | sed -n 's/^.*READER_PK=//p')"
 service_pk="$(printf '%s\n' "$keys" | sed -n 's/^.*SERVICE_PK=//p')"
+device_pk="$(printf '%s\n' "$keys" | sed -n 's/^.*DEVICE_PK=//p')"
+configured_pk="$(printf '%s\n' "$keys" | sed -n 's/^.*CONFIGURED_PK=//p')"
 [ ${#service_pk} -eq 64 ] || { log "no service pubkey: $keys"; exit 1; }
+[ ${#device_pk} -eq 64 ] && [ ${#configured_pk} -eq 64 ] || { log "no device or admin pubkey: $keys"; exit 1; }
 [ ${#writer_pk} -eq 64 ] && [ ${#reader_pk} -eq 64 ] || { log "no writer or reader pubkey: $keys"; exit 1; }
 [ ${#member_pk} -eq 64 ] && [ ${#admin_pk} -eq 64 ] || { log "no pubkeys: $keys"; exit 1; }
 
@@ -121,13 +127,15 @@ start_worker() {
     sleep 1
   done
 }
-start_worker enforce
+start_worker enforce --var "DEVICE_KEYS_ENABLED:true" --var "ADMIN_PUBKEYS:$configured_pk"
 
 now="$(date +%s)"
 d1 nostr-bbs-relay "INSERT INTO whitelist (pubkey, added_at, is_admin, cohorts) VALUES ('$admin_pk', $now, 1, '[]'), \
   ('$member_pk', $now, 0, '[\"b\"]'), ('$writer_pk', $now, 0, '[\"a\",\"business\"]'), \
   ('$reader_pk', $now, 0, '[\"a\"]'); \
-  INSERT INTO agent_registry (pubkey, name, registered_by, registered_at) VALUES ('$member_pk', 'test', '$admin_pk', $now);"
+  INSERT INTO agent_registry (pubkey, name, registered_by, registered_at) VALUES ('$member_pk', 'test', '$admin_pk', $now); \
+  CREATE TABLE IF NOT EXISTS device_keys (device_pubkey TEXT PRIMARY KEY, owner_pubkey TEXT NOT NULL, revoked INTEGER NOT NULL DEFAULT 0); \
+  INSERT INTO device_keys (device_pubkey, owner_pubkey) VALUES ('$device_pk', '$writer_pk');"
 
 # Boards from before the rule on empty zones: the relay would refuse them now.
 old_board() { # <id digit> <pubkey> <d>
@@ -139,6 +147,10 @@ d1 nostr-bbs-relay "INSERT INTO events (id, pubkey, created_at, kind, tags, cont
 
 log "running the test"
 run_test members_and_configured_services_send_private_messages
+# From here on the relay has one admin, who may lift their own suspension.
+kill "$wrangler_pid"
+wait "$wrangler_pid" 2>/dev/null || true
+start_worker enforce
 run_test the_handlers_ask_the_rules
 # PUSH_ENABLED was read, and read as on: the worker made the table.
 d1 nostr-bbs-relay "SELECT COUNT(*) FROM push_subscriptions;"
