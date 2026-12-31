@@ -164,6 +164,7 @@ gate_log_names_nothing
 RELAY_SEALED_ORIGINAL="$(openssl rand -hex 32)"
 export RELAY_SEALED_ORIGINAL
 envelope="$(openssl rand -hex 32)"
+export RELAY_SEALED_ENVELOPE="$envelope"
 late="$(openssl rand -hex 32)"
 stored_post() { # <id> <tags>
   printf "INSERT INTO events (id, pubkey, created_at, kind, tags, content, sig) VALUES ('%s', '%s', %s, 42, '%s', 'x', '%s');" \
@@ -202,6 +203,7 @@ d1 nostr-bbs-relay "SELECT 'refused' || '=' || COUNT(*) AS found FROM events WHE
 grep -qF 'refused=0' "$state/d1.log" || { log "a refused event is stored"; exit 1; }
 run_test every_form_of_reference_is_judged_by_where_it_leads
 run_test what_someone_cannot_read_they_cannot_write_about
+run_test a_refusal_is_the_same_for_what_is_there_and_what_is_not
 # A channel of a zone that the writer and the reader are in, and nine of no zone.
 d1 nostr-bbs-relay "INSERT INTO events (id, pubkey, created_at, kind, tags, content, sig) VALUES \
   ('$(printf 'd%.0s' $(seq 1 64))', '$admin_pk', $((now - 9000)), 40, '[]', '{\"name\":\"d\"}', '$(printf '0%.0s' $(seq 1 128))'); \
@@ -237,6 +239,9 @@ d1 nostr-bbs-relay "INSERT INTO recipient_keys (key, owner_pubkey, role, created
   $(card_posts ca 1000 b 3) $(card_posts cb 2000 d 5001)"
 run_test a_message_to_an_inbox_key_is_found_by_its_owner
 run_test a_card_counts_the_posts_its_viewer_may_read
+# More posts in the encrypted zone than one count takes in.
+d1 nostr-bbs-relay "$(card_posts cc 20000 c 50000)"
+run_test a_count_of_a_closed_channel_is_that_of_no_channel
 d1 nostr-bbs-relay "ALTER TABLE whitelist RENAME COLUMN is_admin TO was_admin;"
 run_test what_takes_an_admin_can_be_tried_again_while_nobody_knows_who_is_one
 d1 nostr-bbs-relay "ALTER TABLE whitelist RENAME COLUMN was_admin TO is_admin;"
