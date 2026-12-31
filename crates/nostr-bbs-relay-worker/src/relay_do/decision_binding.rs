@@ -408,6 +408,7 @@ mod tests {
             pending_move: None,
             deleted: false,
             created_at: 1,
+            tags: Vec::new(),
         };
         let genuine = block_on(nostr_bbs_core::create_card_approval_request_signer(
             &prf_signer(MEMBER),
@@ -605,6 +606,7 @@ mod tests {
             pending_move: None,
             deleted: false,
             created_at: 1,
+            tags: Vec::new(),
         };
         let genuine = block_on(nostr_bbs_core::create_card_approval_request_signer(
             &prf_signer(MEMBER),

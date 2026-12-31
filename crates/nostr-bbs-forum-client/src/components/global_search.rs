@@ -17,8 +17,8 @@
 use crate::components::copy_key::KeyGlyph;
 use crate::relay::{Filter, RelayConnection};
 use crate::utils::sealed_search::{preparing_notice, readiness, IndexState, Readiness};
+use crate::utils::web_storage::Area;
 use gloo::events::EventListener;
-use gloo::storage::{LocalStorage, Storage};
 use leptos::prelude::*;
 use leptos_router::hooks::use_navigate;
 use leptos_router::NavigateOptions;
@@ -66,6 +66,12 @@ use wasm_bindgen_futures::JsFuture;
 /// invisible until someone changed this number and nothing moved.
 const SEMANTIC_K: u32 = 10;
 const RECENT_KEY: &str = "nostrbbs_recent_searches";
+
+/// Where `owner`'s recent searches are stored. The bare [`RECENT_KEY`] held
+/// everybody's; [`load_recents`] drops it.
+fn recent_key(owner: Option<&str>) -> String {
+    format!("{RECENT_KEY}:v2:{}", owner.unwrap_or("anon"))
+}
 const MAX_RECENT: usize = 5;
 
 /// Storage slot for the pending debounce `setTimeout` `Closure`, wrapped in
@@ -486,7 +492,9 @@ pub(crate) fn GlobalSearch() -> impl IntoView {
     let sel = RwSignal::new(0usize);
     let search_gen = StoredValue::new(0u64);
     let input_ref = NodeRef::<leptos::html::Input>::new();
-    let recents = RwSignal::new(load_recents());
+    let me = crate::auth::use_auth().pubkey();
+    let recents = RwSignal::new(Vec::new());
+    Effect::new(move |_| recents.set(load_recents(me.get().as_deref())));
 
     // Semantic search toggle
     let semantic_mode = RwSignal::new(false);
@@ -806,8 +814,9 @@ pub(crate) fn GlobalSearch() -> impl IntoView {
     let nav_result = move |idx: usize| {
         let r = results.get_untracked();
         if let Some(hit) = r.get(idx) {
-            save_recent(&query.get_untracked());
-            recents.set(load_recents());
+            let me = me.get_untracked();
+            save_recent(me.as_deref(), &query.get_untracked());
+            recents.set(load_recents(me.as_deref()));
             let path = hit.path();
             is_open.set(false);
             navigate.with_value(|nav| nav(&path, NavigateOptions::default()));
@@ -1033,19 +1042,20 @@ fn search_text(typed: &str) -> String {
     crate::utils::sealed_attachment::name_sealed_links(typed)
 }
 
-fn load_recents() -> Vec<Recent> {
-    LocalStorage::get::<String>(RECENT_KEY)
-        .ok()
+fn load_recents(owner: Option<&str>) -> Vec<Recent> {
+    Area::Local.remove(RECENT_KEY);
+    Area::Local
+        .get_json::<String>(&recent_key(owner))
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_default()
 }
 
-fn save_recent(q: &str) {
+fn save_recent(owner: Option<&str>, q: &str) {
     let q = search_text(q);
     if q.trim().is_empty() {
         return;
     }
-    let mut r = load_recents();
+    let mut r = load_recents(owner);
     r.retain(|x| x.query != q);
     r.insert(
         0,
@@ -1055,7 +1065,7 @@ fn save_recent(q: &str) {
     );
     r.truncate(MAX_RECENT);
     if let Ok(j) = serde_json::to_string(&r) {
-        let _ = LocalStorage::set(RECENT_KEY, j);
+        Area::Local.set_json(&recent_key(owner), &j);
     }
 }
 
@@ -1063,6 +1073,18 @@ fn save_recent(q: &str) {
 mod tests {
 
     // ── UTF-8 truncation (WASM-abort regression) ────────────────────────────
+
+    #[test]
+    fn recent_searches_are_the_account_s_that_made_them() {
+        use crate::utils::web_storage::Area;
+        Area::Local.set_json(super::RECENT_KEY, "[{\"query\":\"before\"}]");
+        assert!(super::load_recents(Some("aa")).is_empty());
+        assert_eq!(Area::Local.get(super::RECENT_KEY), None);
+        super::save_recent(Some("aa"), "first");
+        assert_eq!(super::load_recents(Some("aa"))[0].query, "first");
+        assert!(super::load_recents(Some("bb")).is_empty());
+        assert!(super::load_recents(None).is_empty());
+    }
 
     #[test]
     fn a_pasted_attachment_key_is_not_searched_for() {

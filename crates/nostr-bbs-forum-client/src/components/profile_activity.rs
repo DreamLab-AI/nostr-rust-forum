@@ -3,15 +3,17 @@
 //!
 //! Backed by the relay's `GET /api/profile-stats`, which counts only what the
 //! viewer could read anyway (see `profile_stats.rs` in the relay worker). The
-//! request is NIP-98 signed when a signer is available so a member's card
-//! includes the zones they belong to; otherwise it falls back to public scope.
-//! Results are memoised per pubkey for the session, so reopening a card never
-//! re-signs.
+//! request is NIP-98 signed with a key the page holds, so a member's card
+//! includes the zones they belong to. A signing extension is not asked, since
+//! nobody pressed for it: the count then covers the public sections, and the
+//! block says so. Results are memoised per viewer and pubkey for the session.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use leptos::prelude::*;
+use nostr_bbs_core::signer::Signer;
 use serde::Deserialize;
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::{spawn_local, JsFuture};
@@ -47,9 +49,17 @@ pub(crate) struct ProfileStats {
     pub top_channels: Vec<TopChannel>,
     #[serde(default)]
     pub truncated: bool,
+    /// `"viewer"` when the zones the viewer can read are counted.
+    #[serde(default)]
+    pub scope: String,
 }
 
 impl ProfileStats {
+    /// Whether a member is told that their zones are not counted.
+    fn leaves_zones_out(&self, signed_in: bool) -> bool {
+        signed_in && self.scope != "viewer"
+    }
+
     /// Keys in the identity other than `shown` (the key the card is about).
     pub fn other_identities(&self, shown: &str) -> Vec<String> {
         self.identities
@@ -61,7 +71,14 @@ impl ProfileStats {
 }
 
 thread_local! {
-    static STATS_MEMO: RefCell<HashMap<String, ProfileStats>> = RefCell::new(HashMap::new());
+    /// By viewer (`None` for a visitor) and the key the card is about.
+    static STATS_MEMO: RefCell<HashMap<(Option<String>, String), ProfileStats>> =
+        RefCell::new(HashMap::new());
+}
+
+/// The signer to sign with unpressed: one whose key the page holds.
+fn unpressed(signer: Option<Rc<dyn Signer>>) -> Option<Rc<dyn Signer>> {
+    signer.filter(|s| s.raw_key_bytes().is_some())
 }
 
 /// "Jul 2026" from Unix seconds.
@@ -74,9 +91,8 @@ fn month_year(ts: u64) -> String {
     format!("{m} {}", d.get_full_year())
 }
 
-async fn fetch_stats(pubkey: &str) -> Option<ProfileStats> {
+async fn fetch_stats(pubkey: &str, signer: Option<Rc<dyn Signer>>) -> Option<ProfileStats> {
     let url = format!("{}/api/profile-stats?pubkey={}", relay_api_base(), pubkey);
-    let signer = use_auth().get_signer();
     let text = match signer {
         Some(s) => crate::auth::nip98::fetch_with_nip98_get_signer(&url, &*s)
             .await
@@ -85,7 +101,7 @@ async fn fetch_stats(pubkey: &str) -> Option<ProfileStats> {
     };
     let text = match text {
         Some(t) => t,
-        // No signer, or the signed request failed: public scope.
+        // Not signed, or the signed request failed: public scope.
         None => {
             let win = web_sys::window()?;
             let resp: web_sys::Response = JsFuture::from(win.fetch_with_str(&url))
@@ -105,19 +121,28 @@ async fn fetch_stats(pubkey: &str) -> Option<ProfileStats> {
 /// Activity block for a user card. `compact` trims it for the popover.
 #[component]
 pub(crate) fn ProfileActivity(pubkey: String, #[prop(optional)] compact: bool) -> impl IntoView {
+    // Read here: the task below has no context to find it in.
+    let auth = use_auth();
+    let viewer = auth.pubkey().get_untracked();
+    let signed_in = viewer.is_some();
+    let memo = (viewer, pubkey.clone());
     let stats: RwSignal<Option<ProfileStats>> =
-        RwSignal::new(STATS_MEMO.with(|m| m.borrow().get(&pubkey).cloned()));
+        RwSignal::new(STATS_MEMO.with(|m| m.borrow().get(&memo).cloned()));
     let failed = RwSignal::new(false);
 
     if stats.get_untracked().is_none() {
         let pk = pubkey.clone();
+        let signer = unpressed(auth.get_signer());
         spawn_local(async move {
-            match fetch_stats(&pk).await {
+            // The card may be closed before the answer: `try_`.
+            match fetch_stats(&pk, signer).await {
                 Some(s) => {
-                    STATS_MEMO.with(|m| m.borrow_mut().insert(pk, s.clone()));
-                    stats.set(Some(s));
+                    STATS_MEMO.with(|m| m.borrow_mut().insert(memo, s.clone()));
+                    let _ = stats.try_set(Some(s));
                 }
-                None => failed.set(true),
+                None => {
+                    let _ = failed.try_set(true);
+                }
             }
         });
     }
@@ -172,6 +197,9 @@ pub(crate) fn ProfileActivity(pubkey: String, #[prop(optional)] compact: bool) -
                         <span class="text-gray-200">{count_label}</span>
                         {last.map(|l| view! { <span>"Last active " {l}</span> })}
                     </div>
+                    {s.leaves_zones_out(signed_in).then(|| view! {
+                        <p class="text-gray-500">"Counts posts in public sections only."</p>
+                    })}
                     {(!channels.is_empty()).then(|| view! {
                         <div>
                             <div class="text-[10px] uppercase tracking-wide text-gray-500 mb-1">"Most active in"</div>
@@ -209,6 +237,8 @@ pub(crate) fn ProfileActivity(pubkey: String, #[prop(optional)] compact: bool) -
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nostr_bbs_core::signer::{PrfSigner, SignerError};
+    use nostr_bbs_core::{NostrEvent, UnsignedEvent};
 
     #[test]
     fn parses_stats_and_lists_other_identities() {
@@ -225,5 +255,48 @@ mod tests {
         assert_eq!(s.top_channels[0].name.as_deref(), Some("Games"));
         assert_eq!(s.other_identities(&new), vec![old.clone()]);
         assert_eq!(s.other_identities(&old), vec![new]);
+        assert!(!s.leaves_zones_out(true));
+        let public = ProfileStats {
+            scope: "public".into(),
+            ..s
+        };
+        assert!(public.leaves_zones_out(true));
+        assert!(
+            !public.leaves_zones_out(false),
+            "a visitor sees what there is"
+        );
+    }
+
+    /// An extension: it signs, and gives no key.
+    struct Extension(PrfSigner);
+
+    #[async_trait::async_trait(?Send)]
+    impl Signer for Extension {
+        fn public_key(&self) -> &str {
+            self.0.public_key()
+        }
+        async fn sign_event(&self, _: UnsignedEvent) -> Result<NostrEvent, SignerError> {
+            unreachable!("not asked")
+        }
+        async fn nip44_encrypt(&self, _: &str, _: &str) -> Result<String, SignerError> {
+            unreachable!("not asked")
+        }
+        async fn nip44_decrypt(&self, _: &str, _: &str) -> Result<String, SignerError> {
+            unreachable!("not asked")
+        }
+        async fn nip04_encrypt(&self, _: &str, _: &str) -> Result<String, SignerError> {
+            unreachable!("not asked")
+        }
+        async fn nip04_decrypt(&self, _: &str, _: &str) -> Result<String, SignerError> {
+            unreachable!("not asked")
+        }
+    }
+
+    #[test]
+    fn only_a_key_the_page_holds_signs_unpressed() {
+        let key = || PrfSigner::new(nostr_bbs_core::generate_keypair().unwrap());
+        assert!(unpressed(Some(Rc::new(key()))).is_some());
+        assert!(unpressed(Some(Rc::new(Extension(key())))).is_none());
+        assert!(unpressed(None).is_none());
     }
 }

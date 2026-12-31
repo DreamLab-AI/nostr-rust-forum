@@ -29,17 +29,8 @@ pub fn newest_version(
 /// `card` unchanged, but waiting for `request` to be approved to enter `target`.
 fn waiting_card(card: &KanbanCard, target: &str, request: String) -> CardInput {
     CardInput {
-        d_tag: Some(card.d_tag.clone()),
-        board: card.board.clone(),
-        title: card.title.clone(),
-        description: card.description.clone(),
-        column: card.column.clone(),
-        rank: card.rank,
-        assignees: card.assignees.clone(),
-        due: card.due,
-        zone: card.zone.clone(),
         pending_move: Some((target.to_string(), request)),
-        deleted: false,
+        ..card.to_input()
     }
 }
 
@@ -136,6 +127,19 @@ mod tests {
     use std::cell::RefCell;
     use std::rc::Rc;
 
+    /// Unknown, there twice, and with extra values.
+    fn foreign_tags() -> Vec<Vec<String>> {
+        let tags: [&[&str]; 4] = [
+            &["colour", "red"],
+            &["l", "urgent"],
+            &["l", "urgent"],
+            &["estimate", "3", "days"],
+        ];
+        tags.iter()
+            .map(|t| t.iter().map(|v| v.to_string()).collect())
+            .collect()
+    }
+
     fn card() -> KanbanCard {
         KanbanCard {
             id: "c1".into(),
@@ -152,6 +156,7 @@ mod tests {
             pending_move: None,
             deleted: false,
             created_at: 1,
+            tags: foreign_tags(),
         }
     }
 
@@ -237,7 +242,8 @@ mod tests {
             let waiting = KanbanCard::from_event(&second[0]).unwrap();
             let expected = ("done".to_string(), first[0].id.clone());
             assert_eq!(waiting.pending_move, Some(expected));
-            // Otherwise the card as it was.
+            // Otherwise the card as it was, with the tags no field speaks for.
+            assert!(waiting.tags.ends_with(&foreign_tags()), "{waiting:?}");
             let (was, is) = (card(), waiting.clone());
             assert_eq!(
                 (is.d_tag, is.board, is.title),

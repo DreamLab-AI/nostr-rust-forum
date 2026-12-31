@@ -3889,11 +3889,13 @@ mod tests {
             .expect("a test member")
     }
 
-    /// `pk`'s signed join proof for `commit` and `nonce`.
     /// `pk`'s signed join proof for `commit`; its nonce is `group::nonce_of`.
+    /// The signature is the same on every run, and so are the cards it seeds:
+    /// with fresh randomness all six share the pot now and then, and nobody
+    /// owes anything.
     fn signed_join(pk: &str, commit: &str) -> SignedJoin {
         let key = nostr_bbs_core::keys::signing_key_from_bytes(&sk_for(pk)).unwrap();
-        let ev = nostr_bbs_core::event::sign_event(
+        let ev = nostr_bbs_core::event::sign_event_deterministic(
             nostr_bbs_core::event::UnsignedEvent {
                 pubkey: pk.to_string(),
                 created_at: 1_000,

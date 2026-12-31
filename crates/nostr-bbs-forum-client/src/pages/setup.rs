@@ -165,7 +165,7 @@ pub fn SetupPage() -> impl IntoView {
                 Ok(signed) => {
                     relay.publish(&signed);
 
-                    auth.set_profile(Some(trimmed_for_ack), None);
+                    auth.set_profile(&signed.pubkey, Some(trimmed_for_ack), None);
                     auth.complete_signup();
 
                     let dest = return_to();

@@ -341,7 +341,7 @@ pub fn EventsView() -> impl IntoView {
                 }
 
                 let rsvp_map = rsvps.get();
-                let my_pk = auth.pubkey().get();
+                let my_pk = auth.member().get();
 
                 view! {
                     <div class="tui-stack">

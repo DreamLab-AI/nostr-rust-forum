@@ -13,7 +13,7 @@ use wasm_bindgen_futures::spawn_local;
 
 use crate::app::{base_href, safe_return_to};
 use crate::auth::nip07;
-use crate::auth::use_auth;
+use crate::auth::{use_auth, KeyPersistence};
 use crate::components::sheet_scanner::SheetScanner;
 use crate::stores::preferences::use_preferences;
 
@@ -47,7 +47,8 @@ pub fn LoginPage() -> impl IntoView {
         for delay_ms in [120u64, 300, 600, 1200, 2400] {
             set_timeout(
                 move || {
-                    if !has_nip07.get_untracked() && nip07::has_nip07_extension() {
+                    if has_nip07.try_get_untracked() == Some(false) && nip07::has_nip07_extension()
+                    {
                         has_nip07.set(true);
                     }
                 },
@@ -66,10 +67,13 @@ pub fn LoginPage() -> impl IntoView {
     // rather than becoming an open redirect. It also strips a legacy
     // `/community/...` prefix (so `use_navigate` cannot double the base) and
     // refuses the auth routes that would loop (QA HIGH bug #2).
+    // Untracked: it changes as the page is left, which must not navigate again.
     let query = use_query_map();
-    let return_to = move || safe_return_to(&query.read().get("returnTo").unwrap_or_default());
+    let return_to =
+        move || safe_return_to(&query.read_untracked().get("returnTo").unwrap_or_default());
 
-    // Redirect if already authenticated
+    // Leave once somebody is signed in, whichever way they did it. The only
+    // place that does: a second navigation would build the next page twice.
     Effect::new(move |_| {
         if is_authed.get() {
             let dest = return_to();
@@ -79,24 +83,30 @@ pub fn LoginPage() -> impl IntoView {
 
     // Private key login
     let do_key_login = move || {
+        if is_pending.get_untracked() {
+            return;
+        }
         let input = key_input.get_untracked();
-        let trimmed = input.trim().to_string();
+        let trimmed = zeroize::Zeroizing::new(input.trim().to_string());
         if trimmed.is_empty() {
             auth.set_error("Paste your recovery key to sign in");
             return;
         }
         auth.clear_error();
         // Persist the key across browser restarts unless the member unticked
-        // the box; then it stays session-scoped (cleared on tab close). Must run
-        // before the login so `save_privkey_session` picks the right scope.
-        auth.set_remember_me(remember.get_untracked());
-        match auth.login_with_local_key(&trimmed) {
-            Ok(()) => {
-                let dest = return_to();
-                navigate.with_value(|nav| nav(&dest, NavigateOptions::default()));
+        // the box; then it stays session-scoped (cleared on tab close).
+        let stay = KeyPersistence::Choose(remember.get_untracked());
+        is_pending.set(true);
+        spawn_local(async move {
+            let result = auth
+                .login_with_local_key_scoped(trimmed.as_str(), stay)
+                .await;
+            let _ = is_pending.try_set(false);
+            match result {
+                Ok(()) => drop(key_input.try_set(String::new())),
+                Err(e) => auth.set_error(&e),
             }
-            Err(e) => auth.set_error(&e),
-        }
+        });
     };
 
     // Reusable "Stay signed in" checkbox + privacy warning, shown beside every
@@ -194,14 +204,10 @@ pub fn LoginPage() -> impl IntoView {
                             <button
                                 on:click=move |_: web_sys::MouseEvent| {
                                     let auth = auth;
-                                    let dest = return_to();
                                     nip07_pending.set(true);
                                     spawn_local(async move {
-                                        let result = auth.login_with_nip07().await;
-                                        nip07_pending.set(false);
-                                        if result.is_ok() {
-                                            navigate.with_value(|nav| nav(&dest, NavigateOptions::default()));
-                                        }
+                                        let _ = auth.login_with_nip07().await;
+                                        let _ = nip07_pending.try_set(false);
                                     });
                                 }
                                 disabled=move || nip07_pending.get()
@@ -302,15 +308,11 @@ pub fn LoginPage() -> impl IntoView {
                                 <button
                                     on:click=move |_: web_sys::MouseEvent| {
                                         let auth = auth;
-                                        let dest = return_to();
                                         is_pending.set(true);
                                         spawn_local(async move {
                                             let stored_pubkey = auth.pubkey().get_untracked();
-                                            let result = auth.login_with_passkey(stored_pubkey.as_deref()).await;
-                                            is_pending.set(false);
-                                            if result.is_ok() {
-                                                navigate.with_value(|nav| nav(&dest, NavigateOptions::default()));
-                                            }
+                                            let _ = auth.login_with_passkey(stored_pubkey.as_deref()).await;
+                                            let _ = is_pending.try_set(false);
                                         });
                                     }
                                     disabled=move || is_pending.get()

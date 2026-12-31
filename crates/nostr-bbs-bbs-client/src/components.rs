@@ -7,7 +7,7 @@ use nostr_bbs_client_core::agent_disclosure::{
 };
 use nostr_bbs_client_core::name_cache::use_display_name_tracked;
 use nostr_bbs_client_core::toast::{use_toasts, ToastVariant};
-use nostr_bbs_client_core::utils::{clipboard, sanitize, shorten_pubkey};
+use nostr_bbs_client_core::utils::{clipboard, sanitize, set_timeout_once, shorten_pubkey};
 
 use crate::router::{use_router, Route};
 
@@ -343,6 +343,70 @@ pub fn SignOutDialog() -> impl IntoView {
                                 >"[ "{label}" ]"</button>
                             }).collect_view()}
                         })}
+                    </div>
+                </div>
+            </div>
+        </Show>
+    }
+}
+
+/// Give the answer once the click is over: it takes the dialog away, and the
+/// click is still on its way through the elements around the button.
+fn answer(go_on: bool) {
+    set_timeout_once(
+        move || nostr_bbs_client_core::auth::answer_question(go_on),
+        0,
+    );
+}
+
+/// The question before another account's stored key is removed from this device.
+/// Mounted once, for every way to sign in. Escape and a click outside cancel.
+#[component]
+pub fn ReplaceDialog() -> impl IntoView {
+    use nostr_bbs_client_core::auth::{use_question, CANCEL, CONTINUE};
+    let question = use_question();
+    let first = NodeRef::<leptos::html::Button>::new();
+    Effect::new(move |_| {
+        if question.with(Option::is_some) {
+            if let Some(el) = first.get() {
+                let _ = el.focus();
+            }
+        }
+    });
+    view! {
+        <Show when=move || question.with(Option::is_some)>
+            <div
+                tabindex="-1"
+                class="bbs-overlay"
+                role="dialog"
+                aria-modal="true"
+                aria-label=move || question.get().map(|q| q.title)
+                data-testid="replace-dialog"
+                on:click=move |_| answer(false)
+                on:keydown=move |ev| {
+                    ev.stop_propagation();
+                    if ev.key() == "Escape" {
+                        answer(false);
+                    }
+                }
+            >
+                <div class="bbs-modal" on:click=|ev| ev.stop_propagation()>
+                    <div class="bbs-modal-body tui-stack" style="padding:1rem">
+                        {move || question.get().map(|q| view! {
+                            <strong>{q.title}</strong>
+                            {q.text.iter().map(|t| view! { <p class="tui-muted">{*t}</p> }).collect_view()}
+                        })}
+                        <button
+                            node_ref=first
+                            type="button"
+                            class="bbs-btn bbs-btn-sm"
+                            on:click=move |_| answer(false)
+                        >"[ "{CANCEL}" ]"</button>
+                        <button
+                            type="button"
+                            class="bbs-btn bbs-btn-sm"
+                            on:click=move |_| answer(true)
+                        >"[ "{CONTINUE}" ]"</button>
                     </div>
                 </div>
             </div>

@@ -106,6 +106,13 @@ fn signing_out_settles_the_stored_keys_first() {
 }
 
 #[test]
+fn the_relay_socket_is_kept_to_the_account_on_the_page() {
+    let app = code(include_str!("app.rs"));
+    assert!(app.contains("auth.keep_relay_signed_in(relay.clone(), true);"));
+    assert!(!app.contains("set_auth_signer") && !app.contains(".connect();"));
+}
+
+#[test]
 fn held_messages_are_offered_with_a_button_and_a_switch() {
     let view = code(include_str!("components.rs"));
     let view = view.split_once("fn OpenMessages(").unwrap().1;
@@ -213,13 +220,20 @@ fn a_form_that_waits_for_the_relay_can_be_left_and_sends_once() {
     assert!(composer.contains(
         "if key == draft_key(&me, &cid_accepted) \
          && text.try_with_untracked(|t| same_post(t) == sent) == Some(true) { \
-         let _ = text.try_set(String::new()); }"
+         let _ = text.try_set(String::new()); let _ = reply_to.try_set(None); }"
     ));
     assert_eq!(post.matches(".run(").count(), 1);
     // Send is off for a text that is on its way, in whatever box, and a text
     // the relay was silent about goes out as the same event.
     assert!(post.contains("let Some(on_its_way) = posts.start(&me, &cid, &body) else { return; };"));
     assert!(post.contains("match writer.publish_once(&relay, &key, build).await {"));
+    // The same event only for the same topic and quoted post, which is kept with
+    // the draft from the moment the topic is known.
+    assert!(post.contains("let key = post_key(&me, &tags, &body);"));
+    assert!(composer.contains(
+        "let held = keep_quote(draft, &opened_on, before.flatten().as_ref(), now); \
+         if held.quote != chosen { reply_to.set(held.quote.clone()); } Some(held)"
+    ));
     assert!(post.contains("drop(on_its_way); let _ = sending.try_set(false); });"));
     assert!(thread.contains("disabled=move || { on_its_way() ||"));
     let app = code(include_str!("app.rs"));
@@ -259,4 +273,54 @@ fn governance_reads_that_failed_have_a_button() {
     let notice = between(&page, "{CASES_NOT_READ}", "</Show>");
     assert!(notice.contains(".retry(); receipts.retry();"));
     assert_eq!(page.matches(".retry()").count(), 2);
+}
+
+/// Every way to sign in may have to ask first, on any page.
+#[test]
+fn the_question_before_a_key_is_removed_is_on_every_page() {
+    assert!(code(include_str!("app.rs")).contains("<ReplaceDialog />"));
+    let view = code(include_str!("components.rs"));
+    let dialog = view.split_once("fn ReplaceDialog()").unwrap().1;
+    assert!(dialog.contains("if ev.key() == \"Escape\" { answer(false); }"));
+    // A click outside cancels, and one inside leaves the focus where Escape works.
+    assert!(dialog.contains("<div tabindex=\"-1\" class=\"bbs-overlay\""));
+    assert!(dialog.contains("on:click=move |_| answer(false) on:keydown="));
+    assert!(dialog.contains("class=\"bbs-modal\" on:click=|ev| ev.stop_propagation()"));
+    let (cancel, go_on) = dialog.split_once("{CANCEL}").unwrap();
+    assert!(cancel.contains("node_ref=first"), "it has the focus");
+    assert!(cancel.contains("on:click=move |_| answer(false)"));
+    assert!(go_on.contains("on:click=move |_| answer(true)"));
+    // The answer takes the dialog away, so it waits until the click is over.
+    assert!(!dialog.contains("answer_question"));
+    assert!(view.contains(
+        "set_timeout_once( move || nostr_bbs_client_core::auth::answer_question(go_on), 0, );"
+    ));
+}
+
+/// Of an account that is only stored on this device (locked) the BBS shows
+/// nothing, so a page asks for the member who is signed in. `pubkey()` also
+/// names a locked account: it is left to code that shows nothing.
+#[test]
+fn a_page_shows_nothing_of_a_locked_account() {
+    for (page, left) in [
+        (include_str!("shell.rs"), 0),
+        (include_str!("views/system.rs"), 0),
+        (include_str!("views/pod.rs"), 0),
+        (include_str!("views/events.rs"), 0),
+        (include_str!("views/bookmarks.rs"), 0),
+        (include_str!("views/governance.rs"), 0),
+        (include_str!("views/members.rs"), 0),
+        (include_str!("views/wallet.rs"), 0),
+        // With a signer beside it, which a locked account has not.
+        (include_str!("views/dm.rs"), 3),
+        (include_str!("views/games.rs"), 2),
+    ] {
+        assert_eq!(code(page).matches(".pubkey()").count(), left);
+    }
+    let system = code(include_str!("views/system.rs"));
+    assert!(!system.contains("\"Anon\""), "a name nobody typed");
+    assert!(system.contains("if !signed_in.get() { return view! { <EmptyCard"));
+    let shell = code(include_str!("shell.rs"));
+    assert_eq!(shell.matches("if signed_in.get() {").count(), 2);
+    assert!(shell.contains("signed_in.get().then(|| view! { <SubsTopBarButton /> })"));
 }

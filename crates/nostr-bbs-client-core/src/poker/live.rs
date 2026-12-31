@@ -66,7 +66,8 @@ pub enum AwaitedOffer {
     Asking,
     /// Unanswered; the member can ask again.
     Silent,
-    /// A message has come since, which the member's extension has to open.
+    /// A message has come since the house was asked, which the member's
+    /// extension has to open.
     Unopened,
 }
 
@@ -78,7 +79,7 @@ impl AwaitedOffer {
             Self::Reaching => "Reaching the house…",
             Self::Asking => "The house is not answering yet. Still asking…",
             Self::Silent => "The house has not answered yet. You can ask it again. Your signing extension is asked twice each time.",
-            Self::Unopened => "A private message has arrived since you came to the table. It is probably the house's answer. Open it with the button above to play.",
+            Self::Unopened => "A private message has arrived since you asked the house. It is probably the house's answer. Open it with the button above to play.",
         }
     }
 
@@ -1620,7 +1621,10 @@ impl LiveStore {
             host::spawn_local(async move { store.process(event, before).await });
         };
         let Some(signer) = crate::dm::opening::open_for_reader(&event, &signer, retry) else {
-            if self.caught_up.try_get_value() == Some(true) {
+            // What came before the member asked is not the house's answer.
+            if self.caught_up.try_get_value() == Some(true)
+                && self.house_asked.try_get_untracked() == Some(true)
+            {
                 self.unopened.try_update(|u| u.insert(event.id.clone()));
             }
             return;

@@ -30,6 +30,7 @@ pub mod section_url;
 pub mod slug_hash;
 pub mod swipe;
 pub mod untrusted_text;
+pub mod web_storage;
 // zone_theme.rs is owned elsewhere (do-not-touch) and contains one genuinely
 // unused fn (`zone_accent_style`, superseded by `zone_accent_style_cfg`).
 // Scoped here rather than touching that file.

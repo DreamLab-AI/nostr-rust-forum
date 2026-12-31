@@ -299,8 +299,7 @@ fn AdminSetupCta(
         });
     };
 
-    // Generated key registration — sets phase to Backup BEFORE calling register
-    // so the parent <Show> keeps us mounted when is_authenticated flips.
+    // Generated key registration
     let on_generate_key = move |_: web_sys::MouseEvent| {
         if is_pending.get_untracked() {
             return;
@@ -312,23 +311,24 @@ fn AdminSetupCta(
         }
         error.set(None);
         is_pending.set(true);
-        // Set phase BEFORE register — the parent's <Show> reads in_backup (derived
-        // from setup_phase) to keep this component alive across auth state change.
-        setup_phase.set(SetupPhase::Backup);
-        match auth.register_with_generated_key(&name) {
-            Ok(hex) => {
-                privkey_hex.set(hex);
-                is_pending.set(false);
-                // Don't set needs_setup here — the <Show> condition uses it,
-                // and clearing it would unmount us before the backup screen renders.
-                // It's set in on_backup_done after the user saves their key.
+        wasm_bindgen_futures::spawn_local(async move {
+            match auth.register_with_generated_key(&name).await {
+                Ok(hex) => {
+                    // In the same step as the sign-in, before the page reacts
+                    // to it: the parent's <Show> reads `in_backup` (derived from
+                    // `setup_phase`) to keep this component alive.
+                    setup_phase.set(SetupPhase::Backup);
+                    privkey_hex.set(hex);
+                    is_pending.set(false);
+                    // `needs_setup` is set in `on_backup_done`, after the user
+                    // saves their key: the <Show> condition uses it too.
+                }
+                Err(e) => {
+                    error.set(Some(e));
+                    is_pending.set(false);
+                }
             }
-            Err(e) => {
-                setup_phase.set(SetupPhase::Cta);
-                error.set(Some(e));
-                is_pending.set(false);
-            }
-        }
+        });
     };
 
     // After backup, skip directly to the forum (display name is already set
