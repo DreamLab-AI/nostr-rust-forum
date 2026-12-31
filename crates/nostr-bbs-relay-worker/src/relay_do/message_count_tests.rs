@@ -356,6 +356,34 @@ fn a_minute_of_follow_ups_reads_no_more_than_the_ceiling() {
     assert!(used_up >= 3, "{used_up} sections used the allowance up");
 }
 
+/// All a client can ask about the largest section that is listed, one of ordinary
+/// topics, is answered at once.
+#[test]
+fn an_ordinary_section_does_not_use_the_allowance_up() {
+    let topic = hex(0xc);
+    let ordinary = (0..20).map(|i| {
+        let form = tags(&[&["e", &hex(0xa), "", "root"], &["e", &topic, "", "reply"]]);
+        ev(0x20_0000 + i, 42, 400 + i, form)
+    });
+    let c = db(&ordinary.collect::<Vec<_>>());
+    let db = Sqlite {
+        // More than D1 reports for these.
+        says: |_| Some(100),
+        ..Sqlite::new(&c)
+    };
+    let (_, allowance) = clock();
+    for n in 0..super::super::section_stats::MAX_TOPICS {
+        let tab = allowance.tab("ip").unwrap();
+        let (groups, _) = block_on(count_range(&db, &tab, &topic, 0, LATE)).unwrap();
+        assert_eq!(groups, [(hex(0xa), 20)]);
+        if n % 5 == 0 {
+            let newest = allowance.tab("ip").unwrap();
+            newest.reserve(5 * NEWEST_ROWS).unwrap();
+            newest.settle(5 * NEWEST_ROWS, Some(40));
+        }
+    }
+}
+
 /// Questions that run at the same time are held to the allowance together.
 #[test]
 fn questions_at_the_same_time_share_the_allowance() {

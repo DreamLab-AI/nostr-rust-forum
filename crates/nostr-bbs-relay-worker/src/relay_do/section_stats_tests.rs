@@ -158,13 +158,21 @@ impl Sqlite<'_> {
 }
 
 impl StatsDb for Sqlite<'_> {
-    async fn roots(&self, channel: &str, now: u64, limit: usize, indexed: bool) -> Read<RootRow> {
+    async fn roots(
+        &self,
+        channel: &str,
+        now: u64,
+        before: &(u64, String),
+        indexed: bool,
+    ) -> Read<RootRow> {
         let mut params = vec![
             Value::Text(channel.into()),
             Value::Integer(now as i64),
-            Value::Integer(limit as i64),
+            Value::Integer(ROOTS_READ_MAX as i64),
         ];
         if indexed {
+            params.push(Value::Integer(before.0 as i64));
+            params.push(Value::Text(before.1.clone()));
             self.rows("roots", &roots_indexed_sql(), params)
         } else {
             params.push(Value::Integer(ROOTS_VISIT_CAP as i64));
@@ -885,6 +893,38 @@ pub(in super::super) fn dear_sections() -> Vec<(&'static str, Vec<NostrEvent>, V
     sections
 }
 
+/// Replies that carry the topic mark hide no topic, however many are newer and
+/// whatever else they carry; many of them are of one second here.
+#[test]
+fn marked_replies_hide_no_topic() {
+    let mut events: Vec<NostrEvent> = (0..30)
+        .map(|t| root(&hex(1 + t), C, &hex(7), 100 + t))
+        .collect();
+    for x in 0..5_000 {
+        let mut tags = vec![
+            tag(&["e", C, "", "root"]),
+            tag(&["e", &hex(1 + x % 30), "", "reply"]),
+            tag(&["t", "topic"]),
+        ];
+        tags.extend(vec![tag(&["t", "x"]); if x % 2 == 0 { 30 } else { 0 }]);
+        events.push(ev(&hex(10_000 + x), &hex(8), 1_000 + x / 2_300, 42, tags));
+    }
+    let c = db();
+    store(&c, &events);
+    let mut s = Sqlite::new(&c);
+    s.says = |_| None;
+    let mut meter = Meter::default();
+    let a = block_on(compute_metered(&s, C, NOW, BOTH, &mut meter)).unwrap();
+    assert!(meter.rows <= ANSWER_ROWS_CEILING, "{}", meter.rows);
+    // With a database that says what it read, the whole listing is within the budget.
+    s.says = |steps| Some(steps / 20);
+    let b = run(&s, C, true);
+    assert_eq!((b.topics.len(), b.truncated), (30, false));
+    // With one that does not, what was not looked at is said to be missing.
+    let a = a.0.unwrap();
+    assert!(a.truncated || a.topics.len() == 30, "{a:?}");
+}
+
 /// The figures of a dear section are worked out within the ceiling, though the
 /// database never says what it read, and each is right or unknown.
 #[test]
@@ -1208,7 +1248,17 @@ fn no_statement_scans_events_or_the_channel() {
         v
     };
     for (sql, params) in [
-        (roots_indexed_sql(), with(base(), vec![Value::Integer(10)])),
+        (
+            roots_indexed_sql(),
+            with(
+                base(),
+                vec![
+                    Value::Integer(10),
+                    Value::Integer(9),
+                    Value::Text("9".into()),
+                ],
+            ),
+        ),
         (
             roots_walk_sql(),
             with(base(), vec![Value::Integer(10), Value::Integer(100)]),
@@ -1768,7 +1818,13 @@ fn emit_local_d1_check() {
             "q_roots_indexed",
             inline(
                 &roots_indexed_sql(),
-                &[ch.clone(), now.clone(), "1001".into()],
+                &[
+                    ch.clone(),
+                    now.clone(),
+                    "1001".into(),
+                    NEWEST.0.to_string(),
+                    quote(&NEWEST.1),
+                ],
             ),
         ),
         (

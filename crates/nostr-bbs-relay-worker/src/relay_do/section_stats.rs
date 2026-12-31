@@ -185,8 +185,7 @@ pub(crate) const DEEP_ACTIVITY_BATCH: usize = 16;
 pub(crate) const DEEP_COUNT_BATCH: usize = 8;
 
 /// The most rows the roots statements read for a channel.
-const ROOTS_ROWS: u64 =
-    (ROOTS_READ_MAX as u64 + 1) * (2 + COUNTED_ROWS) + 4 * ROOTS_VISIT_CAP as u64;
+const ROOTS_ROWS: u64 = ROOTS_READ_MAX as u64 * (2 + COUNTED_ROWS) + 4 * ROOTS_VISIT_CAP as u64;
 
 /// The most rows [`COUNTS_SQL`] reads: a few for each id, of which a topic has two
 /// at most.
@@ -199,6 +198,7 @@ const _: () = {
     assert!(DEEP_COUNT_BATCH as u64 * count_rows(DEEP_COUNT) <= STATEMENT_ROWS_MAX);
     assert!(ROOTS_ROWS <= STATEMENT_ROWS_MAX);
     assert!(COUNTS_ROWS <= STATEMENT_ROWS_MAX);
+    assert!(LISTING_ROWS_BUDGET + ROOTS_ROWS < ANSWER_ROWS_BUDGET);
 };
 
 /// Most section-stats computations running at once in this isolate, across
@@ -213,9 +213,13 @@ pub(crate) const INDEX_RETRY_SECS: u64 = 600;
 /// while migration 0017's index is absent); hitting it sets `truncated`.
 pub(crate) const ROOTS_VISIT_CAP: usize = 20_000;
 
-/// Most messages of the channel marked as topics that are looked at to find its topic
-/// roots; more set `truncated`.
+/// Most messages of the channel marked as topics that one statement looks at to find
+/// its topic roots.
 pub(crate) const ROOTS_READ_MAX: usize = 2_000;
+
+/// The roots are looked for until so many rows were read. When some were not looked at
+/// by then, the answer is `truncated`.
+pub(crate) const LISTING_ROWS_BUDGET: u64 = 400_000;
 
 /// How long an answer, or the failure to compute one, is reused for the same channel,
 /// in seconds from the end of the computation.
@@ -447,6 +451,8 @@ fn root_or_unknown() -> String {
         "CASE WHEN json_extract(ev.tags, '$[0][0]') = 'e' \
               AND json_extract(ev.tags, '$[0][3]') = 'root' AND {} AND {} \
          THEN json_extract(ev.tags, '$[0][1]') = ?1 \
+         WHEN json_extract(ev.tags, '$[1][0]') = 'e' \
+              AND json_extract(ev.tags, '$[1][3]') = 'reply' THEN 0 \
          WHEN {} THEN COALESCE({} = ?1 AND {} IS NULL AND NOT {}, 0) END",
         without("ev", "reply"),
         without("ev", "expiration"),
@@ -480,8 +486,9 @@ fn root_columns() -> String {
 }
 
 /// The channel's messages marked as topics, through migration 0017's partial index
-/// (keyed by the first tag's value): `?1` channel, `?2` now, `?3` row limit. Reads
-/// this channel's and nothing else. Fails with "no such index" while 0017 is not
+/// (keyed by the first tag's value), newest first: `?1` channel, `?2` now, `?3` row
+/// limit, and those before the message of second `?4` and id `?5`. Reads this
+/// channel's and nothing else. Fails with "no such index" while 0017 is not
 /// applied; [`compute`] then uses [`roots_walk_sql`]. Columns `id`, `created_at`,
 /// `pubkey`, `sealed`, `root`, `walked` (always NULL here).
 #[cfg_attr(
@@ -494,6 +501,7 @@ pub(crate) fn roots_indexed_sql() -> String {
          FROM events ev INDEXED BY idx_events_topic_root_channel \
          WHERE ev.kind = 42 AND instr(ev.tags, '[\"t\",\"topic\"]') > 0 \
            AND json_extract(ev.tags, '$[0][1]') = ?1 \
+           AND (ev.created_at, ev.id) < (?4, ?5) \
          ORDER BY ev.created_at DESC, ev.id DESC LIMIT ?3",
         root_columns()
     )
@@ -695,8 +703,15 @@ pub(crate) type Read<T> = Result<(Vec<T>, Option<u64>), String>;
 #[allow(async_fn_in_trait)]
 pub(crate) trait StatsDb {
     /// [`roots_indexed_sql`] when `indexed`, else [`roots_walk_sql`]: at most
-    /// `limit` rows.
-    async fn roots(&self, channel: &str, now: u64, limit: usize, indexed: bool) -> Read<RootRow>;
+    /// [`ROOTS_READ_MAX`] rows. Those before the message of second and id `before`,
+    /// when `indexed`.
+    async fn roots(
+        &self,
+        channel: &str,
+        now: u64,
+        before: &(u64, String),
+        indexed: bool,
+    ) -> Read<RootRow>;
     /// [`activity_sql`].
     async fn activity(&self, ch: &str, now: u64, ids: &[String], reach: Reach)
         -> Read<ActivityRow>;
@@ -899,6 +914,9 @@ pub(crate) fn index_missing(err: &str) -> bool {
     err.contains("no such index") || err.contains("no query solution")
 }
 
+/// Before the newest message there can be, as a second and an id.
+const NEWEST: (u64, String) = (1 << 53, String::new());
+
 /// Compute the answer for `channel` at `now`; `None` when the section does
 /// not exist. `with`: the optional schema to try first (the caller remembers
 /// what was missing). Returns the answer and what was found missing.
@@ -926,27 +944,40 @@ pub(crate) async fn compute_metered<D: StatsDb>(
     meter: &mut Meter,
 ) -> Result<(Option<SectionAnswer>, Parts), String> {
     let mut missing = Parts::default();
-    let limit = ROOTS_READ_MAX + 1;
-    let read = if with.index {
-        match db.roots(channel, now, limit, true).await {
-            Err(e) if index_missing(&e) => {
-                missing.index = true;
-                db.roots(channel, now, limit, false).await
-            }
-            read => read,
-        }
-    } else {
-        db.roots(channel, now, limit, false).await
-    };
-    let rows = meter.take(read, ROOTS_ROWS)?;
-    let marked: Vec<RootRow> = rows.iter().filter(|r| r.id.is_some()).cloned().collect();
-    let walk_capped = rows
-        .iter()
-        .filter_map(|r| r.walked)
-        .any(|w| w as usize >= ROOTS_VISIT_CAP);
+    let mut marked: Vec<RootRow> = Vec::new();
+    let mut before = NEWEST;
+    let mut indexed = with.index;
     // Not all were looked at, or one could not be told.
-    let cut =
-        walk_capped || marked.len() > ROOTS_READ_MAX || marked.iter().any(|r| r.root.is_none());
+    let mut cut = loop {
+        let mut read = db.roots(channel, now, &before, indexed).await;
+        if indexed && matches!(&read, Err(e) if index_missing(e)) {
+            missing.index = true;
+            indexed = false;
+            read = db.roots(channel, now, &before, indexed).await;
+        }
+        let rows = meter.take(read, ROOTS_ROWS)?;
+        let walked = rows.iter().filter_map(|r| r.walked);
+        let walk_capped = walked.max_by(f64::total_cmp).unwrap_or(0.0) as usize >= ROOTS_VISIT_CAP;
+        let page: Vec<RootRow> = rows.into_iter().filter(|r| r.id.is_some()).collect();
+        let more = page.len() >= ROOTS_READ_MAX;
+        if let Some(RootRow {
+            id: Some(id),
+            created_at: Some(at),
+            ..
+        }) = page.last()
+        {
+            before = (*at as u64, id.clone());
+        }
+        marked.extend(page.into_iter().filter(|r| r.root != Some(0.0)));
+        if !more || !indexed {
+            break more || walk_capped;
+        }
+        let found = marked.iter().filter(|r| r.root.is_some()).count();
+        if found > MAX_TOPICS || meter.rows >= LISTING_ROWS_BUDGET {
+            break true;
+        }
+    };
+    cut |= marked.iter().any(|r| r.root.is_none());
     let mut roots: Vec<Root> = marked
         .into_iter()
         .filter(|r| r.root == Some(1.0))
@@ -1292,15 +1323,17 @@ mod d1 {
             &self,
             channel: &str,
             now: u64,
-            limit: usize,
+            before: &(u64, String),
             indexed: bool,
         ) -> Read<RootRow> {
             let mut params = vec![
                 JsValue::from_str(channel),
                 JsValue::from_f64(now as f64),
-                JsValue::from_f64(limit as f64),
+                JsValue::from_f64(ROOTS_READ_MAX as f64),
             ];
             if indexed {
+                params.push(JsValue::from_f64(before.0 as f64));
+                params.push(JsValue::from_str(&before.1));
                 self.all(&roots_indexed_sql(), &params).await
             } else {
                 params.push(JsValue::from_f64(ROOTS_VISIT_CAP as f64));
@@ -1377,7 +1410,7 @@ struct NoD1;
 
 #[cfg(not(target_arch = "wasm32"))]
 impl StatsDb for NoD1 {
-    async fn roots(&self, _: &str, _: u64, _: usize, _: bool) -> Read<RootRow> {
+    async fn roots(&self, _: &str, _: u64, _: &(u64, String), _: bool) -> Read<RootRow> {
         Err("no D1 binding in a native build".into())
     }
     async fn activity(&self, _: &str, _: u64, _: &[String], _: Reach) -> Read<ActivityRow> {

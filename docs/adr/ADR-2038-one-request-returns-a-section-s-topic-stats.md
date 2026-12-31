@@ -283,7 +283,8 @@ limits of decision 7.
 - **One budget for the answer.** Every statement is charged with the rows the database says it read, or with the most it can
   read when the database does not say. When the budget is used up, no further statement is begun and the figures still
   missing are `null`. The most any one statement can read is bounded too, so budget and statement together are a ceiling for
-  any section. A test asserts it. The listing of the topics and the counting that fills ADR-2057's table are inside it.
+  any section. A test asserts it. The listing of the topics and the counting that fills ADR-2057's table are inside it. The listing has a
+  share of its own; when that ends before all marked messages were looked at, the answer is `truncated`.
 - **The kept counts come first**, then the last activity of each topic, then the counts that are missing. Counts taken on
   the way are kept, so the next answer goes on from there.
 - **A post with many tags is not taken apart.** One written as the clients write it is judged by its first two tags, whatever

@@ -256,7 +256,8 @@ pub(crate) const ALLOWANCE_CEILING: u64 = ALLOWANCE_ROWS + PAGE_COST;
 pub(crate) const CLOSED_TOPIC_ROWS: u64 = 10_000;
 
 /// Charges are rounded up to this, so that they do not tell one message from none.
-pub(crate) const CHARGE_STEP: u64 = 2_000;
+/// It is small enough for every topic of a large section to be asked about at once.
+pub(crate) const CHARGE_STEP: u64 = 500;
 
 /// What is set aside for the newest message of a topic until it is known what
 /// finding it read.
