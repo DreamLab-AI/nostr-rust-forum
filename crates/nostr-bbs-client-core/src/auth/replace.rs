@@ -842,6 +842,29 @@ mod tests {
         });
     }
 
+    /// A key can be stored between the member's answer and the removal.
+    #[test]
+    fn what_the_member_agreed_to_takes_no_other_account_s_key() {
+        Owner::new().with(|| {
+            for (stored, stays) in [(1, false), (3, true)] {
+                empty_device();
+                for area in [Area::Local, Area::Session] {
+                    area.set(KEY, &hex::encode(secret(stored)));
+                }
+                install_app(Some(stored), Some(stored));
+                let agreed = bake::Ending::Agreed(own(1));
+                crate::auth::session::remove_keys(&agreed);
+                let going = bake::start_forgetting(&agreed);
+                for area in [Area::Local, Area::Session] {
+                    assert_eq!(area.get(KEY).is_some(), stays);
+                }
+                assert_eq!(bake::boot_profile().is_some(), stays);
+                start(async { bake::forget_record(going).await });
+                assert_eq!(app_secret(), stays.then(|| secret(stored)));
+            }
+        });
+    }
+
     #[test]
     fn a_log_out_while_the_app_s_key_cannot_be_read_takes_only_a_named_one() {
         Owner::new().with(|| {
