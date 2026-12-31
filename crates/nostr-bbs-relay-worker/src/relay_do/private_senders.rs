@@ -17,7 +17,7 @@ use nostr_bbs_core::event::NostrEvent;
 
 use super::nip42::{is_correspondence_kind, write_auth_ok, AuthMode};
 use super::nip_handlers::GIFT_WRAP_KIND;
-use super::session::signed_in_on;
+use super::sanctions::{self, Standings};
 use super::NostrRelayDO;
 use crate::trust::{self, DeviceLink, LookupFailed};
 
@@ -103,16 +103,19 @@ impl Senders for NostrRelayDO {
     }
 }
 
-impl NostrRelayDO {
-    /// [`refusal`] of an incoming event.
-    pub(crate) async fn private_message_refusal(
-        &self,
-        session_id: u64,
-        event: &NostrEvent,
-        ingress: &[IngressRecipient],
-    ) -> Option<&'static str> {
-        let signed_in = signed_in_on(&self.sessions.borrow(), session_id);
-        refusal(self, event, signed_in.as_deref(), ingress).await
+/// Why `event` is refused because of who sends it: they may not send a private
+/// message, or there is a sanction on them or on its `author`. Both judge the same
+/// `signed_in`.
+pub(crate) async fn sender_refusal<S: Senders + Standings>(
+    relay: &S,
+    event: &NostrEvent,
+    signed_in: Option<&str>,
+    ingress: &[IngressRecipient],
+    author: &[&str],
+) -> Option<&'static str> {
+    match refusal(relay, event, signed_in, ingress).await {
+        None => sanctions::refusal(relay, event, signed_in, author).await,
+        refused => refused,
     }
 }
 

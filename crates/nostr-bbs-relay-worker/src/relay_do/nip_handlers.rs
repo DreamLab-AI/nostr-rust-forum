@@ -1186,12 +1186,9 @@ impl NostrRelayDO {
         // allowlist check further down then applies as AUTHORISATION on the
         // authenticated identity (see `allowlist_denial_reason`).
         let auth_mode = self.auth_mode();
-        let session_authed = self
-            .sessions
-            .borrow()
-            .get(&session_id)
-            .map(|s| s.authed_pubkey.is_some())
-            .unwrap_or(false);
+        // Whoever is signed in is read once, here: every rule below judges this key.
+        let signed_in = super::session::signed_in_on(&self.sessions.borrow(), session_id);
+        let session_authed = signed_in.is_some();
         if let Err(reason) = nip42::write_auth_ok(auth_mode, session_authed) {
             Self::send_ok(ws, &event.id, false, reason);
             return;
@@ -1289,21 +1286,16 @@ impl NostrRelayDO {
         }
 
         // ADR-2058: a private message is taken only from members and the services
-        // the operator has configured, by who is signed in here.
-        if let Some(reason) = self
-            .private_message_refusal(session_id, &event, &ingress)
-            .await
-        {
-            Self::send_ok(ws, &event.id, false, reason);
-            return;
-        }
-
-        // WI-2: a suspension, silence, ban or mute of the author, or of whoever is
-        // signed in here.
-        if let Some(reason) = self
-            .sanction_refusal(session_id, &event, &sanction_subjects)
-            .await
-        {
+        // the operator has configured, by who is signed in here. WI-2: a suspension,
+        // silence, ban or mute of the author, or of whoever is signed in here.
+        let refused = super::private_senders::sender_refusal(
+            self,
+            &event,
+            signed_in.as_deref(),
+            &ingress,
+            &sanction_subjects,
+        );
+        if let Some(reason) = refused.await {
             Self::send_ok(ws, &event.id, false, reason);
             return;
         }
@@ -2240,12 +2232,7 @@ impl NostrRelayDO {
             // the sender already has their OK, and the pushes themselves go
             // out under `wait_until`.
             if !push_repeat {
-                let submitter = self
-                    .sessions
-                    .borrow()
-                    .get(&session_id)
-                    .and_then(|s| s.authed_pubkey.clone());
-                self.push_fanout(&event, submitter).await;
+                self.push_fanout(&event, signed_in).await;
             }
         } else {
             Self::send_ok(ws, &event.id, false, "error: failed to save event");

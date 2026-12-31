@@ -1,6 +1,7 @@
 //! Who may send a private message, with the relay's own schema and member lookup.
 
 use super::super::governance_harness::block_on;
+use super::super::mod_cache::Block;
 use super::super::storage::WHITELIST_LOOKUP_SQL;
 use super::*;
 use crate::schema_replay_tests::deployed;
@@ -162,4 +163,93 @@ fn nothing_else_is_asked_who_sends_it() {
 fn the_refusal_is_not_taken_for_a_recipient_who_is_no_member() {
     assert!(!MEMBERS_ONLY.contains("not whitelisted"));
     assert!(!MEMBERS_ONLY.contains("recipient not registered"));
+}
+
+/// A relay with one connection, whose key is not the same after a lookup. It notes
+/// whom each rule asks about.
+struct Noting {
+    signed_in: std::cell::Cell<&'static str>,
+    asked: std::cell::RefCell<Vec<String>>,
+}
+
+impl Noting {
+    fn note(&self, key: &str) {
+        self.asked.borrow_mut().push(key.to_string());
+        self.signed_in.set(STRANGER);
+    }
+}
+
+impl Senders for Noting {
+    fn is_configured_admin(&self, key: &str) -> bool {
+        self.note(key);
+        false
+    }
+
+    async fn is_member(&self, key: &str) -> Result<bool, LookupFailed> {
+        self.note(key);
+        Ok(true)
+    }
+
+    async fn device(&self, key: &str) -> Result<Option<DeviceLink>, LookupFailed> {
+        self.note(key);
+        Ok(None)
+    }
+}
+
+impl Standings for Noting {
+    async fn owner(&self, key: &str) -> Result<Option<String>, LookupFailed> {
+        self.note(key);
+        Ok(None)
+    }
+
+    async fn owner_now(&self, key: &str) -> Result<Option<String>, LookupFailed> {
+        self.note(key);
+        Ok(None)
+    }
+
+    async fn suspension(&self, key: &str) -> Result<(bool, bool), LookupFailed> {
+        self.note(key);
+        Ok((false, false))
+    }
+
+    async fn standing(&self, key: &str) -> Block {
+        self.note(key);
+        Block::None
+    }
+
+    async fn is_admin(&self, key: &str) -> bool {
+        self.note(key);
+        false
+    }
+
+    async fn is_member(&self, key: &str) -> Result<bool, LookupFailed> {
+        self.note(key);
+        Ok(true)
+    }
+
+    fn now(&self) -> i64 {
+        NOW
+    }
+}
+
+/// One identity is judged for the whole of an event, beside its author.
+#[test]
+fn one_identity_is_judged_for_the_whole_of_an_event() {
+    for kind in PRIVATE {
+        let relay = Noting {
+            signed_in: std::cell::Cell::new(MEMBER),
+            asked: Default::default(),
+        };
+        let event = message(kind, &[MEMBER]);
+        let author = [event.pubkey.as_str()];
+        let signed_in = Some(relay.signed_in.get());
+        let ingress = ingress();
+        let asked = sender_refusal(&relay, &event, signed_in, &ingress, &author);
+        let got = block_on(asked);
+        assert_eq!(got, None, "{kind}");
+        let mut asked = relay.asked.into_inner();
+        asked.sort();
+        asked.dedup();
+        assert_eq!(asked, [MEMBER, author[0]], "{kind}");
+    }
 }

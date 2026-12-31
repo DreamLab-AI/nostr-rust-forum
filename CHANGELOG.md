@@ -22,6 +22,7 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
     list, for kinds 4, 13, 14 and 1059. Nothing changes for members.
   - A gift wrap for `[[ingress]]` recipients only, such as a website's form, is taken from anyone, as before.
   - With `AUTH_MODE=allowlist`, a connection signs in before it sends a private message to a member.
+  - The signed-in key is read once for each event.
 
 ## [1.0.0-beta.30] — 2026-12-30
 
