@@ -17,6 +17,11 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
   - What the clients ask on their own about single topics (a count, the newest message) is answered at a fixed rate for each
     network address. Beyond it the answer is `CLOSED` with `rate-limited:`, and can be asked again a minute later.
   - ADR-2038 has the rule in its note of 2026-12-31.
+
+## [1.0.0-beta.31] — 2026-12-31
+
+**Changes**
+
 - **Another account's stored key is removed from a device only after a question**, `nostr-bbs-client-core` (both clients). No
   relay or schema change.
   - Signing in with an extension, a passkey or a key, creating an account, a sign-in code and the installed app's own key all
