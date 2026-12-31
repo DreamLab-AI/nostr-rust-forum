@@ -205,6 +205,9 @@ mod tests {
             );
         }
         assert_eq!(everything().len(), kept.len() + 3);
+        for name in others.iter().map(String::as_str).chain(["draft:v2:ABC"]) {
+            assert_eq!(Area::Local.get(name).as_deref(), Some("stays"));
+        }
         let once = everything();
         settle();
         assert_eq!(everything(), once);

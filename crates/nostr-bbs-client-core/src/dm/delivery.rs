@@ -454,7 +454,7 @@ mod tests {
         }
         let said = |outcome, to: &[Attempt], own: &[Attempt]| what_to_say(outcome, to, own);
         assert_eq!(
-            said(Delivery::Failed, &[no], &[ok.clone()]).unwrap(),
+            said(Delivery::Failed, &[no], std::slice::from_ref(&ok)).unwrap(),
             "Not delivered: only members can send private messages to members."
         );
         for (reason, plain) in [
@@ -497,7 +497,11 @@ mod tests {
             Some(Delivery::Sent)
         );
         assert_eq!(
-            what_to_say(Delivery::Sent, &[ok.clone()], &[ok.clone()]),
+            what_to_say(
+                Delivery::Sent,
+                std::slice::from_ref(&ok),
+                std::slice::from_ref(&ok)
+            ),
             None
         );
         assert_eq!(plain_outcome(None, Some(&ok), false), None);
