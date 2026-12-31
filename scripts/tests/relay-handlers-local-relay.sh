@@ -241,6 +241,7 @@ for state_of_admin in "suspended_until = 99999999999" "suspended_until = NULL, s
   reports no
 done
 d1 nostr-bbs-relay "UPDATE whitelist SET silenced = 0 WHERE pubkey = '$admin_pk';"
+run_test a_message_names_few_events_and_follow_ups_have_a_rate
 # The relay remembers who is an admin, so it starts anew, and the flags go after that.
 kill "$wrangler_pid"
 wait "$wrangler_pid" 2>/dev/null || true

@@ -253,7 +253,7 @@ pub(crate) const ALLOWANCE_CEILING: u64 = ALLOWANCE_ROWS + PAGE_COST;
 
 /// What a question about a topic that is closed to whoever asks is charged, whatever
 /// it reads: otherwise the charge would tell them how much there is.
-pub(crate) const CLOSED_TOPIC_ROWS: u64 = 50_000;
+pub(crate) const CLOSED_TOPIC_ROWS: u64 = 10_000;
 
 /// Charges are rounded up to this, so that they do not tell one message from none.
 pub(crate) const CHARGE_STEP: u64 = 2_000;
