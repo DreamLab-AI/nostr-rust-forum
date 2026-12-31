@@ -89,6 +89,8 @@ pub const PENDING_MOVE_TAG: &str = "pending_move";
 /// tombstone republish IS the newest version for every viewer and hides the
 /// card everywhere while preserving the audit trail.
 pub const DELETED_TAG: &str = "deleted";
+/// NIP-40: when a relay stops keeping an event.
+const EXPIRATION_TAG: &str = "expiration";
 
 // -- Errors ---------------------------------------------------------------------
 
@@ -438,12 +440,13 @@ impl KanbanCard {
     }
 
     /// When the relay stops keeping this card (NIP-40), if its author said so: its
-    /// first `expiration` tag, when that is a number. Every new version keeps it.
+    /// first `expiration` tag, when that is a number. Every new version keeps it,
+    /// but a deletion mark has none.
     pub fn expires_at(&self) -> Option<u64> {
         let tag = self
             .tags
             .iter()
-            .find(|t| t.len() >= 2 && t[0] == "expiration")?;
+            .find(|t| t.len() >= 2 && t[0] == EXPIRATION_TAG)?;
         tag[1].parse().ok()
     }
 
@@ -695,12 +698,15 @@ pub async fn create_board_signer(
 /// Whether the fields of `input` say what `tag` says, so that it is not carried
 /// over. Every tag of such a name counts, not only the first, which is the one
 /// read: dropping the first alone would bring the next to light. A due date that
-/// could not be read is not in the fields, and is kept until one is set.
+/// could not be read is not in the fields, and is kept until one is set. An
+/// expiry goes from a deletion mark: when the mark lapsed, an older version by
+/// somebody else would show again.
 fn said_by_fields(input: &CardInput, tag: &[String]) -> bool {
     let value = tag.get(1).map(String::as_str);
     match tag.first().map(String::as_str) {
         Some("a") => value == Some(&input.board),
         Some(DUE_TAG) => input.due.is_some() || value.is_none_or(|v| v.parse::<u64>().is_ok()),
+        Some(EXPIRATION_TAG) => input.deleted,
         Some(name) => [
             "d",
             "title",
@@ -3456,6 +3462,23 @@ mod tests {
         assert_eq!(card(&edited).expires_at(), Some(1_800_000_000));
         input.tags[0][1] = "soon".into();
         assert_eq!(card(&input).expires_at(), None);
+    }
+
+    #[test]
+    fn a_deletion_mark_does_not_expire() {
+        let expiry = vec!["expiration".to_string(), "1800000000".to_string()];
+        // Also one that is there twice, or that the relay would not read.
+        let odd = vec!["expiration".to_string(), "soon".to_string()];
+        let mut tags = foreign_tags();
+        tags.extend([expiry.clone(), expiry, odd]);
+        let card = card_with(tags);
+        assert_eq!(card.expires_at(), Some(1_800_000_000));
+        let mut input = card.to_input();
+        input.deleted = true;
+        let gone = next(&input);
+        assert!(gone.deleted);
+        assert!(!gone.tags.iter().any(|t| t[0] == "expiration"));
+        assert_eq!(foreign_in(&gone), foreign_tags(), "all others are kept");
     }
 
     #[test]

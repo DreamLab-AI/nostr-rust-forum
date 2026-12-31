@@ -11,7 +11,8 @@ All notable changes to `nostr-bbs-core` are recorded here. Format follows
   Tags a field speaks for are written once, from the field, and keep their extra values when they still say the same. All
   others are carried over unchanged, in order. With `tags` empty the event is as before. `check_before_pending_move` and
   `check_before_move` return such an input. `CardInput` is now `PartialEq`.
-- New `KanbanCard::expires_at`: when the relay stops keeping the card, if its author said so.
+- New `KanbanCard::expires_at`: when the relay stops keeping the card, if its author said so. A version with `deleted` set
+  carries no `expiration` over, so that a deletion does not lapse.
 
 ## [1.0.0-beta.30] — 2026-12-30
 

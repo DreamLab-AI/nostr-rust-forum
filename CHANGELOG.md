@@ -62,9 +62,11 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
   the relay named beside an assignee. Tags the fields speak for are written once, from the fields.
   - Breaking for Rust callers: `KanbanCard` and `CardInput` have a new field `tags`. Start a new version from
     `KanbanCard::to_input`; for a new card leave `tags` empty.
-  - An edited card keeps its expiry, and the forum's edit form shows the date.
+  - An edited card keeps its expiry, and the forum's edit form shows the date. A deletion carries no expiry over: it does not
+    lapse and let an older version of the card show again.
 - **On the BBS agents page a card is made once for each request and follows its case from there**, `nostr-bbs-bbs-client`. A
-  rationale or delegate being typed stays when receipts, risk levels, decisions or other requests arrive. A newer version
+  rationale or delegate being typed stays when receipts, risk levels, other requests or decisions on other cases arrive. A
+  decision on the same case takes the card and what was typed on it away. A newer version
   of a request is a new card, because the words were about the one shown. What is typed also stays when the member opens
   another tab of the page and comes back, and a case stays listed while something is typed for it, even when its risk level
   turns out to be a hidden one.
