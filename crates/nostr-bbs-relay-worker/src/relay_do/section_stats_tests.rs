@@ -1811,6 +1811,27 @@ fn a_stored_count_costs_the_same_whatever_the_topic_holds() {
     assert!(large * 50 < first, "first {first}, then {large}");
 }
 
+/// A post of another channel, a report and a message about a topic are not among
+/// its replies nor its last activity, counted live or kept.
+#[test]
+fn what_is_filed_elsewhere_about_a_topic_changes_no_answer() {
+    let c = db();
+    let (topic, other) = (hex(1), hex(77));
+    store(&c, &[root(&topic, C, &hex(7), 100)]);
+    store(&c, &[reply(&hex(2), C, &topic, &hex(8), 200)]);
+    let before = answer(&c, C);
+    let about = |id: u64, kind: u64| {
+        let tags = vec![tag(&["e", &topic, "", "reply"]), tag(&["p", &hex(7)])];
+        ev(&hex(id), &hex(9), 300 + id, kind, tags)
+    };
+    store(&c, &[reply(&hex(3), &other, &topic, &hex(9), 300)]);
+    store(&c, &[about(4, 1984), about(5, 1059), about(6, 4)]);
+    assert_eq!(answer(&c, C), before);
+    // The positive control: a reply of this channel is counted.
+    store(&c, &[reply(&hex(7), C, &topic, &hex(8), 400)]);
+    assert_eq!(answer(&c, C).topics[0].replies, Some(2));
+}
+
 #[test]
 fn migration_0022_is_what_the_schema_pass_runs() {
     let squash = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
