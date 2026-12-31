@@ -257,11 +257,17 @@ mod tests {
                 json!([["a", 1], ["b", 9]]),
             ),
             (json!({"a": 5}), json!({"b": 6}), json!({"a": 5, "b": 6})),
-            // Alerts: the newest first, one each.
+            // Alerts: the newest first, one each. An empty list is stored as
+            // soon as a page opens.
             (
-                json!([{"id": "2", "read": true}]),
-                json!([{"id": "2", "read": false}, {"id": "1", "read": false}]),
-                json!([{"id": "2", "read": true}, {"id": "1", "read": false}]),
+                json!({"items": [{"id": "2", "read": true}]}),
+                json!({"items": [{"id": "2", "read": false}, {"id": "1", "read": false}]}),
+                json!({"items": [{"id": "2", "read": true}, {"id": "1", "read": false}]}),
+            ),
+            (
+                json!({"items": []}),
+                json!({"items": [{"id": "1"}]}),
+                json!({"items": [{"id": "1"}]}),
             ),
             // Mutes.
             (
