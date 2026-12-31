@@ -1296,6 +1296,77 @@ mod tests {
         });
     }
 
+    /// The browser stores no note, and its storage opens after `ms`.
+    fn log_out_without_a_note(ms: i32) -> Rc<RefCell<Option<bool>>> {
+        empty_device();
+        let auth = member_2_in("passkey");
+        install_app(Some(2), Some(2));
+        refuse_writes_at(Some("nostr_bbs_app_key_leaving"));
+        bake::for_tests::opens_after(ms);
+        let unbaked = auth.clear_session(None);
+        assert!(!bake::is_noted());
+        start(crate::auth::app_key_settled(unbaked))
+    }
+
+    #[test]
+    fn a_log_out_that_cannot_note_the_app_s_key_waits_ten_seconds_for_it() {
+        Owner::new().with(|| {
+            for (opens, waits, settled) in [(9_000, 9_000, true), (14_000, 10_000, false)] {
+                let out = log_out_without_a_note(opens);
+                pass(waits - 1);
+                assert_eq!(*out.borrow(), None, "still waiting");
+                pass(2);
+                assert_eq!(*out.borrow(), Some(settled));
+                assert_eq!(app_secret().is_none(), settled);
+                refuse_writes_at(None);
+            }
+        });
+    }
+
+    #[test]
+    fn the_next_page_says_that_the_app_s_key_is_still_there_and_tries_again() {
+        let told = |dest: &str| bake::told_at(dest);
+        assert_eq!(told("/login"), "/login?app-key-still-there");
+        assert_eq!(told("/login?a=b"), "/login?a=b&app-key-still-there");
+        // How long its storage takes, what it says, and whether the key goes.
+        for (opens, says) in [(100, vec![]), (14_000, vec![true, false])] {
+            Owner::new().with(|| {
+                let _ = log_out_without_a_note(1_000_000);
+                virtual_time::close_page();
+                refuse_writes_at(None);
+                bake::for_tests::opens_after(opens);
+                let said = Rc::new(RefCell::new(vec![]));
+                let hear = said.clone();
+                let gone = start(async move {
+                    bake::try_again("?a=b&app-key-still-there", |s| hear.borrow_mut().push(s)).await
+                });
+                pass(1_000);
+                assert_eq!(*said.borrow(), says[..says.len().min(1)]);
+                pass(14_000);
+                assert_eq!(*said.borrow(), says);
+                assert_eq!((*gone.borrow(), app_secret()), (Some(true), None));
+            });
+        }
+    }
+
+    #[test]
+    fn an_address_removes_no_app_s_key_that_can_be_opened() {
+        for (query, named, stays) in [
+            ("?app-key-still-there", Some(1), true),
+            ("?a=b", None, true),
+            ("?app-key-still-there", None, false),
+        ] {
+            empty_device();
+            install_app(Some(1), Some(1));
+            if named.is_none() {
+                Area::Local.remove(BOOTPROFILE_KEY);
+            }
+            start(bake::try_again(query, |_| {}));
+            pass(1_000);
+            assert_eq!(app_secret().is_some(), stays, "{query} {named:?}");
+        }
+    }
+
     #[test]
     fn an_app_replaced_while_its_key_is_read_keeps_its_own_name() {
         empty_device();

@@ -82,6 +82,8 @@ enum Step {
     },
     /// Said after signing out: the stored keys could not be read or removed.
     Stayed,
+    /// The same of the installed app's key.
+    AppKeyStayed,
 }
 
 /// The dialog as it reads now.
@@ -177,6 +179,13 @@ fn dialog(step: &Step) -> Dialog {
             text: vec![
                 "You are signed out. This browser did not let the page read or remove your stored keys, so they were not removed. To try again, close other tabs of this site, sign in and sign out once more.".into(),
                 NOT_ENCRYPTED.into(),
+            ],
+            buttons: vec![(Choice::Close, "Close")],
+        },
+        Step::AppKeyStayed => Dialog {
+            title: "The installed app's key is still on this device",
+            text: vec![
+                "You are signed out, but this browser has not removed the installed app's key yet: no app opens with it, and clearing this site's data in the browser's settings removes it.".into(),
             ],
             buttons: vec![(Choice::Close, "Close")],
         },
@@ -314,6 +323,16 @@ mod stayed_note {
 pub fn show_what_stayed() {
     if stayed_note::is_there() {
         show(Some(Step::Stayed));
+    }
+}
+
+/// Say that the last sign-out left the installed app's key, or no longer say it.
+pub(crate) fn app_key_stays(stays: bool) {
+    let said = STEP.with(|s| s.with_untracked(|s| *s == Some(Step::AppKeyStayed)));
+    if stays {
+        show(Some(Step::AppKeyStayed));
+    } else if said {
+        show(None);
     }
 }
 
@@ -884,6 +903,22 @@ mod tests {
         assert!(!leave());
         assert_eq!(RUN.with(Cell::get), run);
         assert!(STEP.with(|s| s.with_untracked(Option::is_some)));
+        show(None);
+    }
+
+    #[test]
+    fn the_app_s_key_that_stayed_is_told_in_one_sentence_until_it_goes() {
+        let shown = || STEP.with(|s| s.with_untracked(Clone::clone));
+        app_key_stays(true);
+        let said = dialog(&shown().unwrap());
+        assert_eq!(said.text.len(), 1);
+        assert_eq!(said.text[0].matches('.').count(), 1, "{}", said.text[0]);
+        app_key_stays(false);
+        assert_eq!(shown(), None);
+        // Nothing else that is shown goes with it.
+        show(Some(Step::Stayed));
+        app_key_stays(false);
+        assert_eq!(shown(), Some(Step::Stayed));
         show(None);
     }
 
