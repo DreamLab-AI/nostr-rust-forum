@@ -417,6 +417,21 @@ impl ZoneConfig {
         }
     }
 
+    /// Every channel a pin decides, also one whose pins conflict, lower-cased and
+    /// once each: those for which [`Self::pinned_zone`] is not
+    /// [`ChannelPin::Unpinned`].
+    pub(crate) fn pinned_channels(&self) -> Vec<String> {
+        let listed = self.zones.iter().flat_map(|z| &z.channels);
+        let mut all: Vec<String> = listed
+            .chain(&self.quarantined)
+            .map(|c| c.trim().to_ascii_lowercase())
+            .filter(|c| is_hex64(c))
+            .collect();
+        all.sort_unstable();
+        all.dedup();
+        all
+    }
+
     /// Whether `POST /api/admin/channel-zone` must refuse to bind
     /// `channel_id` (ADR-2037): any pin, including a conflicting one, decides
     /// the channel's zone, and a row written now would take over silently

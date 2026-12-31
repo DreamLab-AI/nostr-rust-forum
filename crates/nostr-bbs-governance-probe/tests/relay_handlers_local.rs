@@ -1736,12 +1736,14 @@ fn a_report_is_read_by_its_writer_and_an_admin_in_good_standing() {
         // And somebody who has not signed in.
         sessions.push(RelaySession::open(&url).await.unwrap());
         let writer = &people[1];
-        let said = |kind: u64, n: &str| {
+        let said = |kind: u64, at: u64, n: &str| {
             let about: &[&[&str]] = &[&["e", &post], &["p", writer.pubkey(), "spam"]];
-            signed(writer, kind, now_secs(), about, n)
+            signed(writer, kind, at, about, n)
         };
         let n = now_secs().to_string();
-        let (report, reaction) = (said(1984, &n), said(7, "+"));
+        let report = said(1984, now_secs(), &n);
+        // The older of the two, though it is sent later.
+        let reaction = said(7, now_secs() - 5, "+");
         let ids = json!({ "ids": [report.id, reaction.id] });
 
         for session in &mut sessions {
@@ -1771,6 +1773,11 @@ fn a_report_is_read_by_its_writer_and_an_admin_in_good_standing() {
                 let found = found.iter().any(|event| event.id == report.id);
                 assert_eq!(found, sees[at], "asked for, {at}");
             }
+            let one = json!({ "ids": [report.id, reaction.id], "limit": 1 });
+            let newest = session.query(one).await.unwrap();
+            let expected = if sees[at] { &report } else { &reaction };
+            assert_eq!(newest.len(), 1, "one asked for, {at}");
+            assert_eq!(newest[0].id, expected.id, "one asked for, {at}");
             let asked = json!(["COUNT", "count", { "ids": [report.id] }]);
             session.send(asked).await.unwrap();
             let count = loop {
@@ -1780,6 +1787,227 @@ fn a_report_is_read_by_its_writer_and_an_admin_in_good_standing() {
                 }
             };
             assert_eq!(count, json!(u64::from(sees[at])), "counted, {at}");
+        }
+    });
+}
+
+/// How many events the relay counts for `filter`.
+async fn counted(session: &mut RelaySession, filter: &Value) -> Value {
+    session
+        .send(json!(["COUNT", "count", filter]))
+        .await
+        .unwrap();
+    loop {
+        let frame = session.recv().await.unwrap().unwrap();
+        if frame[0] == "COUNT" {
+            return frame[2]["count"].clone();
+        }
+        assert_ne!(frame[0], "CLOSED", "{frame:?}");
+    }
+}
+
+/// An answer is built only from events its reader may read: a report, a post of a
+/// zone and a private message change no answer for anybody else, whatever they ask
+/// by and however few events they ask for. For whoever reads it, it is the newest.
+#[test]
+#[ignore = "needs a local relay: scripts/tests/relay-handlers-local-relay.sh"]
+fn what_someone_cannot_read_changes_no_answer_of_theirs() {
+    let url = local_relay();
+    let people = ["ADMIN", "WRITER", "READER", "MEMBER", "ONE_TIME"]
+        .map(|who| Identity::from_env(&format!("RELAY_{who}_SK")).unwrap());
+    let [_, writer, reader, member, one_time] = &people;
+    let (post, channel) = ("1d".repeat(32), "d".repeat(64));
+    on_one_thread(async {
+        let mut sessions = Vec::new();
+        for who in &people[..4] {
+            sessions.push(RelaySession::connect(&url, who).await.unwrap());
+        }
+        sessions.push(RelaySession::open(&url).await.unwrap());
+        let mut changed = Vec::new();
+        // Who reads it, in the order of the sessions; the last has not signed in.
+        for (kind, by, to, reads) in [
+            (1984, writer, reader, [true, true, false, false, false]),
+            (42, writer, reader, [true, true, true, false, false]),
+            (1059, one_time, member, [false, false, false, true, false]),
+            (4, writer, reader, [false, true, true, false, false]),
+        ] {
+            // Later than everything the round before stored.
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            let word = format!("w{kind}x{}", now_secs());
+            let place = if kind == 42 { &channel } else { &post };
+            let about: &[&[&str]] = &[&["e", place, "", "root"], &["p", to.pubkey()]];
+            let open_to_all = signed(writer, 1, now_secs() - 5, about, &format!("{word} seen"));
+            let event = signed(by, kind, now_secs(), about, &format!("{word} kept"));
+            let (from, to_time) = (open_to_all.created_at, event.created_at);
+            let mut asked = vec![
+                json!({ "#p": [to.pubkey()], "limit": 1 }),
+                json!({ "#p": [to.pubkey()], "limit": 2 }),
+                json!({ "#p": [to.pubkey()], "since": from, "until": to_time, "limit": 1 }),
+                json!({ "#p": [to.pubkey()], "since": to_time }),
+                json!({ "#e": [place], "#p": [to.pubkey()], "limit": 1 }),
+                json!({ "ids": [open_to_all.id, event.id], "limit": 1 }),
+                json!({ "search": word, "limit": 1 }),
+                json!({ "search": format!("{word} kept"), "limit": 1 }),
+                json!({ "authors": [writer.pubkey(), by.pubkey()], "limit": 1 }),
+                json!({ "authors": [writer.pubkey(), by.pubkey()], "since": from, "limit": 1 }),
+            ];
+            if matches!(kind, 42 | 1984) {
+                asked.push(json!({ "kinds": [1, kind], "#p": [to.pubkey()], "limit": 1 }));
+                asked.push(json!({ "kinds": [1, kind], "limit": 1 }));
+                asked.push(json!({ "kinds": [kind, 1], "authors": [writer.pubkey()], "limit": 1 }));
+            }
+            let mut publisher = RelaySession::connect(&url, writer).await.unwrap();
+            accepted(&publisher.publish(&open_to_all, writer).await.unwrap());
+            let mut answers = Vec::new();
+            for after in [false, true] {
+                if after {
+                    accepted(&publisher.publish(&event, writer).await.unwrap());
+                }
+                for (at, session) in sessions.iter_mut().enumerate() {
+                    for (n, filter) in asked.iter().enumerate() {
+                        let found = session.query(filter.clone()).await.unwrap();
+                        let found: Vec<String> = found.into_iter().map(|e| e.id).collect();
+                        let count = counted(session, filter).await;
+                        assert_eq!(count, json!(found.len()), "kind {kind}, {at}: {filter}");
+                        if !after {
+                            answers.push((found, count));
+                            continue;
+                        }
+                        let shown = found.contains(&event.id);
+                        assert_eq!(shown, reads[at], "kind {kind}, {at}: {filter}");
+                        let before = &answers[at * asked.len() + n];
+                        if !reads[at] && &(found, count) != before {
+                            changed.push(format!("kind {kind}, {at}: {filter}"));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            changed.is_empty(),
+            "{} changed: {changed:#?}",
+            changed.len()
+        );
+    });
+}
+
+/// A count over messages of more channels than get a lookup each is of what its
+/// reader may read, whether or not there are others. And a filter with as many
+/// values as D1 takes is answered to everybody.
+#[test]
+#[ignore = "needs a local relay: scripts/tests/relay-handlers-local-relay.sh"]
+fn a_count_over_many_channels_is_of_what_its_reader_may_read() {
+    let url = local_relay();
+    let [writer, member] =
+        ["WRITER", "MEMBER"].map(|who| Identity::from_env(&format!("RELAY_{who}_SK")).unwrap());
+    let kept = "d".repeat(64);
+    on_one_thread(async {
+        let mut writing = RelaySession::connect(&url, &writer).await.unwrap();
+        let mut sessions = vec![
+            RelaySession::connect(&url, &writer).await.unwrap(),
+            RelaySession::connect(&url, &member).await.unwrap(),
+            RelaySession::open(&url).await.unwrap(),
+        ];
+        let topic = signed(&writer, 1, now_secs(), &[], "a topic of many channels");
+        accepted(&writing.publish(&topic, &writer).await.unwrap());
+        let asked = json!({ "kinds": [42], "#e": [topic.id], "limit": 1 });
+        // Eight channels of no zone, then one of a zone, then one more of none.
+        let mut open = 0;
+        for n in 0..10 {
+            let channel = if n == 8 {
+                kept.clone()
+            } else {
+                format!("{n:064x}")
+            };
+            let named: &[&[&str]] = &[
+                &["e", &channel, "", "root"],
+                &["e", &topic.id, "", "mention"],
+            ];
+            let post = signed(&writer, 42, now_secs(), named, &format!("in channel {n}"));
+            accepted(&writing.publish(&post, &writer).await.unwrap());
+            open += u64::from(n != 8);
+            for (at, session) in sessions.iter_mut().enumerate() {
+                let expected = if at == 0 { n + 1 } else { open };
+                let count = counted(session, &asked).await;
+                assert_eq!(count, json!(expected), "{at}, after {n}");
+            }
+        }
+
+        let values = |n: usize| -> Vec<String> { (0..n).map(|v| format!("{v:064x}")).collect() };
+        for session in &mut sessions {
+            for filter in [
+                json!({ "authors": values(97), "since": 1, "until": 2 }),
+                json!({ "ids": values(99) }),
+                json!({ "#p": values(5), "#e": values(5), "search": "x" }),
+                json!({ "#e": values(6), "kinds": [1, 7, 40, 41, 42, 1984] }),
+            ] {
+                assert!(session.query(filter).await.is_ok());
+            }
+        }
+    });
+}
+
+/// The script has registered an inbox key for the reader. A private message to it
+/// is found and counted for its owner, and for nobody else.
+#[test]
+#[ignore = "needs a local relay: scripts/tests/relay-handlers-local-relay.sh"]
+fn a_message_to_an_inbox_key_is_found_by_its_owner() {
+    let url = local_relay();
+    let inbox = std::env::var("RELAY_INBOX_KEY").unwrap();
+    let [writer, reader, member, one_time] = ["WRITER", "READER", "MEMBER", "ONE_TIME"]
+        .map(|who| Identity::from_env(&format!("RELAY_{who}_SK")).unwrap());
+    on_one_thread(async {
+        let mut writing = RelaySession::connect(&url, &writer).await.unwrap();
+        let wrap = |to: &str, at: u64| signed(&one_time, 1059, at, &[&["p", to]], "sealed");
+        let mine = wrap(&inbox, now_secs() - 5);
+        // Later, and for somebody else.
+        let theirs = wrap(member.pubkey(), now_secs());
+        for message in [&mine, &theirs] {
+            accepted(&writing.publish(message, &writer).await.unwrap());
+        }
+        let asked = [
+            json!({ "ids": [mine.id] }),
+            json!({ "ids": [mine.id, theirs.id], "limit": 1 }),
+            json!({ "kinds": [1059], "ids": [mine.id] }),
+        ];
+        for (who, finds) in [(&reader, &mine.id), (&member, &theirs.id)] {
+            let mut session = RelaySession::connect(&url, who).await.unwrap();
+            for filter in &asked {
+                let found = session.query(filter.clone()).await.unwrap();
+                let found: Vec<&String> = found.iter().map(|e| &e.id).collect();
+                let named = filter["ids"].as_array().unwrap().contains(&json!(finds));
+                let expected: Vec<&String> = named.then_some(finds).into_iter().collect();
+                assert_eq!(found, expected, "{filter}");
+                assert_eq!(counted(&mut session, filter).await, json!(found.len()));
+            }
+        }
+    });
+}
+
+/// The script has stored three open posts of somebody, and later ones in a zone, more
+/// than the relay looks at. Their card shows each viewer what they may read.
+#[test]
+#[ignore = "needs a local relay: scripts/tests/relay-handlers-local-relay.sh"]
+fn a_card_counts_the_posts_its_viewer_may_read() {
+    let base = local_relay().replacen("ws://", "http://", 1);
+    let author = std::env::var("RELAY_CARD_AUTHOR").unwrap();
+    let url = format!("{base}/api/profile-stats?pubkey={author}");
+    let [reader, member] =
+        ["READER", "MEMBER"].map(|who| Identity::from_env(&format!("RELAY_{who}_SK")).unwrap());
+    on_one_thread(async {
+        let http = Http::new().unwrap();
+        for (viewer, posts, truncated) in [
+            (None, 3, false),
+            (Some(&member), 3, false),
+            (Some(&reader), 5000, true),
+        ] {
+            let card = match viewer {
+                None => http.get_plain(&url).await.unwrap(),
+                Some(who) => http.get_signed(who, &url).await.unwrap(),
+            };
+            assert_eq!(card.status, 200, "{}", card.body);
+            assert_eq!(card.body["post_count"], json!(posts), "{}", card.body);
+            assert_eq!(card.body["truncated"], json!(truncated));
         }
     });
 }
