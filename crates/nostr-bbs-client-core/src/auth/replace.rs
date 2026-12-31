@@ -708,6 +708,26 @@ mod tests {
     }
 
     #[test]
+    fn a_passkey_s_key_is_never_stored() {
+        Owner::new().with(|| {
+            for stay in [true, false] {
+                empty_device();
+                let auth = page();
+                assert_eq!(*WAYS[1].1(auth).borrow(), Some(Ok(())));
+                assert!(auth.get_privkey_bytes().is_some(), "it signs with it");
+                auth.set_remember_me(stay);
+                assert!(holders_but(None).is_empty(), "stay signed in: {stay}");
+            }
+            // A pasted one is, where the member says.
+            empty_device();
+            let auth = page();
+            assert_eq!(*WAYS[2].1(auth).borrow(), Some(Ok(())));
+            auth.set_remember_me(true);
+            assert_eq!(Area::Local.get(KEY), Some(hexed(2)));
+        });
+    }
+
+    #[test]
     fn a_locked_account_is_not_the_member_on_the_page() {
         Owner::new().with(|| {
             empty_device();
