@@ -39,7 +39,8 @@ snapshot in Durable Object storage because seven deletion paths, most outside th
    any is counted live. So is a topic named by anything dated after the answer's `as_of`, since a stored count includes it.
 4. **The caps stand.** A live count stops at 1,000 rows (`replies: null`) and at 20,000 rows per answer. A topic over the
    cap when first counted is stored as unknown and stays so until the table is next emptied. One that passes the cap later
-   keeps its exact count.
+   keeps its exact count. (Since 2026-12-31 the limits are those of ADR-2038's note of that date. A topic named by a post
+   with many tags that is not written as the clients write it is stored as unknown in the same way.)
 5. **`ensure_schema` creates it all in one batch and empties the table on each pass**, which corrects a figure left wrong by
    a hand edit. A failure is logged and does not count against the pass: without the table the relay counts live, as before,
    and looks for the table again after 10 minutes.

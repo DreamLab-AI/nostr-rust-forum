@@ -58,6 +58,7 @@ mod proposal_expiry_tests;
 mod removal_is_a_fact_tests;
 pub(crate) use kanban_gate::{KANBAN_MOVE_APPROVALS_CREATE_SQL, KANBAN_MOVE_APPROVALS_INDEX_SQL};
 mod membership;
+mod message_count;
 pub(crate) mod mod_cache;
 #[cfg(test)]
 mod nip17_adoption_tests;
@@ -186,6 +187,8 @@ pub struct NostrRelayDO {
     pub(crate) pending_reqs: RefCell<session::PendingReqs>,
     pub(crate) next_session_id: RefCell<u64>,
     pub(crate) rate_limits: RefCell<HashMap<String, Vec<f64>>>,
+    /// What each address may have read for its follow-up questions about topics.
+    pub(crate) follow_ups: message_count::Allowance,
     /// Lazily-resolved per-IP message budget per rolling second (EVENT/REQ/
     /// COUNT frames). `RATE_LIMIT_MSGS_PER_SEC` env var, else the built-in
     /// default. Cached after first read — `Env::var` crosses the JS boundary.
@@ -259,6 +262,7 @@ impl DurableObject for NostrRelayDO {
             pending_reqs: RefCell::new(session::PendingReqs::default()),
             next_session_id: RefCell::new(1),
             rate_limits: RefCell::new(HashMap::new()),
+            follow_ups: message_count::Allowance::new(js_sys::Date::now),
             rate_limit_per_sec: std::cell::Cell::new(None),
             connection_counts: RefCell::new(HashMap::new()),
             mod_cache: ModCache::new(),

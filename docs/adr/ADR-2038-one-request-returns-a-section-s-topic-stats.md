@@ -89,7 +89,7 @@ without one request per topic, and without breaking the stored message database.
 
 7. **Bounded cost, one additive index.** All statements bound the rows they *visit*, not only the rows that qualify
    (`relay_do/section_stats.rs`; amended after the PR #134 review, below, and by the note of 2026-12-30: the caps count
-   only messages of the channel):
+   only messages of the channel. The limits of this decision are replaced by the note of 2026-12-31):
    - roots: through migration 0017's partial expression index `idx_events_topic_root_channel` (topic roots only, keyed by
      the first tag's value, the channel for every root the forum and the migrator write), so only this channel's roots are
      read. Until 0017 is applied the index is missing (`no such index`), the relay remembers that for 10 minutes and walks at
@@ -274,3 +274,34 @@ the same walk.
 
 One walk reads a bounded number of tag rows (`WALK_ROWS_MAX`). A figure it has not found by then is `null`, as at the other
 limits.
+
+## Note, 2026-12-31
+
+The figures of a section are worked out within a fixed amount of work (`relay_do/section_stats.rs`). This replaces the
+limits of decision 7.
+
+- **One budget for the answer.** Every statement is charged with the rows the database says it read, or with the most it can
+  read when the database does not say. When the budget is used up, no further statement is begun and the figures still
+  missing are `null`. The most any one statement can read is bounded too, so budget and statement together are a ceiling for
+  any section. A test asserts it. The listing of the topics and the counting that fills ADR-2057's table are inside it.
+- **The kept counts come first**, then the last activity of each topic, then the counts that are missing. Counts taken on
+  the way are kept, so the next answer goes on from there.
+- **A post with many tags is not taken apart.** One written as the clients write it is judged by its first two tags, whatever
+  follows. A figure that depends on any other post with many tags is `null`, never wrong. For the listing that means
+  `truncated`.
+- **An answer, or a failure, is kept for `memo_secs` from when it is ready**, not from when it was asked for.
+- **A channel message names at most 32 events.** The relay refuses a new kind 42 with more `e` tags. What is stored stays.
+- Admins get the same answer: the budget is about work, not about rights. The admin overview does not use these figures; its
+  totals are exact as before.
+
+**The questions a client asks on its own.** For a topic whose figures are missing the clients ask for a COUNT and for the
+newest message. These are answered at a fixed rate for each network address, the one the frame limit uses
+(`relay_do/message_count.rs`, `Allowance`). Beyond it the answer is `CLOSED` with the prefix `rate-limited:`, and can be asked
+again a minute later. Topics stay listed and readable meanwhile, without the figure. Those behind one address share the rate.
+
+- A COUNT goes over the messages in pieces, each planned before it is counted, so that no statement is large. The result is
+  the same as in one statement. Work done before the rate was used up is kept, and the next request goes on from there.
+- A question about a topic that is closed to whoever asks is charged the same whatever is in it, and other charges are
+  rounded up. The rate does not tell anybody how much there is.
+- A reader's count of a topic whose messages are filed in many channels, or that is closed to them, leaves out messages with
+  many tags that are not written as the clients write them.

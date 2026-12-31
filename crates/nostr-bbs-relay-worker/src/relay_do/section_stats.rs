@@ -54,20 +54,28 @@
 //! roots through migration 0017's partial index (until it is applied, a
 //! walk of at most [`ROOTS_VISIT_CAP`] topic-marked rows that reports
 //! `truncated` when it stops). [`COUNTS_SQL`] reads the reply counts the
-//! database keeps (ADR-2057, [`crate::topic_counts`]). One [`stats_sql`]
-//! statement per [`STATS_BATCH`] ids gives each id its last activity (a walk
-//! of at most [`ACTIVITY_WALK_ROWS`] `e`-tag rows). A topic is counted live
-//! only the first time it is listed, while it has replies that expire or
-//! something naming it is dated ahead of the relay's clock: a walk of at most
-//! [`COUNT_VISIT_CAP`] rows (past it `null`), until [`COUNT_BUDGET`] such rows
-//! have been visited. Every walk counts the messages of the channel that it
-//! visits, not only the ones that qualify, so edits cannot make an answer
-//! expensive. Whatever else names a topic does not count towards those limits
+//! database keeps (ADR-2057, [`crate::topic_counts`]). For the rest every
+//! topic gets a first look ([`NEAR_ACTIVITY`], [`NEAR_COUNT`]), and those it
+//! does not settle a second ([`DEEP_ACTIVITY`], [`DEEP_COUNT`]). What that
+//! does not settle either is unknown, `null`.
+//!
+//! The whole answer is worked out within [`ANSWER_ROWS_BUDGET`] rows: a
+//! [`Meter`] is charged with what the database says each statement read, and
+//! once the budget is used up no other statement is begun, and the figures
+//! still missing are `null`. No statement can read more than
+//! [`STATEMENT_ROWS_MAX`], so [`ANSWER_ROWS_CEILING`] holds for any section.
+//! Counts taken on the way are kept, so the next answer goes on from there.
+//!
+//! A post is judged by its first two tags when it is written as the clients
+//! write it, whatever follows them. Any other is taken apart only when its
+//! tags are few ([`few_tags`]); a figure that depends on one that is not is
+//! unknown, never wrong.
+//!
+//! Walks count towards their limits only messages of the channel
 //! ([`counts_towards_limit`]); [`WALK_ROWS_MAX`] bounds what one walk reads in
-//! all. A section of
-//! 300 topics costs 5 statements. Answers are memoised per channel for
-//! [`MEMO_TTL_SECS`] (admission is decided before the memo is read), one
-//! computation per channel runs at a time with every concurrent reader
+//! all. Answers, and failures, are memoised per channel for [`MEMO_TTL_SECS`]
+//! from when they are ready (admission is decided before the memo is read),
+//! one computation per channel runs at a time with every concurrent reader
 //! waiting for it, and at most [`MAX_CONCURRENT`] run at once.
 
 use std::collections::{HashMap, HashSet};
@@ -354,11 +362,7 @@ fn visited_sql(value: &str, when: &str, counted: &str, rows: &str, seen: &str) -
 }
 
 /// Whether the tags of `alias` are few and short enough to be read one by one.
-#[cfg_attr(
-    not(any(test, target_arch = "wasm32")),
-    allow(dead_code, reason = "SQL is run through D1 only")
-)]
-fn few_tags(alias: &str) -> String {
+pub(crate) fn few_tags(alias: &str) -> String {
     format!(
         "octet_length({alias}.tags) <= {TAGS_READ_MAX} \
          AND json_array_length({alias}.tags) <= {TAGS_READ_COUNT}"
@@ -1256,7 +1260,7 @@ mod d1 {
                 .all()
                 .await
                 .map_err(|e| e.to_string())?;
-            let read = rows_read(&answer);
+            let read = super::super::storage::rows_read(&answer);
             Ok((answer.results().map_err(|e| e.to_string())?, read))
         }
 
@@ -1277,12 +1281,6 @@ mod d1 {
             ];
             self.all(sql, &params).await
         }
-    }
-
-    /// The rows D1 says a statement read.
-    fn rows_read(answer: &worker::D1Result) -> Option<u64> {
-        let meta = answer.meta().ok().flatten()?;
-        meta.rows_read.map(|n| n as u64)
     }
 
     fn ids_json(ids: &[String]) -> JsValue {
@@ -1355,7 +1353,9 @@ mod d1 {
             ];
             let bound = self.0.prepare(seed_sql()).bind(&params);
             let answer = bound.map_err(|e| e.to_string())?.run().await;
-            Ok(rows_read(&answer.map_err(|e| e.to_string())?))
+            Ok(super::super::storage::rows_read(
+                &answer.map_err(|e| e.to_string())?,
+            ))
         }
 
         async fn exists(&self, channel: &str) -> Result<bool, String> {

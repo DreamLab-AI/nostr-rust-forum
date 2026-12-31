@@ -12,7 +12,9 @@ use crate::auth;
 
 use super::broadcast::EventTreatment;
 use super::filter::{self, NostrFilter};
+use super::message_count::{self, count_range, CountDb, GroupRow, Key, PlanRow, Stop, Tab};
 use super::readable::Readable;
+use super::section_stats::Read;
 use super::NostrRelayDO;
 
 // ---------------------------------------------------------------------------
@@ -462,70 +464,33 @@ impl NostrRelayDO {
         }
     }
 
-    /// Run the grouped half of a message count: `(own channel, n)` pairs.
-    /// `None` when D1 is unavailable or the statement fails.
-    async fn run_count_groups(&self, q: &filter::FilterQuery) -> Option<Vec<(String, u64)>> {
-        #[derive(Deserialize)]
-        struct Group {
-            ch: Option<String>,
-            n: f64,
-        }
-        let db = self.env.d1("DB").ok()?;
-        let params: Vec<JsValue> = q
-            .params
-            .iter()
-            .map(|p| match p {
-                filter::SqlParam::Text(s) => JsValue::from_str(s),
-                filter::SqlParam::Int(n) => JsValue::from_f64(*n as f64),
-            })
-            .collect();
-        let groups: Vec<Group> = db
-            .prepare(&q.sql)
-            .bind(&params)
-            .ok()?
-            .all()
-            .await
-            .ok()?
-            .results()
-            .ok()?;
-        Some(
-            groups
-                .into_iter()
-                .filter_map(|g| g.ch.map(|ch| (ch, g.n as u64)))
-                .collect(),
-        )
-    }
-
-    /// [`Self::count_channel_messages`] for `#e = value` from `since` to
-    /// `until`, served from a snapshot (`read_cache::CountSnapshot`).
+    /// The messages naming `value`, a channel or a topic, from `since` to `until`,
+    /// served from a snapshot (`read_cache::CountSnapshot`).
     ///
-    /// A big channel's count reads every message in it (seconds of D1 time
-    /// for the imported history, which froze D1 for every member). Now:
+    /// Counting a big channel reads every message in it. So:
     /// - the snapshot is kept in DO storage, so it survives the DO
     ///   hibernating, and is taken once per channel;
-    /// - taking it runs in windows of `COUNT_WINDOW_ROWS` rows with a pause
-    ///   between them, so no single statement holds D1 for long;
+    /// - whatever is counted is counted in pieces of a bounded cost
+    ///   (`message_count`), charged to `tab`;
     /// - only one full count per key runs at a time in this isolate;
     /// - a request reaching the snapshot adds the newer messages, one ending
     ///   a little before it subtracts the gap, both through the
     ///   `(name, value, created_at)` index.
     ///
-    /// `open`: whether whoever asks may read the messages of `value`, a channel or
-    /// a topic. For anybody else no snapshot is taken: how long that takes, and
-    /// whether it is done in time, says how much there is.
-    ///
-    /// `Err`: D1 could not answer, and the caller must not report a count.
+    /// `open`: whether whoever asks may read the messages of `value`. For anybody
+    /// else no snapshot is taken: how long that takes, and whether it is done in
+    /// time, says how much there is.
     pub(crate) async fn count_channel_messages_cached(
         &self,
+        tab: &Tab<'_>,
         value: &str,
         open: bool,
         since: Option<u64>,
         until: Option<u64>,
-    ) -> std::result::Result<MessageCount, String> {
+    ) -> std::result::Result<MessageCount, Stop> {
         use super::read_cache::{
             count_key, merge_groups, plan_count, subtract_groups, CountPlan, COUNT_MAX_TS,
         };
-        const FAILED: &str = "count read failed";
         let Some(key) = count_key(value, since) else {
             return Ok(MessageCount::NotKept);
         };
@@ -537,26 +502,22 @@ impl NostrRelayDO {
         {
             return Ok(MessageCount::Spread);
         }
-        let snap = self.count_snapshot(&key, value, now).await?;
+        let snap = self.count_snapshot(tab, &key, value, now).await?;
         // Too many expiring rows to keep: the snapshot cannot serve counts.
         let Some(base_rows) = snap.exceptions.clone() else {
             return Ok(MessageCount::Spread);
         };
+        let db = self.count_db()?;
         let (groups, rows) = match plan_count(&snap, until) {
             CountPlan::Delta { from } => {
-                let q = filter::build_channel_count(value, Some(from), until);
-                let newer = self.run_count_groups(&q.grouped).await.ok_or(FAILED)?;
+                let hi = until.unwrap_or(COUNT_MAX_TS);
+                let (newer, expiring) = count_range(&db, tab, value, from, hi).await?;
                 let mut rows = base_rows;
-                rows.extend(
-                    self.count_exception_rows(&q, MAX_ROWS_PER_FRAME)
-                        .await
-                        .ok_or(FAILED)?,
-                );
+                rows.extend(expiring);
                 (merge_groups(&snap.groups, &newer), rows)
             }
             CountPlan::Subtract { lo, hi } => {
-                let q = filter::build_channel_count(value, Some(lo), Some(hi));
-                let gap = self.run_count_groups(&q.grouped).await.ok_or(FAILED)?;
+                let (gap, _) = count_range(&db, tab, value, lo, hi).await?;
                 let cutoff = until.unwrap_or(u64::MAX);
                 let rows = base_rows
                     .into_iter()
@@ -579,30 +540,40 @@ impl NostrRelayDO {
     /// are more than were counted (`filter::build_readable_count`).
     pub(crate) async fn count_readable(
         &self,
+        tab: &Tab<'_>,
         value: &str,
         since: Option<u64>,
         until: Option<u64>,
         viewer: &Readable,
-    ) -> Option<(u64, bool)> {
-        let q = filter::build_readable_count(value, since, until, auth::js_now_secs(), viewer);
-        let n = self.run_count_groups(&q).await?.first()?.1;
-        let most = filter::READABLE_COUNT_MAX;
-        Some((n.min(most), n > most))
+    ) -> std::result::Result<(u64, bool), Stop> {
+        let most = super::read_cache::COUNT_MAX_TS;
+        let range = (
+            since.unwrap_or(0).min(most),
+            until.unwrap_or(most).min(most),
+        );
+        let now = auth::js_now_secs();
+        message_count::count_readable(&self.count_db()?, tab, value, range, |after, to| {
+            filter::build_readable_count(value, after, to, now, viewer)
+        })
+        .await
     }
 
-    /// The current snapshot for `key`, rolled forward when old: memory, else
-    /// DO storage, else a windowed full count to the present. Full counts and
-    /// rolls are single-flight per key and at most
-    /// `COUNT_FULL_MAX_CONCURRENT` at once across keys.
+    fn count_db(&self) -> std::result::Result<D1Counts, Stop> {
+        let db = self.env.d1("DB").map_err(|e| e.to_string())?;
+        Ok(D1Counts(db))
+    }
+
+    /// The current snapshot for `key`, brought up to date when old: memory, else
+    /// DO storage, else a full count to the present. Full counts are single-flight
+    /// per key and at most `COUNT_FULL_MAX_CONCURRENT` at once across keys.
     async fn count_snapshot(
         &self,
+        tab: &Tab<'_>,
         key: &str,
         value: &str,
         now: u64,
-    ) -> std::result::Result<super::read_cache::CountSnapshot, String> {
-        use super::read_cache::{
-            merge_groups, should_roll, snapshot_exceptions, snapshot_horizon, CountSnapshot,
-        };
+    ) -> std::result::Result<super::read_cache::CountSnapshot, Stop> {
+        use super::read_cache::should_roll;
         let current = match self.count_cache.get(key, now) {
             Some(s) => Some(s),
             None => self.load_count_snapshot(key, now).await,
@@ -617,113 +588,72 @@ impl NostrRelayDO {
         if self.count_inflight.borrow().contains(key)
             || self.count_full_running.get() >= super::read_cache::COUNT_FULL_MAX_CONCURRENT
         {
-            return current.ok_or_else(|| "count busy".to_string());
+            return current.ok_or_else(|| Stop::Failed("count busy".into()));
         }
         let _guard = InflightGuard::claim(&self.count_inflight, &self.count_full_running, key);
-        let started = js_sys::Date::now();
-        let snap = match current {
-            Some(old) => {
-                // Roll forward: fold in what arrived since, drop expired rows.
-                let h = snapshot_horizon(now);
-                let Some((groups, rows, windows)) = self
-                    .windowed_count_n(value, Some(old.as_of.saturating_add(1)), h)
-                    .await
-                else {
-                    // A failed roll still leaves a usable (older) snapshot.
-                    return Ok(old);
-                };
-                let snap = CountSnapshot {
-                    as_of: h,
-                    groups: merge_groups(&old.groups, &groups),
-                    exceptions: old.exceptions.and_then(|mut base| {
-                        base.extend(rows);
-                        snapshot_exceptions(&drop_expired(base, now))
-                    }),
-                    windows: old.windows,
-                };
-                console_log!(
-                    "count roll {}: {} windows, {} messages, {:.0} ms",
-                    &key[..8.min(key.len())],
-                    windows,
-                    snap.total(),
-                    js_sys::Date::now() - started
-                );
-                snap
-            }
-            None => match self.build_snapshot_paced(key, value, now).await? {
-                Some(snap) => snap,
-                None => return Err("count building".into()),
-            },
+        let built = self
+            .build_snapshot_paced(tab, key, value, current.clone(), now)
+            .await;
+        let snap = match (built, current) {
+            (Ok(Some(snap)), _) => snap,
+            (Ok(None), _) => return Err(Stop::Failed("count building".into())),
+            (Err(Stop::Spent), _) => return Err(Stop::Spent),
+            // The older one is still good.
+            (Err(Stop::Failed(_)), Some(old)) => return Ok(old),
+            (Err(failed), None) => return Err(failed),
         };
         self.keep_count_snapshot(key, &snap, now).await;
         Ok(snap)
     }
 
-    /// Build the first snapshot of `key` in paced windows, resuming saved
-    /// progress and saving it after every window. `Ok(None)`: the request's
-    /// time budget ran out first (progress kept for the next request).
+    /// Build the snapshot of `key`, or bring `old` up to date, in paced pieces,
+    /// resuming saved progress and saving it after every piece. `Ok(None)`: the
+    /// request's time ran out first (progress kept for the next request).
     async fn build_snapshot_paced(
         &self,
+        tab: &Tab<'_>,
         key: &str,
         value: &str,
+        old: Option<super::read_cache::CountSnapshot>,
         now: u64,
-    ) -> std::result::Result<Option<super::read_cache::CountSnapshot>, String> {
+    ) -> std::result::Result<Option<super::read_cache::CountSnapshot>, Stop> {
         use super::read_cache::{
-            next_window, partial_storage_key, snapshot_horizon, CountPartial,
-            COUNT_BUILD_BUDGET_MS, COUNT_WINDOW_PAUSE_MS, COUNT_WINDOW_ROWS,
+            partial_storage_key, snapshot_horizon, CountPartial, COUNT_BUILD_BUDGET_MS,
+            COUNT_WINDOW_PAUSE_MS,
         };
-        #[derive(Deserialize)]
-        struct Edge {
-            created_at: f64,
-        }
-        const FAILED: &str = "count read failed";
         let storage = self.state.storage();
         let pk = partial_storage_key(key);
-        let mut part = match storage.get::<String>(&pk).await {
-            Ok(Some(json)) => serde_json::from_str::<CountPartial>(&json)
-                .unwrap_or_else(|_| CountPartial::start(snapshot_horizon(now))),
-            _ => CountPartial::start(snapshot_horizon(now)),
-        };
-        let db = self.env.d1("DB").map_err(|e| e.to_string())?;
+        let saved = storage.get::<String>(&pk).await.ok().flatten();
+        let saved = saved.and_then(|json| serde_json::from_str::<CountPartial>(&json).ok());
+        let mut part = saved.unwrap_or_else(|| {
+            let old = old.map(|mut old| {
+                old.exceptions = old.exceptions.map(|rows| drop_expired(rows, now));
+                old
+            });
+            CountPartial::start(old, snapshot_horizon(now))
+        });
+        let db = self.count_db()?;
         let started = js_sys::Date::now();
-        let mut windows = 0u32;
         loop {
-            let edge: Option<Edge> = db
-                .prepare(filter::COUNT_WINDOW_EDGE_SQL)
-                .bind(&[
-                    JsValue::from_str(value),
-                    JsValue::from_f64(part.lo as f64),
-                    JsValue::from_f64(part.hi as f64),
-                    JsValue::from_f64(f64::from(COUNT_WINDOW_ROWS)),
-                ])
-                .map_err(|e| e.to_string())?
-                .first::<Edge>(None)
-                .await
-                .map_err(|e| e.to_string())?;
-            let (w_lo, w_hi, next) =
-                next_window(part.lo, edge.map(|e| e.created_at as u64), part.hi);
-            let q = filter::build_channel_count(value, Some(w_lo), Some(w_hi));
-            let groups = self.run_count_groups(&q.grouped).await.ok_or(FAILED)?;
-            let rows = self
-                .count_exception_rows(&q, MAX_ROWS_PER_FRAME)
-                .await
-                .ok_or(FAILED)?;
-            part.absorb(&groups, rows);
-            windows += 1;
-            let Some(n) = next else {
-                let snap = part.finish().built_in(windows);
+            let piece = message_count::count_piece(&db, tab, value, &part.after, part.hi).await?;
+            part.absorb(&piece.groups, piece.expiring);
+            let Some(next) = piece.next else {
+                let windows = part.windows;
+                let snap = part.finish();
                 console_log!(
-                    "count built {}: +{} windows, {} messages",
+                    "count built {}: {} pieces, {} messages, {:.0} ms",
                     &key[..8.min(key.len())],
                     windows,
-                    snap.total()
+                    snap.total(),
+                    js_sys::Date::now() - started
                 );
                 return Ok(Some(snap));
             };
-            part.lo = n;
+            part.after = next;
             // Too many own channels for the fast path: finish now, unservable.
             if part.groups.len() > filter::COUNT_MAX_GROUPS {
-                return Ok(Some(part.finish().built_in(u32::MAX)));
+                part.windows = u32::MAX;
+                return Ok(Some(part.finish()));
             }
             if let Ok(json) = serde_json::to_string(&part) {
                 if let Err(e) = storage.put(&pk, json).await {
@@ -731,13 +661,6 @@ impl NostrRelayDO {
                 }
             }
             if js_sys::Date::now() - started > COUNT_BUILD_BUDGET_MS {
-                console_log!(
-                    "count building {}: +{} windows, at {} of {}",
-                    &key[..8.min(key.len())],
-                    windows,
-                    part.lo,
-                    part.hi
-                );
                 return Ok(None);
             }
             worker::Delay::from(std::time::Duration::from_millis(COUNT_WINDOW_PAUSE_MS)).await;
@@ -796,56 +719,6 @@ impl NostrRelayDO {
             .await;
     }
 
-    /// A count of `#e = value` from `since` to `hi`, in windows, with the
-    /// number of windows. Each window covers about `COUNT_WINDOW_ROWS` tag
-    /// rows (edges read from the tag index); a pause between windows lets
-    /// other queries run.
-    async fn windowed_count_n(
-        &self,
-        value: &str,
-        since: Option<u64>,
-        hi: u64,
-    ) -> Option<(Vec<(String, u64)>, Vec<NostrEvent>, u32)> {
-        use super::read_cache::{merge_groups, next_window, COUNT_WINDOW_PAUSE_MS};
-        let db = self.env.d1("DB").ok()?;
-        let mut lo = since.unwrap_or(0);
-        let mut groups: Vec<(String, u64)> = Vec::new();
-        let mut rows: Vec<NostrEvent> = Vec::new();
-        let mut windows = 0u32;
-        loop {
-            #[derive(Deserialize)]
-            struct Edge {
-                created_at: f64,
-            }
-            let edge: Option<Edge> = db
-                .prepare(filter::COUNT_WINDOW_EDGE_SQL)
-                .bind(&[
-                    JsValue::from_str(value),
-                    JsValue::from_f64(lo as f64),
-                    JsValue::from_f64(hi as f64),
-                    JsValue::from_f64(f64::from(super::read_cache::COUNT_WINDOW_ROWS)),
-                ])
-                .ok()?
-                .first::<Edge>(None)
-                .await
-                .ok()?;
-            let (w_lo, w_hi, next) = next_window(lo, edge.map(|e| e.created_at as u64), hi);
-            let q = filter::build_channel_count(value, Some(w_lo), Some(w_hi));
-            groups = merge_groups(&groups, &self.run_count_groups(&q.grouped).await?);
-            rows.extend(self.count_exception_rows(&q, MAX_ROWS_PER_FRAME).await?);
-            windows += 1;
-            match next {
-                Some(n) => {
-                    lo = n;
-                    worker::Delay::from(std::time::Duration::from_millis(COUNT_WINDOW_PAUSE_MS))
-                        .await;
-                }
-                None => break,
-            }
-        }
-        Some((groups, rows, windows))
-    }
-
     /// Run an admin's count of a whole kind (`filter::build_admin_kind_count`):
     /// the number of events that never expire, those that do but have not yet,
     /// and whether the latter were cut at `MAX_ROWS_PER_FRAME` (the same DoS
@@ -859,60 +732,22 @@ impl NostrRelayDO {
         until: Option<u64>,
     ) -> Option<(u64, Vec<NostrEvent>, bool)> {
         let q = filter::build_admin_kind_count(kind, since, until, auth::js_now_secs());
-        let groups = self.run_count_groups(&q.grouped).await?;
-        let (rows, cut) = cut_rows(self.count_rows(&q.exceptions).await?);
-        Some((groups.iter().map(|(_, n)| *n).sum(), rows, cut))
-    }
-
-    /// The exception rows of a message count, at most `limit`, as the
-    /// statement returns them.
-    async fn count_exception_rows(
-        &self,
-        q: &filter::ChannelCountQueries,
-        limit: u32,
-    ) -> Option<Vec<NostrEvent>> {
-        self.count_rows(&filter::FilterQuery {
-            sql: format!("{} LIMIT {limit}", q.exceptions.sql),
-            params: q.exceptions.params.clone(),
-        })
-        .await
-    }
-
-    /// The events a message count's statement returns.
-    async fn count_rows(&self, q: &filter::FilterQuery) -> Option<Vec<NostrEvent>> {
-        let db = self.env.d1("DB").ok()?;
-        let bind = |p: &[filter::SqlParam]| -> Vec<JsValue> {
-            p.iter()
-                .map(|p| match p {
-                    filter::SqlParam::Text(s) => JsValue::from_str(s),
-                    filter::SqlParam::Int(n) => JsValue::from_f64(*n as f64),
-                })
-                .collect()
-        };
-        let rows: Vec<EventRow> = db
-            .prepare(&q.sql)
-            .bind(&bind(&q.params))
-            .ok()?
-            .all()
-            .await
-            .ok()?
-            .results()
-            .ok()?;
-        Some(
-            rows.into_iter()
-                .filter_map(EventRow::into_nostr_event)
-                .collect(),
-        )
+        let db = self.count_db().ok()?;
+        let (groups, _) = db.groups(&q.grouped).await.ok()?;
+        let (rows, _) = db.events(&q.exceptions).await.ok()?;
+        let (rows, cut) = cut_rows(rows);
+        Some((groups.iter().map(|g| g.n as u64).sum(), rows, cut))
     }
 
     /// The events matching `filters`, without those `viewer` keeps from its
     /// reader (they take no place under a limit), or `Err` when D1 could not answer (for
     /// example "D1 DB is overloaded"): the caller must not present a failed
-    /// read as a complete empty one.
+    /// read as a complete empty one. `read` gets what each statement read.
     pub(crate) async fn query_events_checked(
         &self,
         filters: &[NostrFilter],
         viewer: &Readable,
+        read: &FilterReads,
     ) -> std::result::Result<Vec<NostrEvent>, String> {
         let db = self.env.d1("DB").map_err(|e| e.to_string())?;
 
@@ -956,6 +791,7 @@ impl NostrRelayDO {
                 continue;
             };
             let result = stmt.all().await.map_err(|e| e.to_string())?;
+            read.borrow_mut().push(rows_read(&result));
             let rows: Vec<EventRow> = result.results().map_err(|e| e.to_string())?;
 
             let parsed: Vec<NostrEvent> = rows
@@ -1013,6 +849,60 @@ impl NostrRelayDO {
                 all()
             }
         }
+    }
+}
+
+/// The rows D1 says each statement of a read has read, `None` where it does not say.
+pub(crate) type FilterReads = std::cell::RefCell<Vec<Option<u64>>>;
+
+/// The rows D1 says a statement read.
+pub(crate) fn rows_read(answer: &worker::D1Result) -> Option<u64> {
+    let meta = answer.meta().ok().flatten()?;
+    meta.rows_read.map(|n| n as u64)
+}
+
+/// The statements of a message count, on D1.
+struct D1Counts(worker::D1Database);
+
+impl D1Counts {
+    async fn all<T: serde::de::DeserializeOwned>(&self, sql: &str, params: &[JsValue]) -> Read<T> {
+        let bound = self.0.prepare(sql).bind(params);
+        let answer = bound.map_err(|e| e.to_string())?.all().await;
+        let answer = answer.map_err(|e| e.to_string())?;
+        let read = rows_read(&answer);
+        Ok((answer.results().map_err(|e| e.to_string())?, read))
+    }
+
+    async fn query<T: serde::de::DeserializeOwned>(&self, q: &filter::FilterQuery) -> Read<T> {
+        let params = q.params.iter().map(|p| match p {
+            filter::SqlParam::Text(s) => JsValue::from_str(s),
+            filter::SqlParam::Int(n) => JsValue::from_f64(*n as f64),
+        });
+        self.all(&q.sql, &params.collect::<Vec<_>>()).await
+    }
+}
+
+impl CountDb for D1Counts {
+    async fn plan(&self, value: &str, after: &Key, hi: u64, cost: u64) -> Read<PlanRow> {
+        let params = [
+            JsValue::from_str(value),
+            JsValue::from_f64(after.0 as f64),
+            JsValue::from_str(&after.1),
+            JsValue::from_f64(hi as f64),
+            JsValue::from_f64(self.posts() as f64),
+            JsValue::from_f64(cost as f64),
+        ];
+        self.all(&message_count::plan_sql(), &params).await
+    }
+
+    async fn groups(&self, q: &filter::FilterQuery) -> Read<GroupRow> {
+        self.query(q).await
+    }
+
+    async fn events(&self, q: &filter::FilterQuery) -> Read<NostrEvent> {
+        let (rows, read) = self.query::<EventRow>(q).await?;
+        let events = rows.into_iter().filter_map(EventRow::into_nostr_event);
+        Ok((events.collect(), read))
     }
 }
 

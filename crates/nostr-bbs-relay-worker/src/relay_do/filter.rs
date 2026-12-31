@@ -8,7 +8,9 @@ use std::collections::HashMap;
 use nostr_bbs_core::event::NostrEvent;
 use serde::{Deserialize, Serialize};
 
+use super::message_count::Key;
 use super::readable::{Readable, ZoneLookup};
+use super::section_stats::few_tags;
 
 // ---------------------------------------------------------------------------
 // NIP-01 filter type
@@ -314,9 +316,11 @@ pub(crate) fn build_filter_query(
 /// first `e` tag), so a count can apply that channel's read gate exactly as
 /// `authorize_event` does per event. A post whose very first tag is that marked
 /// one, as the clients write it, is answered from that tag without a walk over
-/// the others.
+/// the others, and so is one that begins with an `e` tag and has the text `"root"`
+/// nowhere. (The relay writes the column itself, without escapes.)
 pub(crate) const SQL_CHANNEL_TAG: &str = "CASE WHEN json_extract(events.tags, '$[0][0]') = 'e' \
-       AND json_extract(events.tags, '$[0][3]') = 'root' \
+       AND (json_extract(events.tags, '$[0][3]') = 'root' \
+         OR (instr(events.tags, '\"root\"') = 0 AND json_array_length(events.tags, '$[0]') >= 2)) \
      THEN json_extract(events.tags, '$[0][1]') ELSE COALESCE(\
      (SELECT json_extract(j.value, '$[1]') FROM json_each(events.tags) j \
       WHERE json_type(j.value) = 'array' AND json_array_length(j.value) >= 2 \
@@ -335,10 +339,30 @@ pub(crate) const SQL_FIRST_P_TAG: &str = "(SELECT json_extract(j.value, '$[1]') 
        AND json_extract(j.value, '$[0]') = 'p' \
      ORDER BY j.key LIMIT 1)";
 
+/// Whether [`SQL_CHANNEL_TAG`] is answered from the first tag.
+const SQL_CHANNEL_FIRST: &str = "COALESCE(json_extract(events.tags, '$[0][0]') = 'e' \
+     AND (json_extract(events.tags, '$[0][3]') = 'root' \
+       OR (instr(events.tags, '\"root\"') = 0 AND json_array_length(events.tags, '$[0]') >= 2)), 0)";
+
+/// Whether the text `"expiration"` is in the event's tags at all, without which none
+/// is a NIP-40 one: this takes no walk over them.
+pub(crate) const SQL_MAY_EXPIRE: &str = "(instr(events.tags, '\"expiration\"') > 0)";
+
 /// Whether the event carries any NIP-40 `expiration` tag, in SQL.
-const SQL_HAS_EXPIRATION: &str = "EXISTS (SELECT 1 FROM json_each(events.tags) j \
+const SQL_HAS_EXPIRATION: &str = "(instr(events.tags, '\"expiration\"') > 0 AND EXISTS (\
+     SELECT 1 FROM json_each(events.tags) j \
      WHERE json_type(j.value) = 'array' AND json_array_length(j.value) >= 2 \
-       AND json_extract(j.value, '$[0]') = 'expiration')";
+       AND json_extract(j.value, '$[0]') = 'expiration'))";
+
+/// The most rows the two statements of [`build_channel_count`] read for a row of
+/// `events`: for each its tag row, itself and its group, and the walks over its tags.
+pub(crate) fn sql_count_cost() -> String {
+    format!(
+        "(CASE WHEN events.kind <> 42 THEN 4 ELSE 8 + (json_array_length(events.tags) + 2) * \
+         (CASE WHEN {SQL_CHANNEL_FIRST} THEN 0 ELSE 2 END \
+          + CASE WHEN {SQL_MAY_EXPIRE} THEN 2 ELSE 0 END) END)"
+    )
+}
 
 /// The two statements of a tag-scoped message count (NIP-45 COUNT fast path
 /// for `{"kinds":[42], "#e":[<value>], since?, until?}`, where the value is a
@@ -368,32 +392,24 @@ pub struct ChannelCountQueries {
 /// ([`build_readable_count`]).
 pub const COUNT_MAX_GROUPS: usize = 8;
 
-/// The `created_at` of the tag row `?4` rows into `#e = ?1` within
-/// `?2..=?3`, in time order: the end of one window of a full count
-/// (`read_cache::next_window`). Reads only `idx_event_tags_time`.
-pub const COUNT_WINDOW_EDGE_SQL: &str = "SELECT created_at FROM event_tags \
-     WHERE name = 'e' AND value = ?1 AND created_at >= ?2 AND created_at <= ?3 \
-     ORDER BY created_at LIMIT 1 OFFSET ?4";
+/// The range of a count's statement, after `after` and up to and including `to`.
+fn count_span(b: &mut Binds, after: &Key, to: &Key) -> String {
+    let [after, to] = [after, to].map(|(at, id)| {
+        let at = b.int(*at as i64);
+        format!("({at}, {})", b.text(id))
+    });
+    format!(" AND (d.created_at, d.event_id) > {after} AND (d.created_at, d.event_id) <= {to}")
+}
 
-/// Build the count statements. Both read `idx_event_tags_time` for the value
-/// and look up each event by primary key: about two rows read per message,
-/// one statement, no rows shipped back for the grouped part. The generic
-/// COUNT path materialised every matching event (and was capped at the
-/// filter's `limit`, default 500, so it could never report a large total).
-pub fn build_channel_count(
-    value: &str,
-    since: Option<u64>,
-    until: Option<u64>,
-) -> ChannelCountQueries {
+/// Build the count statements for the messages after `after`, up to and including
+/// `to` (`message_count`). Both read `idx_event_tags_time` for the value and look up
+/// each event by primary key: about two rows read per message, and those of its tags
+/// that have to be gone through ([`sql_count_cost`]); no rows are shipped back for
+/// the grouped part.
+pub fn build_channel_count(value: &str, after: &Key, to: &Key) -> ChannelCountQueries {
     let mut b = Binds { params: Vec::new() };
     let v = b.text(value);
-    let mut range = String::new();
-    if let Some(s) = since {
-        range.push_str(&format!(" AND d.created_at >= {}", b.int(s as i64)));
-    }
-    if let Some(u) = until {
-        range.push_str(&format!(" AND d.created_at <= {}", b.int(u as i64)));
-    }
+    let range = count_span(&mut b, after, to);
     let from = format!(
         "FROM event_tags d CROSS JOIN events ON events.id = d.event_id \
          WHERE d.name = 'e' AND d.value = {v} AND events.kind = 42{range}"
@@ -419,26 +435,28 @@ pub fn build_channel_count(
 /// approximate.
 pub const READABLE_COUNT_MAX: u64 = 10_000;
 
-/// How many kind-42s naming `value` in an `e` tag `viewer` may read and have not
-/// expired at `now`, as one row like [`ChannelCountQueries::grouped`]: for a
-/// value whose messages sit in more channels than [`COUNT_MAX_GROUPS`]. Stops at
-/// one more than [`READABLE_COUNT_MAX`].
+/// How many kind-42s naming `value` in an `e` tag, after `after` and up to and
+/// including `to`, `viewer` may read and have not expired at `now`, as one row like
+/// [`ChannelCountQueries::grouped`]: for a value whose messages sit in more channels
+/// than [`COUNT_MAX_GROUPS`], or that is closed to the viewer. Stops at one more
+/// than [`READABLE_COUNT_MAX`].
+///
+/// A message whose tags would have to be gone through, and are many, is not counted,
+/// whoever asks: what is read for one message is bounded.
 pub(crate) fn build_readable_count(
     value: &str,
-    since: Option<u64>,
-    until: Option<u64>,
+    after: &Key,
+    to: &Key,
     now: u64,
     viewer: &Readable,
 ) -> FilterQuery {
     let mut b = Binds { params: Vec::new() };
     let v = b.text(value);
-    let mut conds = String::new();
-    if let Some(s) = since {
-        conds.push_str(&format!(" AND d.created_at >= {}", b.int(s as i64)));
-    }
-    if let Some(u) = until {
-        conds.push_str(&format!(" AND d.created_at <= {}", b.int(u as i64)));
-    }
+    let mut conds = count_span(&mut b, after, to);
+    conds.push_str(&format!(
+        " AND (({SQL_CHANNEL_FIRST} AND NOT {SQL_MAY_EXPIRE}) OR ({}))",
+        few_tags("events")
+    ));
     conds.push_str(&format!(" AND NOT {}", sql_expired(&b.int(now as i64))));
     let doc = format!("?{}", b.params.len() + 1);
     if let Some((condition, document)) = viewer.condition(Some(&[42]), &doc, ZoneLookup::Once) {
@@ -486,6 +504,18 @@ pub fn channel_count_target(filters: &[NostrFilter]) -> Option<(String, Option<u
     channel.map(|c| (c, f.since, f.until))
 }
 
+/// The topics (or channels) whose newest message a REQ asks for, one filter each: the
+/// form in which the clients ask on their own, `{"kinds":[42],"#e":[id],"limit":1}`.
+/// `None` for any other REQ.
+pub fn newest_message_targets(filters: &[NostrFilter]) -> Option<Vec<String>> {
+    let target = |f: &NostrFilter| {
+        let one = channel_count_target(std::slice::from_ref(f));
+        one.filter(|_| f.limit == Some(1)).map(|(value, ..)| value)
+    };
+    let targets: Option<Vec<String>> = filters.iter().map(target).collect();
+    targets.filter(|t| !t.is_empty())
+}
+
 /// The `(kind, since, until)` of a COUNT filter set that asks for every kind-42
 /// (or kind-40) the relay holds: exactly one filter, `kinds` exactly `[42]` or `[40]`, and nothing else
 /// but `since`/`until` (`limit` is ignored by COUNT). This is the shape of the
@@ -525,13 +555,13 @@ pub fn admin_global_count_target(
 /// future.
 fn sql_expired(now: &str) -> String {
     format!(
-        "COALESCE((SELECT v <> '' AND v NOT GLOB '*[^0-9]*' AND instr(raw, char(0)) = 0 \
+        "CASE WHEN {SQL_MAY_EXPIRE} THEN COALESCE((SELECT v <> '' AND v NOT GLOB '*[^0-9]*' AND instr(raw, char(0)) = 0 \
            AND CAST(v AS INTEGER) < {now} \
          FROM (SELECT raw, CASE WHEN raw GLOB '+*' THEN substr(raw, 2) ELSE raw END AS v \
          FROM (SELECT json_extract(j.value, '$[1]') AS raw FROM json_each(events.tags) j \
           WHERE j.type = 'array' AND json_array_length(j.value) >= 2 \
             AND json_extract(j.value, '$[0]') = 'expiration' \
-          ORDER BY j.key LIMIT 1))), 0)"
+          ORDER BY j.key LIMIT 1))), 0) ELSE 0 END"
     )
 }
 
@@ -1608,60 +1638,10 @@ mod query_builder_tests {
         serde_json::from_value(json).unwrap()
     }
 
-    /// A full count taken in windows (edges from `COUNT_WINDOW_EDGE_SQL`,
-    /// bounds from `read_cache::next_window`) equals the one-statement count,
-    /// for window sizes down to below a run of same-second messages.
-    #[test]
-    fn a_windowed_count_equals_the_single_count() {
-        use crate::relay_do::read_cache::{merge_groups, next_window};
-        let c = db();
-        let events = fixture();
-        store(&c, &events);
-        let grouped = |since: u64, until: u64| -> Vec<(String, u64)> {
-            let q = build_channel_count("a", Some(since), Some(until));
-            let mut s = c.prepare(&q.grouped.sql).unwrap();
-            s.query_map(
-                rusqlite::params_from_iter(bind(&q.grouped.params).iter()),
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u64)),
-            )
-            .unwrap()
-            .map(Result::unwrap)
-            .collect()
-        };
-        let sorted = |mut v: Vec<(String, u64)>| {
-            v.sort();
-            v
-        };
-        let hi = 2_000;
-        let whole = sorted(grouped(0, hi));
-        assert!(whole.iter().map(|(_, n)| n).sum::<u64>() >= 600);
-        for rows in [1u32, 3, 6, 7, 50, 1_000] {
-            let mut lo = 0u64;
-            let mut acc: Vec<(String, u64)> = Vec::new();
-            let mut windows = 0;
-            loop {
-                let edge: Option<u64> = c
-                    .query_row(
-                        COUNT_WINDOW_EDGE_SQL,
-                        rusqlite::params!["a", lo as i64, hi as i64, rows],
-                        |r| r.get::<_, i64>(0),
-                    )
-                    .ok()
-                    .map(|e| e as u64);
-                let (w_lo, w_hi, next) = next_window(lo, edge, hi);
-                acc = merge_groups(&acc, &grouped(w_lo, w_hi));
-                windows += 1;
-                assert!(windows < 10_000, "windows must advance");
-                match next {
-                    Some(n) => lo = n,
-                    None => break,
-                }
-            }
-            assert_eq!(sorted(acc), whole, "window size {rows}");
-            if rows <= 50 {
-                assert!(windows > 1, "window size {rows} split the count");
-            }
-        }
+    fn count_of(value: &str, since: Option<u64>, until: Option<u64>) -> ChannelCountQueries {
+        use crate::relay_do::message_count::{end_of, start_of};
+        let to = end_of(until.unwrap_or(1 << 53));
+        build_channel_count(value, &start_of(since.unwrap_or(0)), &to)
     }
 
     /// Three channels; `a` is busy and has runs of up to 7 messages sharing a
@@ -2018,7 +1998,7 @@ mod query_builder_tests {
                 (None, Some(1_310)),
                 (Some(1_020), Some(1_330)),
             ] {
-                let q = build_channel_count(value, since, until);
+                let q = count_of(value, since, until);
                 let mut s = c.prepare(&q.grouped.sql).unwrap();
                 let mut got: Vec<(String, i64)> = s
                     .query_map(
@@ -2076,7 +2056,7 @@ mod query_builder_tests {
             })
             .collect();
         store(&c, &spread);
-        let q = build_channel_count("spread", None, None);
+        let q = count_of("spread", None, None);
         let n = c
             .prepare(&q.grouped.sql)
             .unwrap()
@@ -2088,7 +2068,7 @@ mod query_builder_tests {
             .count();
         assert_eq!(n, COUNT_MAX_GROUPS + 1);
         // A topic count is grouped under the topic's CHANNEL, never the topic.
-        let q = build_channel_count("t1", None, None);
+        let q = count_of("t1", None, None);
         let groups: Vec<String> = c
             .prepare(&q.grouped.sql)
             .unwrap()
@@ -2100,6 +2080,30 @@ mod query_builder_tests {
             .map(Result::unwrap)
             .collect();
         assert_eq!(groups, vec!["b".to_string()]);
+    }
+
+    /// Only what the clients ask on their own about topics is paid from the allowance.
+    #[test]
+    fn a_question_for_the_newest_message_of_topics_is_known() {
+        let f = |all: serde_json::Value| -> Option<Vec<String>> {
+            let all: Vec<NostrFilter> = serde_json::from_value(all).unwrap();
+            newest_message_targets(&all)
+        };
+        let one = |id: &str| serde_json::json!({"kinds": [42], "#e": [id], "limit": 1});
+        assert_eq!(
+            f(serde_json::json!([one("a"), one("b")])),
+            Some(vec!["a".into(), "b".into()])
+        );
+        for other in [
+            serde_json::json!([]),
+            serde_json::json!([{"kinds": [42], "#e": ["a"], "limit": 50}]),
+            serde_json::json!([{"kinds": [42], "#e": ["a"]}]),
+            serde_json::json!([{"kinds": [42], "#e": ["a", "b"], "limit": 1}]),
+            serde_json::json!([{"kinds": [1], "#e": ["a"], "limit": 1}]),
+            serde_json::json!([one("a"), {"kinds": [42], "limit": 1}]),
+        ] {
+            assert_eq!(f(other.clone()), None, "{other}");
+        }
     }
 
     #[test]

@@ -68,18 +68,16 @@ pub(crate) const COUNT_ROLL_SECS: u64 = 600;
 
 /// A request ending before the snapshot is answered by subtracting the
 /// messages between its `until` and the snapshot, when that gap is at most
-/// this long; a longer gap is counted afresh in windows, not stored.
+/// this long; a longer gap is not served from the snapshot.
 pub(crate) const COUNT_SUBTRACT_MAX_GAP_SECS: u64 = 86_400;
 
 /// Smallest snapshot (total messages) kept in DO storage. Smaller counts are
 /// cheap to redo, and a random id (no messages) must never occupy storage.
 pub(crate) const COUNT_PERSIST_MIN: u64 = 200;
 
-/// Rows per window of a full count, and the pause between windows: a bound on
-/// the rows read per count, so one request cannot exhaust the database's time.
-/// D1 limits the total work over a period, not per statement, so small windows
-/// need the pause as well.
-pub(crate) const COUNT_WINDOW_ROWS: u32 = 2_000;
+/// The pause between the pieces of a count that is kept (`message_count`), so that
+/// other reads get their turn: D1 limits the work over a period, not only that of
+/// one statement.
 pub(crate) const COUNT_WINDOW_PAUSE_MS: u64 = 400;
 
 /// Longest one request spends building a first snapshot. The build is
@@ -87,32 +85,47 @@ pub(crate) const COUNT_WINDOW_PAUSE_MS: u64 = 400;
 /// completed over several requests, each answered "busy, try again".
 pub(crate) const COUNT_BUILD_BUDGET_MS: f64 = 6_000.0;
 
-/// A first snapshot part-way built: windows done so far up to (not
-/// including) `lo`, towards a fixed horizon `hi`.
+/// A snapshot part-way built, or brought up to date: what is counted so far, up to and
+/// including the message `after`, towards a fixed horizon `hi`.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct CountPartial {
     pub(crate) hi: u64,
-    pub(crate) lo: u64,
+    pub(crate) after: super::message_count::Key,
     pub(crate) groups: Vec<(String, u64)>,
     pub(crate) rows: Vec<NostrEvent>,
     /// More exception rows than a snapshot keeps: stop collecting them; the
     /// finished snapshot then has `exceptions: None`.
     pub(crate) overflow: bool,
+    /// Pieces counted so far, over all requests.
+    pub(crate) windows: u32,
 }
 
 impl CountPartial {
-    pub(crate) fn start(hi: u64) -> Self {
+    /// A first count up to `hi`, or `old` with what has come since.
+    pub(crate) fn start(old: Option<CountSnapshot>, hi: u64) -> Self {
+        let Some(old) = old else {
+            return Self {
+                hi,
+                after: super::message_count::start_of(0),
+                groups: Vec::new(),
+                rows: Vec::new(),
+                overflow: false,
+                windows: 0,
+            };
+        };
         Self {
             hi,
-            lo: 0,
-            groups: Vec::new(),
-            rows: Vec::new(),
-            overflow: false,
+            after: super::message_count::end_of(old.as_of),
+            groups: old.groups,
+            overflow: old.exceptions.is_none(),
+            rows: old.exceptions.unwrap_or_default(),
+            windows: old.windows,
         }
     }
 
-    /// Fold in one window's results.
+    /// Fold in one piece.
     pub(crate) fn absorb(&mut self, groups: &[(String, u64)], rows: Vec<NostrEvent>) {
+        self.windows = self.windows.saturating_add(1);
         self.groups = merge_groups(&self.groups, groups);
         if !self.overflow {
             self.rows.extend(rows);
@@ -129,14 +142,14 @@ impl CountPartial {
             as_of: self.hi,
             groups: self.groups,
             exceptions: if self.overflow { None } else { Some(self.rows) },
-            windows: 0,
+            windows: self.windows,
         }
     }
 }
 
 /// DO storage key of a part-built snapshot.
 pub(crate) fn partial_storage_key(key: &str) -> String {
-    format!("count_part:v1:{key}")
+    format!("count_part:v2:{key}")
 }
 
 /// Most snapshots kept in memory before the memory cache is emptied.
@@ -160,19 +173,12 @@ pub(crate) struct CountSnapshot {
     pub(crate) as_of: u64,
     pub(crate) groups: Vec<(String, u64)>,
     pub(crate) exceptions: Option<Vec<NostrEvent>>,
-    /// Windows the first build took (cost to redo); 0 for rolls and older
-    /// stored snapshots.
+    /// Pieces it was counted in (cost to redo); 0 for older stored snapshots.
     #[serde(default)]
     pub(crate) windows: u32,
 }
 
 impl CountSnapshot {
-    /// This snapshot, recording that its build took `windows` windows.
-    pub(crate) fn built_in(mut self, windows: u32) -> Self {
-        self.windows = windows;
-        self
-    }
-
     /// Total messages counted.
     pub(crate) fn total(&self) -> u64 {
         self.groups.iter().map(|(_, n)| n).sum()
@@ -215,8 +221,7 @@ pub(crate) enum CountPlan {
     /// The snapshot minus the messages created in `lo..=hi` (the request
     /// ends before the snapshot; the gap is small).
     Subtract { lo: u64, hi: u64 },
-    /// Count the request's range afresh, in windows, without storing it (the
-    /// request ends long before the snapshot).
+    /// Not from the snapshot (the request ends long before it).
     Fresh,
 }
 
@@ -245,17 +250,6 @@ pub(crate) fn subtract_groups(a: &[(String, u64)], b: &[(String, u64)]) -> Vec<(
             (ch.clone(), n.saturating_sub(minus))
         })
         .collect()
-}
-
-/// The bounds of the next full-count window: from `lo` up to `edge` (the
-/// `created_at` [`COUNT_WINDOW_ROWS`] rows on, `None` when fewer remain) or
-/// `hi`, and where the window after it starts (`None`: this is the last).
-/// Every message is in exactly one window, ties at an edge included.
-pub(crate) fn next_window(lo: u64, edge: Option<u64>, hi: u64) -> (u64, u64, Option<u64>) {
-    match edge {
-        Some(e) if e < hi => (lo, e, Some(e + 1)),
-        _ => (lo, hi, None),
-    }
 }
 
 /// Sum two grouped counts channel by channel, in first-seen order.
@@ -522,7 +516,7 @@ mod tests {
 
     #[test]
     fn a_partial_snapshot_accumulates_and_overflows_exceptions() {
-        let mut p = CountPartial::start(500);
+        let mut p = CountPartial::start(None, 500);
         p.absorb(&[("x".into(), 3)], vec![ev(1)]);
         p.absorb(&[("x".into(), 4), ("y".into(), 1)], vec![ev(1)]);
         let snap = p.clone().finish();
@@ -538,18 +532,7 @@ mod tests {
         p.absorb(&[], vec![ev(1)]);
         assert!(p.rows.is_empty());
         assert!(p.finish().exceptions.is_none());
-        assert_eq!(partial_storage_key("k"), "count_part:v1:k");
-    }
-
-    #[test]
-    fn windows_cover_the_range_once_ties_included() {
-        assert_eq!(next_window(0, Some(50), 100), (0, 50, Some(51)));
-        assert_eq!(next_window(51, None, 100), (51, 100, None));
-        // An edge at or past the end closes the range.
-        assert_eq!(next_window(51, Some(100), 100), (51, 100, None));
-        assert_eq!(next_window(51, Some(130), 100), (51, 100, None));
-        // Many rows sharing one timestamp: the window still advances.
-        assert_eq!(next_window(70, Some(70), 100), (70, 70, Some(71)));
+        assert_eq!(partial_storage_key("k"), "count_part:v2:k");
     }
 
     fn ev(content_len: usize) -> NostrEvent {
