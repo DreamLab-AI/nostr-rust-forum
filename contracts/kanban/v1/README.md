@@ -298,6 +298,16 @@ is approved, the move. `check_approved_entry` judges the move against the
    `other_text` and a move the relay refuses. It writes the current version
    without `pending_move`; other results for the same text then stand `open`.
 
+**Every version** a client writes, here and for any other change, carries the tags of
+the version it replaces that the client does not know: unchanged, in order, and
+as often as they are there (`KanbanCard::to_input`). The tags it does know (`d`,
+the board's `a`, `title`, `s`, `rank`, `p`, `due`, `pending_move`, `deleted`,
+`zone`) it writes itself, each once and `p` once for each assignee, so that a
+cleared one does not come back from a second tag of that name. A `due` that is
+not a number is kept until a due date is set. An `expiration` is carried over
+like any other tag, except onto a version with `deleted`: a deletion does not
+lapse and let an older version show again.
+
 If a check fails the client writes nothing. None needs a version the client saw
 earlier, so they hold after a reload or on another device.
 

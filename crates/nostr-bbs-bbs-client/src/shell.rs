@@ -116,7 +116,9 @@ fn TopBar() -> impl IntoView {
     let relay = expect_context::<RelayConnection>();
     let conn = relay.connection_state();
     let notifs = use_notification_store();
-    let unread_notifs = notifs.unread_count();
+    // Of an account that is only stored on this device the shell shows nothing:
+    // whoever is at the keyboard need not be its member.
+    let (unread_notifs, signed_in) = (notifs.unread_count(), auth.is_authenticated());
 
     let toggle_nav = move |_| {
         #[cfg(target_arch = "wasm32")]
@@ -198,7 +200,7 @@ fn TopBar() -> impl IntoView {
                     on:click=move |_| search.open_with(None)
                 >"⌕"</button>
 
-                <SubsTopBarButton />
+                {move || signed_in.get().then(|| view! { <SubsTopBarButton /> })}
 
                 <button
                     type="button"
@@ -209,7 +211,7 @@ fn TopBar() -> impl IntoView {
                 >
                     "🔔"
                     {move || {
-                        let n = unread_notifs.get();
+                        let n = if signed_in.get() { unread_notifs.get() } else { 0 };
                         (n > 0).then(|| view! {
                             <span class="tui-bnav-badge">{if n > 99 { "99+".into() } else { n.to_string() }}</span>
                         })
@@ -224,7 +226,7 @@ fn TopBar() -> impl IntoView {
                     on:click=move |_| prefs.cycle_theme()
                 >"◐"</button>
 
-                {move || match auth.pubkey().get() {
+                {move || match auth.member().get() {
                     Some(pk) => {
                         let pk_label = pk.clone();
                         let pk_nav = pk.clone();
@@ -282,7 +284,7 @@ fn Sidebar() -> impl IntoView {
             .count()
     });
 
-    let notif_unread = notifs.unread_count();
+    let (notif_unread, signed_in) = (notifs.unread_count(), auth.is_authenticated());
 
     view! {
         <aside
@@ -437,7 +439,7 @@ fn Sidebar() -> impl IntoView {
                     <span class="tui-side-glyph">"🔔"</span>
                     <span class="tui-side-label">"Notifications"</span>
                     {move || {
-                        let n = notif_unread.get();
+                        let n = if signed_in.get() { notif_unread.get() } else { 0 };
                         (n > 0).then(|| view! { <span class="tui-side-pill">{n}</span> })
                     }}
                 </button>
@@ -481,7 +483,7 @@ fn Sidebar() -> impl IntoView {
                     type="button"
                     class="tui-side-item"
                     class:active=move || {
-                        let me = auth.pubkey().get();
+                        let me = auth.member().get();
                         match router.route.get() {
                             Route::Members => true,
                             Route::Profile { pubkey } => me.as_deref() != Some(pubkey.as_str()),
@@ -495,7 +497,7 @@ fn Sidebar() -> impl IntoView {
                 </button>
                 // Your own profile, where "Edit Profile" lives: the top bar's
                 // name button is too narrow to read on a phone.
-                {move || auth.pubkey().get().map(|me| {
+                {move || auth.member().get().map(|me| {
                     let me_active = me.clone();
                     view! {
                         <button

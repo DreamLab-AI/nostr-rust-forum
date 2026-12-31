@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::stores::zones::{resolve_zone_param, zone_slug, Zone};
 use crate::utils::back_nav::ForumRoute;
+use crate::utils::web_storage::Area;
 
 /// The stored place: a canonical, base-relative forum route and the labels to
 /// show for it.
@@ -181,13 +182,9 @@ pub fn storage_key(pubkey: &str) -> String {
 
 // -- Storage (browser only) ---------------------------------------------------
 
-fn local_storage() -> Option<web_sys::Storage> {
-    web_sys::window().and_then(|w| w.local_storage().ok().flatten())
-}
-
 /// The resume point stored for `pubkey` on this device.
 pub fn load(pubkey: &str) -> Option<ResumePoint> {
-    let raw = local_storage()?.get_item(&storage_key(pubkey)).ok()??;
+    let raw = Area::Local.get(&storage_key(pubkey))?;
     ResumePoint::decode(&raw)
 }
 
@@ -197,21 +194,18 @@ pub fn remember(pubkey: &str, point: &ResumePoint) {
     if !is_resumable_route(&point.path) {
         return;
     }
-    let Some(storage) = local_storage() else {
-        return;
-    };
     let key = storage_key(pubkey);
     let value = point.encode();
-    if storage.get_item(&key).ok().flatten().as_deref() != Some(value.as_str()) {
-        let _ = storage.set_item(&key, &value);
+    if Area::Local.get(&key).as_deref() != Some(value.as_str()) {
+        Area::Local.set(&key, &value);
     }
 }
 
 /// Forget the signed-out account's resume point (sign-out clears per-identity
 /// state).
 pub fn clear_for_logout(pubkey: Option<&str>) {
-    if let (Some(pk), Some(storage)) = (pubkey, local_storage()) {
-        let _ = storage.remove_item(&storage_key(pk));
+    if let Some(pk) = pubkey {
+        Area::Local.remove(&storage_key(pk));
     }
 }
 

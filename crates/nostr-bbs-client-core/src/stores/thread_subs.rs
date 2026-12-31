@@ -74,6 +74,7 @@ use crate::stores::thread_subs_sync::{
     self as sync, LocalOnlyReason, Plan, PlanInput, RemoteSeen, SyncStatus, Trigger,
 };
 use crate::stores::zones::Zone;
+use crate::utils::web_storage::Area;
 use crate::zone_crypto::store::ZoneKeyStore;
 
 // -- Constants ----------------------------------------------------------------
@@ -988,12 +989,6 @@ pub(crate) fn sort_topics(topics: &mut [SubscribedTopic]) {
 
 // -- Persistence --------------------------------------------------------------
 
-/// Whether the subscriptions of `owner` may be written: only while the
-/// browser's stored session (`session`) is that account's.
-pub(crate) fn persist_allowed(session: Option<&str>, owner: &str) -> bool {
-    session.is_some_and(|s| s.eq_ignore_ascii_case(owner))
-}
-
 /// `owner`'s stored copy; empty when absent or unreadable.
 fn load_local(owner: &str, now_secs: u64) -> (Subs, Option<RemoteSeen>, u64) {
     match LocalStorage::get::<LocalDoc>(storage_key(owner)) {
@@ -1009,8 +1004,8 @@ fn load_local(owner: &str, now_secs: u64) -> (Subs, Option<RemoteSeen>, u64) {
 /// chance to reach it.
 pub fn clear_persisted_for_logout(pubkey: Option<&str>) {
     if let Some(pk) = pubkey {
-        LocalStorage::delete(storage_key(pk));
-        LocalStorage::delete(lock_key(pk));
+        Area::Local.remove(&storage_key(pk));
+        Area::Local.remove(&lock_key(pk));
     }
 }
 
@@ -1687,7 +1682,7 @@ impl ThreadSubsStore {
         let Some(owner) = memory.owner.clone() else {
             return;
         };
-        if !persist_allowed(crate::auth::persisted_session_pubkey().as_deref(), &owner) {
+        if !crate::auth::may_store_for(&owner) {
             return;
         }
         let next = Self::merged_with_stored(&memory, &owner);
@@ -1716,7 +1711,7 @@ impl ThreadSubsStore {
         let Some(owner) = self.me() else {
             return;
         };
-        if !persist_allowed(crate::auth::persisted_session_pubkey().as_deref(), &owner) {
+        if !crate::auth::may_store_for(&owner) {
             return;
         }
         if let Ok(mut doc) = LocalStorage::get::<LocalDoc>(storage_key(&owner)) {
@@ -3917,12 +3912,13 @@ mod tests {
 
     #[test]
     fn subscriptions_are_written_only_while_the_session_is_the_owners() {
+        use crate::auth::{may_store_for, store_session_for_tests as session};
         let a = "aa".repeat(32);
-        let b = "bb".repeat(32);
-        assert!(persist_allowed(Some(&a), &a));
-        assert!(persist_allowed(Some(&a.to_uppercase()), &a));
-        assert!(!persist_allowed(None, &a), "signed out in another tab");
-        assert!(!persist_allowed(Some(&b), &a), "another account signed in");
+        assert!(!may_store_for(&a), "signed out in another tab");
+        session(&a.to_uppercase());
+        assert!(may_store_for(&a));
+        session(&"bb".repeat(32));
+        assert!(!may_store_for(&a), "another account signed in");
     }
 
     #[test]

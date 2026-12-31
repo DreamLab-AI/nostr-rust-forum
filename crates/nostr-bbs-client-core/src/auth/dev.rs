@@ -10,8 +10,8 @@
 use leptos::prelude::*;
 use std::rc::Rc;
 
-use super::session::{save_privkey_session, StoredSession};
-use crate::auth::{AccountStatus, AuthPhase, AuthState, AuthStore, KeyPersistence};
+use super::session::StoredSession;
+use crate::auth::{AccountStatus, AuthStore, KeyPersistence};
 use crate::dm::DMMessage;
 use nostr_bbs_core::keys::{Keypair, SecretKey};
 use nostr_bbs_core::signer::{PrfSigner, Signer};
@@ -117,51 +117,32 @@ pub fn dev_login(store: &AuthStore, identity_index: usize) {
         .into(),
     );
 
+    if let Err(e) = store.make_way_for(&pubkey, &super::replace::Agreed::default()) {
+        web_sys::console::error_1(&format!("[dev-auth] {e}").into());
+        return;
+    }
+
     // Set privkey bytes
     store
         .privkey
         .set_value(Some(keypair.secret.as_bytes().to_vec()));
-    save_privkey_session(&privkey_hex, &pubkey, KeyPersistence::RememberFlag);
 
     // Build and store signer
     let signer: Rc<dyn Signer> = Rc::new(PrfSigner::new(keypair));
     store.signer.set_value(Some(SendWrapper::new(signer)));
 
-    let nickname = Some(identity.name.to_string());
-
     // Persist session so it survives page reloads (and isn't hijacked by
     // NIP-07 extension detection on restore).
     let stored = StoredSession {
-        version: 2,
-        public_key: Some(pubkey.clone()),
-        is_passkey: false,
-        is_nip07: false,
-        is_local_key: true,
-        extension_name: None,
-        nickname: nickname.clone(),
-        avatar: None,
-        account_status: AccountStatus::Complete,
-        nsec_backed_up: true,
-    };
-    store.save_session(&stored);
-
-    // Set auth state
-    store.state.set(AuthState {
-        state: AuthPhase::Authenticated,
-        pubkey: Some(pubkey.clone()),
-        is_authenticated: true,
         public_key: Some(pubkey),
-        nickname,
-        avatar: None,
-        error: None,
+        is_local_key: true,
+        nickname: Some(identity.name.to_string()),
         account_status: AccountStatus::Complete,
         nsec_backed_up: true,
-        is_ready: true,
-        is_nip07: false,
-        is_passkey: false,
-        is_local_key: true,
-        extension_name: None,
-    });
+        profile_is_own: true,
+        ..StoredSession::default()
+    };
+    store.open_session(stored, Some((&privkey_hex, KeyPersistence::RememberFlag)));
 }
 
 /// Apply dev zone access flags, bypassing the relay API call.

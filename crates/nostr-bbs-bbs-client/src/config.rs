@@ -236,7 +236,7 @@ const FORUM_SESSION_KEY: &str = "nostr_bbs_keys";
 /// Extract the viewer's public key from the forum client's stored-session JSON.
 ///
 /// Returns `None` when the session is absent or logged out (`publicKey` missing
-/// or empty). Only ever reads the PUBLIC key — never any private-key material.
+/// or empty), and the key in lower case. Only ever reads the PUBLIC key — never any private-key material.
 /// Consumed by the wasm `read_forum_session_pubkey` and the unit tests.
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 pub(crate) fn pubkey_from_session(json: &str) -> Option<String> {
@@ -246,7 +246,7 @@ pub(crate) fn pubkey_from_session(json: &str) -> Option<String> {
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(str::to_string)
+        .map(str::to_ascii_lowercase)
 }
 
 /// Whether the forum client's stored session was established via a NIP-07 browser
@@ -381,6 +381,11 @@ mod tests {
         let json = format!(r#"{{"_v":2,"publicKey":"{pk}","isNip07":true,"nickname":"x"}}"#);
         assert_eq!(pubkey_from_session(&json).as_deref(), Some(pk.as_str()));
         // Logged out / absent / malformed → None (no identity).
+        assert_eq!(
+            pubkey_from_session(r#"{"publicKey":"AB"}"#).as_deref(),
+            Some("ab"),
+            "in lower case"
+        );
         assert_eq!(pubkey_from_session(r#"{"_v":2,"publicKey":null}"#), None);
         assert_eq!(pubkey_from_session(r#"{"_v":2,"publicKey":"  "}"#), None);
         assert_eq!(pubkey_from_session(r#"{"_v":2}"#), None);
