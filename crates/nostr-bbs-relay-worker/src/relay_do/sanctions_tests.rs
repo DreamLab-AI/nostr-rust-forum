@@ -204,8 +204,9 @@ fn the_handler_asks_for_every_event() {
     let src = squeezed(include_str!("nip_handlers.rs"));
     let asked = src
         .find(
-            "ifletSome(reason)=self.sanction_refusal(session_id,&event,&sanction_subjects).await\
-             {Self::send_ok(ws,&event.id,false,reason);return;}",
+            "letrefused=super::private_senders::sender_refusal(self,&event,signed_in.as_deref(),\
+             &ingress,&sanction_subjects,);\
+             ifletSome(reason)=refused.await{Self::send_ok(ws,&event.id,false,reason);return;}",
         )
         .unwrap();
     assert!(asked < src.find("self.save_event(").unwrap());
@@ -243,10 +244,6 @@ impl Relay {
 }
 
 impl Standings for Relay {
-    fn signed_in(&self, _: u64) -> Option<String> {
-        self.signed_in.map(str::to_string)
-    }
-
     async fn owner(&self, key: &str) -> Result<Option<String>, LookupFailed> {
         self.looked_up("owner")?;
         let known = |(device, _, known): &&(&str, _, bool)| *device == key && *known;
@@ -304,7 +301,7 @@ fn answer(relay: &Relay, kind: u64, author: &str) -> Option<&'static str> {
     let owner = owner.filter(|_| needs_owner_lookup(kind) && !relay.revoked);
     let owner = owner.as_deref().unwrap_or(author);
     let subjects = super::super::nip_handlers::sanction_subjects(author, owner);
-    block_on(refusal(relay, 1, &event, &subjects))
+    block_on(refusal(relay, &event, relay.signed_in, &subjects))
 }
 
 /// The three sanctions on `who`, with the refusal each gives.
@@ -471,11 +468,17 @@ fn who_is_signed_in_is_read_from_the_connection() {
     assert_eq!(signed_in_on(&sessions, 2), None);
     assert_eq!(signed_in_on(&sessions, 3), None);
 
-    let src: String = include_str!("sanctions.rs").split_whitespace().collect();
-    assert!(src.contains(
-        "fnsigned_in(&self,session_id:u64)->Option<String>{\
-         signed_in_on(&self.sessions.borrow(),session_id)}"
-    ));
+    // The handler reads it once, for every rule of an event.
+    let src: String = include_str!("nip_handlers.rs").split_whitespace().collect();
+    let from = src.find("asyncfnhandle_event(").unwrap();
+    let handler = &src[from..from + src[from..].find("fnvalidate_event(").unwrap()];
+    let read = "letsigned_in=super::session::signed_in_on(&self.sessions.borrow(),session_id);";
+    assert_eq!(handler.matches(read).count(), 1);
+    assert_eq!(
+        handler.matches("session_id").count(),
+        2,
+        "its argument, and that"
+    );
 }
 
 /// Topic groups refuse by the answer they get, before they read or change any.

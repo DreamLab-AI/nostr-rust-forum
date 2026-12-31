@@ -29,6 +29,9 @@ lineage: distils legacy ADR-104 (gift-wrap recipient admission); cross-refs the 
 > connection. A one-time author has no sanction of its own, so for an ordinary gift wrap the connection decides. The passages
 > this replaces are marked below.
 
+> **Note 2026-12-30.** The recipient still decides who may be written to. Who may write is now asked as well, of whoever is
+> signed in on the connection: see [ADR-2058](ADR-2058-members-and-configured-services-send-private-messages.md).
+
 ## Context
 
 NIP-17/59 gift-wraps (kind 1059) are signed by a fresh ephemeral key per message, so the

@@ -8,10 +8,11 @@
 //! recipient is declared in configuration instead, so it survives a reset and is
 //! reviewable in the same file as the rest of the deployment.
 //!
-//! Declaring a recipient **only** lets the relay accept wraps addressed to it. It
-//! grants no cohort, no admin right and no zone key, and it does not widen what
-//! that key may *author*: its own events still go through the whitelist like
-//! anyone else's.
+//! Declaring a recipient lets the relay accept wraps addressed to it, from anyone,
+//! and lets a connection signed in with that key send private messages to members
+//! (ADR-2058). It grants no cohort, no admin right and no zone key, and it does not
+//! widen what that key may *author*: its own events still go through the whitelist
+//! like anyone else's.
 //!
 //! The deploy pipeline renders the list with [`ingress_relay_var`] into the relay
 //! worker's `INGRESS_RECIPIENTS` binding; the worker reads it back with
