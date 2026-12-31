@@ -1869,6 +1869,14 @@ impl ProfileHydration {
         wait_elapsed && !self.may_save()
     }
 
+    /// `event`, a save that started from `from`, is stored: the next save
+    /// starts from it, unless the page holds something else by now.
+    fn saved(&mut self, from: &Self, event: &NostrEvent) {
+        if self == from {
+            *self = Self::of(event);
+        }
+    }
+
     /// The kind-0 that replaces this one, with the managed fields changed.
     fn into_event(self, author: &str, managed: ManagedFields<'_>) -> UnsignedEvent {
         let (existing, carried) = match self {
@@ -1999,12 +2007,7 @@ fn publish_profile_metadata(
         // The page may be left before the relay answers: `try_`.
         match publish_replacement(&relay, &*signer, unsigned, "Profile not saved").await {
             Ok(saved) => {
-                // The next save starts from this one.
-                let _ = current.try_update(|c| {
-                    if *c == base {
-                        *c = ProfileHydration::of(&saved);
-                    }
-                });
+                let _ = current.try_update(|c| c.saved(&base, &saved));
                 auth.set_profile(&saved.pubkey, Some(name), (!pic.is_empty()).then_some(pic));
                 toasts.show(success_msg, ToastVariant::Success);
             }
@@ -2514,6 +2517,22 @@ mod tests {
             said,
             serde_json::json!({"name": "Mem", "display_name": "Mem", "lud16": "a@b"})
         );
+
+        // The next save starts from the one just stored.
+        let stored = NostrEvent {
+            created_at: event.created_at,
+            tags: event.tags.clone(),
+            content: event.content.clone(),
+            ..held.clone()
+        };
+        let mut page = ProfileHydration::of(&held);
+        page.saved(&ProfileHydration::of(&held), &stored);
+        let next = page.into_event("me", managed("Mem", "more"));
+        assert_eq!(next.created_at, held.created_at + 2);
+        assert_eq!(next.tags, held.tags);
+        let mut other = ProfileHydration::Pending;
+        other.saved(&ProfileHydration::of(&held), &stored);
+        assert_eq!(other, ProfileHydration::Pending, "another account's page");
 
         let first = ProfileHydration::NotFound.into_event("me", managed("Mem", ""));
         assert!(first.tags.is_empty() && first.created_at < held.created_at);

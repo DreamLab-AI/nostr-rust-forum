@@ -62,6 +62,25 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
   - An extension that writes its key, ids or signatures in capitals can be used, and so can a session stored with its public
     key in capitals. An answer that is not a valid signature has
     its own message (`relay::sign_in::SignIn::{SignerInvalid, SignerLate}`).
+- **A new version of a board card carries every tag that no field of the card speaks for**, unchanged and in order,
+  `nostr-bbs-core`, `nostr-bbs-client-core`, both clients. A tag that still says the same keeps its extra values, such as
+  the relay named beside an assignee. Tags the fields speak for are written once, from the fields.
+  - Breaking for Rust callers: `KanbanCard` and `CardInput` have a new field `tags`. Start a new version from
+    `KanbanCard::to_input`; for a new card leave `tags` empty.
+  - An edited card keeps its expiry, and the forum's edit form shows the date. A deletion carries no expiry over: it does not
+    lapse and let an older version of the card show again.
+- **On the BBS agents page a card is made once for each request and follows its case from there**, `nostr-bbs-bbs-client`. A
+  rationale or delegate being typed stays when receipts, risk levels, other requests or decisions on other cases arrive. A
+  decision on the same case takes the card and what was typed on it away. A newer version
+  of a request is a new card, because the words were about the one shown. What is typed also stays when the member opens
+  another tab of the page and comes back, and a case stays listed while something is typed for it, even when its risk level
+  turns out to be a hidden one.
+- **In the BBS, a post sent again after no answer goes to the same topic with the same quote**, `nostr-bbs-bbs-client`. A post
+  with another quote is a new one.
+- **In the BBS, the post a reply quotes is part of its draft**, `nostr-bbs-bbs-client`. It is there again with the text when
+  the member comes back to the topic, also after a reload, and a quote the member has removed stays removed.
+- **Only a private message that arrives after the member asked the poker house is taken for its answer**,
+  `nostr-bbs-client-core`.
 - **An answer is built only from events its reader may read**, `nostr-bbs-relay-worker`. No schema change.
   - Reports (kind 1984), channels and posts of a zone (40, 41, 42), private messages (4, 13, 14, 1059) and moderation events
     (30910 to 30916) do not count towards a limit or a count for anyone who may not read them, whatever the filter selects by
