@@ -815,6 +815,71 @@ fn counting_stops_at_the_budget() {
     assert!(next.topics.iter().all(|t| t.replies == Some(200)));
 }
 
+/// What some readers of the section may not read changes nothing in its answer,
+/// though a topic is one event short of a cap. One more event that all of them
+/// may read does.
+#[test]
+fn what_not_every_reader_may_read_uses_up_no_cap() {
+    let (r, other) = (hex(1), hex(9_999));
+    let topic = |reactions: u64, replies: u64| {
+        let mut events = vec![root(&r, C, &hex(7), 100)];
+        for n in 0..replies {
+            events.push(reply(&hex(10 + n), C, &r, &hex(8), 110 + n));
+        }
+        for n in 0..reactions {
+            let tags = vec![tag(&["e", &r]), tag(&["p", &hex(7)])];
+            events.push(ev(&hex(2_000 + n), &hex(6), 1_000 + n, 7, tags));
+        }
+        events
+    };
+    let hidden = [
+        (1984, vec![tag(&["e", &r])]),
+        (4, vec![tag(&["e", &r]), tag(&["p", &hex(7)])]),
+        (42, vec![tag(&["e", D, "", "root"]), tag(&["e", &r])]),
+        (
+            42,
+            vec![tag(&["e", D, "", "root"]), tag(&["e", &r, "", "reply"])],
+        ),
+        (7, vec![tag(&["e", &r]), tag(&["e", &other])]),
+        (1111, vec![tag(&["E", &other]), tag(&["e", &r])]),
+        (1111, vec![tag(&["a", "30301:x:y"]), tag(&["e", &r])]),
+        (1, vec![tag(&["e", &r])]),
+    ];
+    let reaction = (7, vec![tag(&["e", &r])]);
+    let walk = ACTIVITY_WALK_ROWS as u64 - 1;
+    for (reactions, replies) in [(walk, 1), (COUNT_VISIT_CAP - 21, 20)] {
+        let answers = |more: Option<&(u64, Vec<Vec<String>>)>| {
+            let mut events = topic(reactions, replies);
+            if let Some((kind, tags)) = more {
+                events.push(ev(&hex(50_000), &hex(6), 9_000, *kind, tags.clone()));
+            }
+            // Counted as it is asked, and by the count kept when first listed.
+            let live = db();
+            store(&live, &events);
+            let kept = db();
+            store(&kept, &events);
+            [
+                answer(&live, C),
+                stored_at(&kept, C, NOW).unwrap(),
+                stored_at(&kept, C, NOW).unwrap(),
+            ]
+            .map(|a| {
+                let t = &a.topics[0];
+                (t.last_at, t.last_pubkey.clone(), t.replies)
+            })
+        };
+        let before = answers(None);
+        for one in &before {
+            assert_eq!(one.2, Some(replies), "{reactions} reactions");
+            assert_eq!(one.0.is_some(), reactions == walk);
+        }
+        for more in &hidden {
+            assert_eq!(answers(Some(more)), before, "{reactions}: {more:?}");
+        }
+        assert_ne!(answers(Some(&reaction)), before, "{reactions}: at the cap");
+    }
+}
+
 #[test]
 fn a_walk_that_runs_out_reports_unknown_activity_not_a_wrong_one() {
     let c = db();
@@ -910,7 +975,7 @@ fn stats_cost_stops_growing_with_topic_size() {
 /// Aliases of the base tables in the statements: a `SCAN` of any of them is
 /// a full table scan. (`SCAN x` reads the bounded walk subquery, `SCAN jv`
 /// / `jt` / `js` the JSON table-valued functions.)
-const TABLE_ALIASES: [&str; 8] = ["events", "event_tags", "ev", "r", "t", "c", "w", "s"];
+const TABLE_ALIASES: [&str; 9] = ["events", "event_tags", "ev", "r", "t", "c", "w", "s", "o"];
 
 #[test]
 fn no_statement_scans_events_or_the_channel() {
