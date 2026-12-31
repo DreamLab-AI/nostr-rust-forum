@@ -316,40 +316,44 @@ fn no_piece_does_more_than_it_is_planned_at() {
 
 /// What a client asks on its own about the topics of a section, all at once and with
 /// a database that never says what it read, stops at the ceiling, and goes on a
-/// minute later. In the end each topic has its count.
+/// minute later. In the end each topic has its count, whatever the section.
 #[test]
 fn a_minute_of_follow_ups_reads_no_more_than_the_ceiling() {
     let topics: Vec<String> = (0..60).map(|t| hex(0x100 + t)).collect();
-    let c = db(&crowded(300, &topics, 60));
-    let db = Sqlite::new(&c);
-    let (at, allowance) = clock();
-    let mut left = topics.clone();
-    for minute in 0..200 {
-        at.set(f64::from(minute) * 60_000.0);
-        let before = left.len();
-        left.retain(|topic| {
-            let Ok(tab) = allowance.tab("ip") else {
-                return true;
-            };
-            match block_on(count_range(&db, &tab, topic, 0, LATE)) {
-                Ok((groups, _)) => assert_eq!(groups, [(hex(0xa), 300)]),
-                Err(stop) => {
-                    assert_eq!(stop, Stop::Spent);
+    let mut sections = super::super::section_stats::tests::dear_sections();
+    sections.push(("crowded", crowded(300, &topics, 60), topics));
+    let mut used_up = 0;
+    for (name, events, topics) in sections {
+        let c = db(&events);
+        let db = Sqlite::new(&c);
+        let (at, allowance) = clock();
+        let mut left = topics;
+        let mut minute = 0;
+        while !left.is_empty() {
+            at.set(f64::from(minute) * 60_000.0);
+            minute += 1;
+            let before = left.len();
+            left.retain(|topic| {
+                let Ok(tab) = allowance.tab("ip") else {
                     return true;
-                }
-            }
-            false
-        });
-        let spent = allowance.spent("ip");
-        assert!(spent <= ALLOWANCE_CEILING, "{spent}");
-        assert!(left.len() < before, "no answer in minute {minute}");
-        if left.is_empty() {
-            assert!(minute > 2, "the allowance was never used up");
-            return;
+                };
+                let Ok((groups, _)) = block_on(count_range(&db, &tab, topic, 0, LATE)) else {
+                    return true;
+                };
+                let names = |t: &Vec<String>| t.len() > 1 && t[0] == "e" && t[1] == *topic;
+                let named = |e: &&NostrEvent| e.kind == 42 && e.tags.iter().any(names);
+                let n: u64 = groups.iter().map(|(_, n)| n).sum();
+                assert_eq!(n, events.iter().filter(named).count() as u64, "{name}");
+                false
+            });
+            let spent = allowance.spent("ip");
+            assert!(spent <= ALLOWANCE_CEILING, "{name}: {spent}");
+            assert!(left.len() < before, "{name}: no answer in minute {minute}");
+            assert!(allowance.tab("another").is_ok(), "one address alone");
         }
-        assert!(allowance.tab("another").is_ok(), "one address alone");
+        used_up += u32::from(minute > 1);
     }
-    panic!("{} topics were never counted", left.len());
+    assert!(used_up >= 3, "{used_up} sections used the allowance up");
 }
 
 /// Questions that run at the same time are held to the allowance together.

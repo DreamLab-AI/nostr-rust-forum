@@ -834,6 +834,84 @@ fn an_answer_stops_at_the_budget_and_the_next_goes_on() {
     assert_eq!(known, 500);
 }
 
+/// Sections `C` that are dear to work out: what is stored, and the topics.
+pub(in super::super) fn dear_sections() -> Vec<(&'static str, Vec<NostrEvent>, Vec<String>)> {
+    const FIRST: u64 = 10_000;
+    let topics = |n: u64| -> Vec<String> { (0..n).map(|t| hex(1 + t)).collect() };
+    let roots = |of: &[String]| -> Vec<NostrEvent> {
+        let one = |(t, id): (usize, &String)| root(id, C, &hex(7), 100 + t as u64);
+        of.iter().enumerate().map(one).collect()
+    };
+    let names = |of: &[String]| -> Vec<Vec<String>> { of.iter().map(|t| tag(&["e", t])).collect() };
+    let many = |from: u64, n: u64, kind: u64, tags: &dyn Fn(u64) -> Vec<Vec<String>>| {
+        let one = |x: u64| ev(&hex(from + x), &hex(8), 1_000 + from + x, kind, tags(x));
+        (0..n).map(one).collect::<Vec<_>>()
+    };
+    let few = topics(40);
+    let section = |mut tags: Vec<Vec<String>>, at: usize, ch: &[&str]| {
+        tags.insert(at, tag(ch));
+        tags
+    };
+    let noted = section(names(&few), 0, &["e", C]);
+    let elsewhere = |x: u64| {
+        let set = &few[(x % 2) as usize * 20..][..20];
+        let mut tags = section(names(set), 0, &["e", D, "", "root"]);
+        tags.push(tag(&["e", C]));
+        tags
+    };
+    let last = section(names(&few), few.len(), &["e", C, "", "root"]);
+    let mut short = names(&few);
+    short.extend(vec![tag(&["e", "x"]); 850]);
+    let wide = topics(300);
+    let some = |x: u64| {
+        let from = (x % 5) as usize * 60;
+        section(names(&wide[from..from + 60]), 0, &["e", C])
+    };
+    let unmarked = many(FIRST, 300, 42, &|_| noted.clone());
+    let mut newer = unmarked.clone();
+    newer.extend(many(2 * FIRST, 900, 1, &|_| noted.clone()));
+    let mut sections = vec![
+        ("a", many(FIRST, 900, 1, &|_| noted.clone()), few.clone()),
+        ("b", many(FIRST, 1_500, 42, &elsewhere), few.clone()),
+        ("c", many(FIRST, 900, 42, &|_| last.clone()), few.clone()),
+        ("d", unmarked, few.clone()),
+        ("e", newer, few.clone()),
+        ("f", many(FIRST, 300, 42, &|_| short.clone()), few.clone()),
+        ("g", many(FIRST, 2_000, 1, &some), wide.clone()),
+    ];
+    for (_, events, topics) in &mut sections {
+        events.extend(roots(topics));
+    }
+    sections
+}
+
+/// The figures of a dear section are worked out within the ceiling, though the
+/// database never says what it read, and each is right or unknown.
+#[test]
+fn a_dear_section_is_answered_within_the_ceiling() {
+    for (name, events, topics) in dear_sections() {
+        let c = db();
+        store(&c, &events);
+        let truth = oracle(C, &events);
+        for _ in 0..3 {
+            let mut s = Sqlite::new(&c);
+            s.says = |_| None;
+            let mut meter = Meter::default();
+            let answer = block_on(compute_metered(&s, C, NOW, BOTH, &mut meter));
+            assert!(meter.rows <= ANSWER_ROWS_CEILING, "{name}: {}", meter.rows);
+            let answer = answer.unwrap().0.expect("the section exists");
+            assert_eq!(answer.topics.len(), topics.len(), "{name}: all listed");
+            for t in &answer.topics {
+                let true_ = truth.iter().find(|o| o.id == t.id).unwrap();
+                let replies = true_.reply_count as u64;
+                assert!(t.replies.is_none_or(|n| n == replies), "{name}: {t:?}");
+                let last = true_.last_activity;
+                assert!(t.last_at.is_none_or(|at| at == last), "{name}: {t:?}");
+            }
+        }
+    }
+}
+
 /// Whatever is stored, one answer reads at most [`ANSWER_ROWS_CEILING`] rows: no
 /// statement does more than it is reckoned at. SQLite does not say what it read, so
 /// this looks at the steps it took: a row takes fewer than [`STEPS`] of them here.

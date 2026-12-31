@@ -1532,4 +1532,4 @@ impl super::NostrRelayDO {
 
 #[cfg(test)]
 #[path = "section_stats_tests.rs"]
-mod tests;
+pub(super) mod tests;
