@@ -896,11 +896,11 @@ pub(in super::super) fn dear_sections() -> Vec<(&'static str, Vec<NostrEvent>, V
 }
 
 /// Replies that carry the topic mark hide no topic, however many are newer and
-/// whatever else they carry; many of them are of one second here.
+/// whatever else they carry. All are of one second here.
 #[test]
 fn marked_replies_hide_no_topic() {
     let mut events: Vec<NostrEvent> = (0..30)
-        .map(|t| root(&hex(1 + t), C, &hex(7), 100 + t))
+        .map(|t| root(&hex(1 + t), C, &hex(7), 1_000))
         .collect();
     for x in 0..5_000 {
         let mut tags = vec![
@@ -909,11 +909,15 @@ fn marked_replies_hide_no_topic() {
             tag(&["t", "topic"]),
         ];
         tags.extend(vec![tag(&["t", "x"]); if x % 2 == 0 { 30 } else { 0 }]);
-        events.push(ev(&hex(10_000 + x), &hex(8), 1_000 + x / 2_300, 42, tags));
+        events.push(ev(&hex(10_000 + x), &hex(8), 1_000, 42, tags));
     }
     let c = db();
     store(&c, &events);
     let mut s = Sqlite::new(&c);
+    // The listing ends when its share of the work is used up, and says so.
+    s.says = |_| Some(LISTING_ROWS_BUDGET * 3 / 4);
+    let cut = run(&s, C, true);
+    assert_eq!((cut.topics.len(), cut.truncated), (0, true));
     s.says = |_| None;
     let mut meter = Meter::default();
     let a = block_on(compute_metered(&s, C, NOW, BOTH, &mut meter)).unwrap();
