@@ -16,12 +16,16 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
     nobody. It says that the key can be got back only with that account's recovery key or passkey. Cancel, the first choice,
     changes nothing.
   - An installed app's key that was stored without its account is matched to its account. One that cannot be matched counts as
-    another account's.
+    another account's. A key record that no valid boot profile names cannot be opened by any app: it is nobody's key for this
+    rule, and is replaced without a question.
+  - An installed app's key is written in one step with its boot profile, and only if the account is still the one signed in
+    on this device and the app stored there is still the one that was there when the page asked.
   - The installed app asks before it opens as its own account in a browser where another account signed in last.
   - Logging out removes the stored keys of the account that logs out: in the browser, in the window and in the installed app.
-    A page load removes no key. Another account's key stays where it is until a sign-in asks and the member goes on. Until
-    then it signs nobody in but its own account, and no page says whose it is. A key whose account cannot be told counts as
-    another account's.
+    Another account's key stays where it is until a sign-in asks and the member goes on. Until then it signs nobody in but
+    its own account, and no page says whose it is. A key whose account cannot be told counts as another account's.
+  - A log-out waits up to half a second for the installed app's key to go. No app opens with that key from then on, and the
+    next page opened in this browser removes one that takes longer. A page load removes no other key.
   - A key kept for one window only is seen by that window only, so the question about it is asked there. It goes when the
     window closes.
   - A page that loads with another account's key kept beside the saved session ends that session, says so and leaves the key.
@@ -55,7 +59,8 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
     asks again only when a minute has passed since the extension answered.
   - A signature more than 590 seconds old is not sent, because the relay takes none over ten minutes old. The extension is
     asked once more at that moment. If that does not sign in either, the page says so and only its button asks again.
-  - An extension that writes its key, ids or signatures in capitals can be used. An answer that is not a valid signature has
+  - An extension that writes its key, ids or signatures in capitals can be used, and so can a session stored with its public
+    key in capitals. An answer that is not a valid signature has
     its own message (`relay::sign_in::SignIn::{SignerInvalid, SignerLate}`).
 - **A new version of a board card carries every tag that no field of the card speaks for**, unchanged and in order,
   `nostr-bbs-core`, `nostr-bbs-client-core`, both clients. A tag that still says the same keeps its extra values, such as
@@ -76,6 +81,13 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
   the member comes back to the topic, also after a reload, and a quote the member has removed stays removed.
 - **Only a private message that arrives after the member asked the poker house is taken for its answer**,
   `nostr-bbs-client-core`.
+- **An answer is built only from events its reader may read**, `nostr-bbs-relay-worker`. No schema change.
+  - Reports (kind 1984), channels and posts of a zone (40, 41, 42), private messages (4, 13, 14, 1059) and moderation events
+    (30910 to 30916) do not count towards a limit or a count for anyone who may not read them, whatever the filter selects by
+    and whether or not it names a kind. Who may read what is unchanged.
+  - A `COUNT` of messages that sit in more than eight channels is of what its reader may read, up to 10,000; more are given as
+    `approximate`.
+  - `GET /api/profile-stats` takes the newest 5,000 posts that the reader may read.
 
 ## [1.0.0-beta.30] — 2026-12-30
 

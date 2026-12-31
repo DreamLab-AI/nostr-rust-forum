@@ -410,9 +410,14 @@ pub(super) fn remove_keys(ending: &Ending) {
 // -- Session persistence helpers ----------------------------------------------
 
 /// The stored session, with only a name and picture that are its account's own.
+/// Its public key is in lower case, as everything it is compared with is: one
+/// can have been stored in capitals, as an extension gave it.
 pub(super) fn stored_session() -> Option<StoredSession> {
     let json: String = Area::Local.get_json(STORAGE_KEY)?;
-    let stored: StoredSession = serde_json::from_str(&json).ok()?;
+    let mut stored: StoredSession = serde_json::from_str(&json).ok()?;
+    if let Some(account) = &mut stored.public_key {
+        account.make_ascii_lowercase();
+    }
     Some(stored.with_own_profile())
 }
 

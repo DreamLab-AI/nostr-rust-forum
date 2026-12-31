@@ -6,8 +6,12 @@
 //! another one in, making a new account, and storing an installed app's key all
 //! remove what was there, and that may be the only copy of the key. So none of
 //! them does it before the member has said so. Nothing else removes it: a
-//! log-out removes the key of the account that logs out, and a page load none.
-//! Until then it is used for nobody but its own account.
+//! log-out removes the key of the account that logs out, and a page load none
+//! but one that a log-out had no time for. Until then it is used for nobody but
+//! its own account.
+//!
+//! An app's key record that no valid boot profile names is not such a key:
+//! nothing can open it, so it is replaced without a question.
 //!
 //! [`clear_the_way`] asks, [`Agreed`] is the answer, and
 //! `AuthStore::make_way_for` refuses to remove the key of any account that the
@@ -18,6 +22,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use leptos::prelude::*;
+use serde::{Deserialize, Serialize};
 
 use super::same;
 use super::session::stored_key_accounts;
@@ -112,7 +117,7 @@ async fn ask(about: About) -> bool {
 pub(crate) type Holder = Option<String>;
 
 /// Whose keys the member has agreed to remove.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Agreed(Vec<Holder>);
 
 impl Agreed {
@@ -126,14 +131,23 @@ impl Agreed {
     }
 
     /// The member agrees to the removal of these keys.
-    pub(super) fn to(holders: Vec<Holder>) -> Self {
+    pub(crate) fn to(holders: Vec<Holder>) -> Self {
         Self(holders)
     }
 
     /// Cover the key of `account` too.
-    pub(super) fn add(&mut self, account: Option<String>) {
+    pub(crate) fn add(&mut self, account: Option<String>) {
         if let Some(account) = account {
-            self.0.push(Some(account));
+            self.add_all(&Self(vec![Some(account)]));
+        }
+    }
+
+    /// Cover every key that `other` covers too.
+    pub(crate) fn add_all(&mut self, other: &Self) {
+        for holder in &other.0 {
+            if !self.covers(holder.as_deref()) {
+                self.0.push(holder.clone());
+            }
         }
     }
 
@@ -174,11 +188,10 @@ pub(super) async fn clear_the_way(
     }
 }
 
-/// Whether the installed app's stored key may be replaced or removed by
-/// `account`: it is theirs, there is none, or the member agrees. What comes back
-/// covers `account` and what they agreed to; `None`: they did not.
-pub(crate) async fn may_take_app_key(account: &str) -> Option<Agreed> {
-    let mut agreed = Agreed(vec![Some(account.to_string())]);
+/// Whether the installed app's stored key may be replaced or removed: `agreed`
+/// covers it, there is none that any app could open, or the member agrees. What
+/// comes back covers that too; `None`: they did not.
+pub(crate) async fn may_take_app_key(mut agreed: Agreed) -> Option<Agreed> {
     loop {
         bake::name_account().await;
         let Some(of) = bake::boot_profile().map(|p| p.pubkey) else {
@@ -210,7 +223,7 @@ mod tests {
     use crate::auth::{AppOpened, AuthStore, KeyPersistence, PriorIdentity};
     use crate::boot_profile::{BootProfile, BOOTPROFILE_KEY};
     use crate::utils::bake::for_tests::{raw as app_secret, store as store_app_record};
-    use crate::utils::host::virtual_time;
+    use crate::utils::host::{self, virtual_time};
     use crate::utils::web_storage::{everything, refuse_writes_at, Area};
     use std::future::Future;
     use std::pin::Pin;
@@ -229,6 +242,11 @@ mod tests {
         nostr_bbs_core::keys::pubkey_hex(&secret(n)).unwrap()
     }
 
+    /// Member `n` agrees to the removal of their own key.
+    fn own(n: u8) -> Agreed {
+        Agreed::to(vec![Some(account(n))])
+    }
+
     /// An installed app with member `n`'s key, whose profile names `named`.
     fn install_app(n: Option<u8>, named: Option<u8>) {
         store_app_record(n.map(secret));
@@ -242,6 +260,7 @@ mod tests {
             area.remove(&key);
         }
         store_app_record(None);
+        bake::for_tests::opens_after(0);
         STARTED.with(|s| s.borrow_mut().clear());
         ASKED.with(|a| a.set(None));
         ANSWER.with(|a| a.borrow_mut().take());
@@ -512,7 +531,7 @@ mod tests {
                 if let Some(n) = of {
                     install_app(Some(n), None);
                 }
-                let may = start(async { may_take_app_key(&account(2)).await });
+                let may = start(async { may_take_app_key(own(2)).await });
                 assert_eq!(asked().is_some(), asks);
                 if asks {
                     reply(false);
@@ -521,13 +540,13 @@ mod tests {
             }
             // One that does not say whose it is counts as somebody else's.
             install_app(None, None);
-            let may = start(async { may_take_app_key(&account(2)).await });
+            let may = start(async { may_take_app_key(own(2)).await });
             assert_eq!(asked(), Some(REMOVE));
             reply(true);
             assert!(may.borrow().as_ref().unwrap().is_some());
             // A third account's, stored while the member was asked.
             install_app(Some(1), None);
-            let may = start(async { may_take_app_key(&account(2)).await });
+            let may = start(async { may_take_app_key(own(2)).await });
             install_app(Some(3), Some(3));
             reply(true);
             assert_eq!(asked(), Some(REMOVE), "asked again");
@@ -569,6 +588,180 @@ mod tests {
             let forgot = start(async { bake::forget_app_key(&account(2)).await });
             assert!(asked().is_none() && matches!(*forgot.borrow(), Some(Ok(()))));
             assert!(app_secret().is_none());
+        });
+    }
+
+    type Stored = Rc<RefCell<Option<Result<(), bake::BakeError>>>>;
+    fn store_app(n: u8) -> Stored {
+        start(async move { bake::bake(&secret(n), "z").await })
+    }
+
+    #[test]
+    fn the_app_s_key_is_stored_only_for_the_account_signed_in() {
+        Owner::new().with(|| {
+            for signed_in in [None, Some(1)] {
+                empty_device();
+                if let Some(n) = signed_in {
+                    save_session(&session_of(n, "key"));
+                    install_app(Some(n), Some(n));
+                }
+                let stored = store_app(2);
+                assert!(asked().is_none(), "nothing to ask about");
+                let refused = matches!(*stored.borrow(), Some(Err(bake::BakeError::NotSignedIn)));
+                assert!(refused, "{signed_in:?}");
+                assert_eq!(app_secret(), signed_in.map(secret));
+            }
+            empty_device();
+            save_session(&session_of(2, "key"));
+            assert!(matches!(*store_app(2).borrow(), Some(Ok(()))));
+            assert_eq!(app_secret(), Some(secret(2)));
+            assert_eq!(bake::baked_pubkey(), Some(account(2)));
+        });
+    }
+
+    #[test]
+    fn what_changed_while_the_app_s_key_was_made_stays_as_it_is() {
+        // What another window does meanwhile, the key then stored and the
+        // account its boot profile names.
+        type Case = (fn(), Option<u8>, Option<u8>);
+        let cases: [Case; 5] = [
+            // Another account takes over, with and without its app.
+            (
+                || {
+                    save_session(&session_of(3, "key"));
+                    install_app(Some(3), Some(3));
+                },
+                Some(3),
+                Some(3),
+            ),
+            (|| save_session(&session_of(3, "key")), Some(2), Some(2)),
+            // Somebody's key turns up, or the member's own again.
+            (|| install_app(Some(3), Some(3)), Some(3), Some(3)),
+            (|| store_app_record(Some(secret(2))), Some(2), Some(2)),
+            // The member forgets the app; its key goes after its profile.
+            (|| Area::Local.remove(BOOTPROFILE_KEY), Some(2), None),
+        ];
+        Owner::new().with(|| {
+            for (n, (meanwhile, key, named)) in cases.into_iter().enumerate() {
+                empty_device();
+                save_session(&session_of(2, "key"));
+                install_app(Some(2), Some(2));
+                bake::for_tests::meanwhile(meanwhile);
+                let stored = store_app(2);
+                let left = bake::boot_profile();
+                assert!(matches!(*stored.borrow(), Some(Err(_))), "case {n}");
+                assert_eq!(app_secret(), key.map(secret), "case {n}");
+                assert_eq!(left.and_then(|p| p.pubkey), named.map(account), "case {n}");
+            }
+        });
+    }
+
+    #[test]
+    fn a_key_stored_while_the_question_is_open_is_asked_about_too() {
+        Owner::new().with(|| {
+            empty_device();
+            save_session(&session_of(2, "key"));
+            install_app(Some(1), Some(1));
+            let stored = store_app(2);
+            assert_eq!(asked(), Some(REMOVE));
+            install_app(Some(3), Some(3));
+            reply(true);
+            assert_eq!(asked(), Some(REMOVE), "about the third account");
+            reply(true);
+            assert!(asked().is_none(), "once for each");
+            assert!(matches!(*stored.borrow(), Some(Ok(()))));
+            assert_eq!(app_secret(), Some(secret(2)));
+        });
+    }
+
+    #[test]
+    fn a_boot_profile_that_is_refused_leaves_the_app_as_it_was() {
+        Owner::new().with(|| {
+            for before in [None, Some(2)] {
+                empty_device();
+                save_session(&session_of(2, "key"));
+                if let Some(n) = before {
+                    install_app(Some(n), Some(n));
+                }
+                let there = bake::boot_profile();
+                refuse_writes_at(Some(BOOTPROFILE_KEY));
+                let stored = store_app(2);
+                refuse_writes_at(None);
+                assert!(matches!(*stored.borrow(), Some(Err(_))));
+                assert_eq!(app_secret(), before.map(secret));
+                assert_eq!(bake::boot_profile(), there);
+            }
+        });
+    }
+
+    #[test]
+    fn a_session_stored_in_capitals_is_its_account_s() {
+        Owner::new().with(|| {
+            for kind in ["key", "passkey"] {
+                empty_device();
+                let mut session = session_of(2, kind);
+                session.public_key = Some(account(2).to_uppercase());
+                save_session(&session);
+                Area::Local.set(KEY, &hexed(2));
+                let auth = page();
+                assert_eq!(auth.state.get_untracked().pubkey, Some(account(2)));
+                assert_eq!(auth.state.get_untracked().is_authenticated, kind == "key");
+                assert_eq!(crate::auth::persisted_session_pubkey(), Some(account(2)));
+            }
+        });
+    }
+
+    #[test]
+    fn a_passkey_s_key_is_never_stored() {
+        Owner::new().with(|| {
+            for stay in [true, false] {
+                empty_device();
+                let auth = page();
+                assert_eq!(*WAYS[1].1(auth).borrow(), Some(Ok(())));
+                assert!(auth.get_privkey_bytes().is_some(), "it signs with it");
+                auth.set_remember_me(stay);
+                assert!(holders_but(None).is_empty(), "stay signed in: {stay}");
+            }
+            // A pasted one is, where the member says.
+            empty_device();
+            let auth = page();
+            assert_eq!(*WAYS[2].1(auth).borrow(), Some(Ok(())));
+            auth.set_remember_me(true);
+            assert_eq!(Area::Local.get(KEY), Some(hexed(2)));
+        });
+    }
+
+    #[test]
+    fn a_key_that_no_boot_profile_names_is_replaced_without_a_question() {
+        let not_valid = [
+            None,
+            Some(r#"{"v":2,"mode":"zone-app","zone":"z","created_at":1}"#),
+            Some(r#"{"v":1,"mode":"zone-app","zone":" ","created_at":1}"#),
+            Some("not json"),
+        ];
+        Owner::new().with(|| {
+            for profile in not_valid {
+                empty_device();
+                store_app_record(Some(secret(1)));
+                if let Some(json) = profile {
+                    Area::Local.set_json(BOOTPROFILE_KEY, json);
+                }
+                // Nothing opens it.
+                let opened = open_app(page());
+                assert_eq!(*opened.borrow(), Some(AppOpened::NoKey), "{profile:?}");
+                save_session(&session_of(2, "key"));
+                let stored = store_app(2);
+                assert!(asked().is_none(), "{profile:?}");
+                assert!(matches!(*stored.borrow(), Some(Ok(()))), "{profile:?}");
+                assert_eq!(app_secret(), Some(secret(2)));
+            }
+            // One that opens is asked about, whoever's it is said to be.
+            empty_device();
+            install_app(Some(1), None);
+            assert_eq!(*open_app(page()).borrow(), Some(AppOpened::Yes));
+            save_session(&session_of(2, "key"));
+            let _stored = store_app(2);
+            assert_eq!(asked(), Some(REMOVE));
         });
     }
 
@@ -679,6 +872,95 @@ mod tests {
                 assert_eq!(bake::boot_profile().is_some(), stays);
                 assert_eq!(crate::auth::persisted_session_pubkey(), None);
             }
+        });
+    }
+
+    /// Let `ms` pass, for the tasks of [`start`] too.
+    fn pass(ms: u64) {
+        virtual_time::advance(ms);
+        go_on_with_tasks();
+    }
+
+    #[test]
+    fn a_log_out_opens_the_app_s_storage_once() {
+        Owner::new().with(|| {
+            for named in [None, Some(2)] {
+                empty_device();
+                let auth = member_2_in("passkey");
+                install_app(Some(2), named);
+                bake::for_tests::opens_after(250);
+                let _ = auth.clear_session(None);
+                assert!(bake::is_noted());
+                pass(u64::from(crate::auth::UNBAKE_WAIT_MS) - 1);
+                assert_eq!(app_secret(), None, "{named:?}");
+                assert_eq!(bake::boot_profile(), None);
+                assert!(!bake::is_noted());
+            }
+        });
+    }
+
+    #[test]
+    fn the_next_page_removes_the_app_s_key_that_a_log_out_had_no_time_for() {
+        // The app's key, the account its boot profile names, and the key a
+        // third account stores before the next page looks.
+        for (named, stored_since) in [(None, None), (Some(2), None), (Some(2), Some(3))] {
+            Owner::new().with(|| {
+                empty_device();
+                let auth = member_2_in("passkey");
+                install_app(Some(2), named);
+                bake::for_tests::opens_after(600);
+                let _ = auth.clear_session(None);
+                pass(u64::from(crate::auth::UNBAKE_WAIT_MS));
+                virtual_time::close_page();
+                assert_eq!(app_secret(), Some(secret(2)), "still there");
+                // No app opens with it.
+                bake::for_tests::opens_after(0);
+                assert_eq!(*open_app(page()).borrow(), Some(AppOpened::NoKey));
+                if let Some(n) = stored_since {
+                    install_app(Some(n), Some(n));
+                }
+                start(bake::finish_forgetting());
+                assert_eq!(app_secret(), stored_since.map(secret));
+                assert_eq!(bake::baked_pubkey(), stored_since.map(account));
+                assert!(!bake::is_noted());
+            });
+        }
+    }
+
+    #[test]
+    fn a_key_stored_again_is_not_removed_by_an_earlier_log_out() {
+        Owner::new().with(|| {
+            empty_device();
+            let auth = member_2_in("passkey");
+            install_app(Some(2), Some(2));
+            bake::for_tests::opens_after(600);
+            let _ = auth.clear_session(None);
+            virtual_time::close_page();
+            // The next page waits for its storage when the member, signed in
+            // again, installs the app again.
+            host::spawn_local(bake::finish_forgetting());
+            virtual_time::settle();
+            bake::for_tests::opens_after(0);
+            save_session(&session_of(2, "key"));
+            assert!(matches!(*store_app(2).borrow(), Some(Ok(()))));
+            virtual_time::advance(601);
+            assert_eq!(app_secret(), Some(secret(2)));
+            assert_eq!(bake::baked_pubkey(), Some(account(2)));
+        });
+    }
+
+    #[test]
+    fn an_app_is_installed_while_the_last_one_s_key_is_being_removed() {
+        Owner::new().with(|| {
+            empty_device();
+            save_session(&session_of(2, "key"));
+            install_app(Some(1), Some(1));
+            let going = bake::start_forgetting(&bake::Ending::Agreed(own(1)));
+            // Its key goes while the next one is made.
+            bake::for_tests::meanwhile(|| store_app_record(None));
+            assert!(matches!(*store_app(2).borrow(), Some(Ok(()))));
+            start(async { bake::forget_record(going).await });
+            assert_eq!(app_secret(), Some(secret(2)));
         });
     }
 

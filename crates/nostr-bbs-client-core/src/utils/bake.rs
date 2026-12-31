@@ -12,7 +12,7 @@
 //!   `exportKey`/`wrapKey` throw and the raw AES bytes never reach JS), stored
 //!   as a live structured-clone handle in IndexedDB `BAKED_DB`/`BAKED_STORE`
 //!   under `BAKED_RECORD_ID`.
-//! - The AES-GCM ciphertext of the 32-byte secret ([`WrappedKeyEnvelope`],
+//! - The AES-GCM ciphertext of the 32-byte secret ([`WrappedKeyEnvelope`](crate::boot_profile::WrappedKeyEnvelope),
 //!   per-record random 12-byte IV), stored in the same record.
 //! - A non-secret [`BootProfile`] in localStorage (`BOOTPROFILE_KEY`) naming the
 //!   bound zone and bake time — the BBS boot reads it to enter one-shot mode.
@@ -22,34 +22,27 @@
 //! are full compromise — WebCrypto does not protect against XSS. The consent copy
 //! states this plainly; CSP/Trusted Types are separate hardening.
 //!
-//! wasm-only: every call touches `web-sys` Crypto/SubtleCrypto/IndexedDB. Pure
-//! helpers (hex envelope, boot-profile construction) are unit-tested below.
+//! WebCrypto and IndexedDB are in `bake/browser.rs`; off the browser
+//! `bake/for_tests.rs` stands in for them, so who may store and remove a key is
+//! decided in code that an ordinary `cargo test` runs.
 
+use serde::{Deserialize, Serialize};
+
+use crate::auth::Agreed;
+use crate::boot_profile::{BootProfile, BOOTPROFILE_KEY};
 use crate::utils::web_storage::Area;
-use gloo::storage::{LocalStorage, Storage};
-use wasm_bindgen::closure::Closure;
-use wasm_bindgen::{JsCast, JsValue};
-use wasm_bindgen_futures::JsFuture;
-use web_sys::{
-    IdbDatabase, IdbObjectStoreParameters, IdbOpenDbRequest, IdbRequest, IdbTransactionMode,
-};
 
-use crate::boot_profile::{
-    BootProfile, WrappedKeyEnvelope, AES_ALG, AES_IV_LEN, AES_KEY_BITS, BAKED_DB, BAKED_RECORD_ID,
-    BAKED_STORE, BOOTPROFILE_KEY,
-};
+#[cfg(target_arch = "wasm32")]
+mod browser;
+#[cfg(target_arch = "wasm32")]
+use browser as platform;
 
-/// Field names inside the IndexedDB record (local to this crate + the BBS
-/// unwrap path; not part of the cross-crate wire contract, but kept in sync
-/// with `nostr-bbs-bbs-client::pwa`).
-const REC_ID: &str = "id";
-const REC_WRAP_KEY: &str = "wrapKey";
-const REC_ENVELOPE: &str = "envelope";
-const ENV_IV_HEX: &str = "iv_hex";
-const ENV_CT_HEX: &str = "ct_hex";
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod for_tests;
+#[cfg(not(target_arch = "wasm32"))]
+use for_tests as platform;
 
-/// IndexedDB schema version for `BAKED_DB`.
-const BAKED_DB_VERSION: u32 = 1;
+use platform::Records;
 
 // ---------------------------------------------------------------------------
 // Errors
@@ -74,10 +67,12 @@ pub enum BakeError {
     /// Another window has signed another account in, or signed this one out.
     #[error("this account is no longer the one signed in on this device")]
     NotSignedIn,
-}
-
-fn js_err(v: JsValue) -> BakeError {
-    BakeError::Js(format!("{v:?}"))
+    /// Another window has stored or removed an installed app's key since this
+    /// one looked.
+    #[error(
+        "the app stored on this device was changed from another window; nothing was changed here"
+    )]
+    ChangedMeanwhile,
 }
 
 // ---------------------------------------------------------------------------
@@ -94,165 +89,183 @@ fn js_err(v: JsValue) -> BakeError {
 /// durable buffer here.
 ///
 /// There is one record: when it holds another account's key, the member is
-/// asked before it is overwritten.
+/// asked before it is overwritten. The write looks again, in its own
+/// transaction: it changes nothing unless the account is still the one signed in
+/// on this device and what is stored is still what the member was asked about.
 pub async fn bake(secret: &[u8; 32], zone_id: &str) -> Result<(), BakeError> {
     let account =
         nostr_bbs_core::keys::pubkey_hex(secret).map_err(|e| BakeError::Storage(e.to_string()))?;
-    if crate::auth::may_take_app_key(&account).await.is_none() {
-        return Err(BakeError::Declined);
-    }
     if !crate::auth::may_store_for(&account) {
         return Err(BakeError::NotSignedIn);
     }
-    let crypto = web_sys::window()
-        .and_then(|w| w.crypto().ok())
-        .ok_or(BakeError::NoCrypto)?;
-    let subtle = crypto.subtle();
-
-    // (1) Non-extractable AES-256-GCM wrapping key.
-    let gen_algo = js_object(&[(&"name".into(), &AES_ALG.into())]);
-    js_sys::Reflect::set(&gen_algo, &"length".into(), &JsValue::from(AES_KEY_BITS))
-        .map_err(js_err)?;
-    let usages = js_sys::Array::of2(&"encrypt".into(), &"decrypt".into());
-    let key_promise = subtle
-        .generate_key_with_object(&gen_algo, false, &usages)
-        .map_err(js_err)?;
-    let wrap_key = JsFuture::from(key_promise).await.map_err(js_err)?;
-    let wrap_key: web_sys::CryptoKey = wrap_key.dyn_into().map_err(js_err)?;
-
-    // (2) Per-record random 12-byte IV.
-    let mut iv = [0u8; AES_IV_LEN];
-    crypto
-        .get_random_values_with_u8_array(&mut iv)
-        .map_err(js_err)?;
-
-    // (3) AES-GCM encrypt of the raw secret → ciphertext (secret + GCM tag).
-    let enc_algo = js_object(&[(&"name".into(), &AES_ALG.into())]);
-    let iv_view = js_sys::Uint8Array::from(&iv[..]);
-    js_sys::Reflect::set(&enc_algo, &"iv".into(), &iv_view).map_err(js_err)?;
-    let ct_promise = subtle
-        .encrypt_with_object_and_u8_array(&enc_algo, &wrap_key, &secret[..])
-        .map_err(js_err)?;
-    let ct_buf = JsFuture::from(ct_promise).await.map_err(js_err)?;
-    let ct = js_sys::Uint8Array::new(&ct_buf).to_vec();
-
-    let envelope = WrappedKeyEnvelope {
-        iv_hex: hex::encode(iv),
-        ct_hex: hex::encode(&ct),
+    let records = Records::open().await?;
+    let mut agreed = Agreed::to(vec![Some(account.clone())]);
+    let seen = loop {
+        let before = records.look().await?;
+        agreed = crate::auth::may_take_app_key(agreed)
+            .await
+            .ok_or(BakeError::Declined)?;
+        if records.look().await?.is_still(&before) {
+            break before;
+        }
     };
-
-    // (4) Persist the live CryptoKey handle + ciphertext in IndexedDB. The key
-    // is stored as a structured-clone handle (preserves non-extractable), never
-    // as bytes.
-    let db = open_baked_db().await.map_err(js_err)?;
-    put_record(&db, &wrap_key, &envelope)
-        .await
-        .map_err(js_err)?;
-    db.close();
-
-    // (5) BootProfile last — its presence in localStorage is the "installed"
-    // signal the BBS boot and this crate's `is_baked()` key off.
+    let key = platform::wrap(secret).await?;
     // Bind the profile to the baked identity (public pubkey only) so an
     // account switch is detectable (see [`baked_pubkey`]).
-    let profile = BootProfile::new(zone_id.to_string(), js_now_secs()).with_pubkey(account);
-    let json = serde_json::to_string(&profile).map_err(|e| BakeError::Storage(e.to_string()))?;
-    LocalStorage::set(BOOTPROFILE_KEY, json).map_err(|e| BakeError::Storage(format!("{e:?}")))?;
+    let now = (crate::utils::host::now_ms() / 1000.0) as i64;
+    let profile = BootProfile::new(zone_id.to_string(), now).with_pubkey(account.clone());
+    let profile = serde_json::to_string(&profile).map_err(|e| BakeError::Storage(e.to_string()))?;
+    records
+        .replace(&key, |there| {
+            may_replace(&account, &seen, there)?;
+            Ok(profile)
+        })
+        .await
+}
 
+/// The installed app as it is stored.
+#[derive(Clone, Debug, PartialEq)]
+struct Stored {
+    /// What tells its key record from the next: the initialisation vector.
+    /// `None` when there is no record. Empty for one without.
+    record: Option<String>,
+    profile: Option<BootProfile>,
+}
+
+impl Stored {
+    /// Whether this is still the same app. A key record that no valid boot
+    /// profile names is no app: nothing can open it, so it may come and go.
+    fn is_still(&self, seen: &Self) -> bool {
+        (self.profile.is_none() && seen.profile.is_none()) || self == seen
+    }
+}
+
+/// Whether `account` may put its key where it has `seen` what is there `now`.
+fn may_replace(account: &str, seen: &Stored, now: &Stored) -> Result<(), BakeError> {
+    if !crate::auth::may_store_for(account) {
+        return Err(BakeError::NotSignedIn);
+    }
+    if !now.is_still(seen) {
+        return Err(BakeError::ChangedMeanwhile);
+    }
     Ok(())
+}
+
+/// Write the boot profile, whose presence in localStorage is the "installed"
+/// signal the BBS boot and this crate's `is_baked()` key off.
+fn write_boot_profile(profile: &str) -> Result<(), BakeError> {
+    if Area::Local.set_json(BOOTPROFILE_KEY, profile) {
+        // The key that was to be removed is the one just replaced.
+        Area::Local.remove(LEAVING_KEY);
+        Ok(())
+    } else {
+        Err(BakeError::Storage("the browser refused it".into()))
+    }
 }
 
 /// "Forget this device", for `account`: remove the installed app's key. When it
 /// is another account's, the member is asked first.
 pub async fn forget_app_key(account: &str) -> Result<(), BakeError> {
-    let Some(agreed) = crate::auth::may_take_app_key(account).await else {
+    let own = Agreed::to(vec![Some(account.to_string())]);
+    let Some(agreed) = crate::auth::may_take_app_key(own).await else {
         return Err(BakeError::Declined);
     };
-    let ending = Ending::Agreed(agreed);
-    let named = forget_boot_profile(&ending);
-    forget_record(&ending, named).await
+    forget_record(start_forgetting(&Ending::Agreed(agreed))).await
 }
 
-/// Delete the key record after [`forget_boot_profile`], which gave `named`.
+/// localStorage key of the note that [`start_forgetting`] leaves.
+const LEAVING_KEY: &str = "nostr_bbs_app_key_leaving";
+
+/// What a sign-out has still to remove: the installed app's key record, if its
+/// key is one of these accounts'. Written down until that is done, because
+/// storage can be slower than the page is there: the next page then does it.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Leaving {
+    who: Agreed,
+    /// The account that the boot profile named.
+    named: Option<String>,
+}
+
+fn noted() -> Option<Leaving> {
+    let json: String = Area::Local.get_json(LEAVING_KEY)?;
+    serde_json::from_str(&json).ok()
+}
+
+/// Whether a key is still to be removed, and the next page knows it.
+pub(crate) fn is_noted() -> bool {
+    noted().is_some()
+}
+
+/// Whether the key of `account` is still to be removed: no app opens with it.
+pub(crate) fn is_leaving(account: &str) -> bool {
+    noted().is_some_and(|leaving| leaving.who.covers(Some(account)))
+}
+
+/// Start removing the installed app's key if it goes with `ending`. At once
+/// goes its boot profile, so that no page opens the app, and a note of the rest
+/// is made. [`forget_record`] does that.
+pub(crate) fn start_forgetting(ending: &Ending) -> Leaving {
+    let mut leaving = noted().unwrap_or_default();
+    match ending {
+        Ending::SignOut(None) => {}
+        Ending::SignOut(me) => leaving.who.add(me.clone()),
+        Ending::Agreed(agreed) => leaving.who.add_all(agreed),
+    }
+    if let Some(of) = boot_profile().map(|p| p.pubkey) {
+        if ending.takes(of.as_deref()) {
+            Area::Local.remove(BOOTPROFILE_KEY);
+            leaving.named = of;
+        }
+    }
+    if leaving != Leaving::default() {
+        if let Ok(json) = serde_json::to_string(&leaving) {
+            Area::Local.set_json(LEAVING_KEY, &json);
+        }
+    }
+    leaving
+}
+
+/// Finish what an earlier page of this browser had no time for.
+pub(crate) async fn finish_forgetting() {
+    if let Some(leaving) = noted() {
+        if let Err(e) = forget_record(leaving).await {
+            crate::utils::host::warn(&format!("[pwa] the app's key is still to be removed: {e}"));
+        }
+    }
+}
+
+/// Delete the key record after [`start_forgetting`].
 ///
 /// Another window can store somebody else's key at any moment, so the record is
-/// read first: it goes only when its key is one that goes with `ending`, and
-/// only while it is still that record. One that cannot be read counts as the
-/// account's its boot profile named.
-pub(crate) async fn forget_record(
-    ending: &Ending,
-    mut named: Option<String>,
-) -> Result<(), BakeError> {
-    let Some(record) = record_id().await? else {
-        return Ok(());
-    };
-    let secret = adopt_baked_secret().await;
-    let of = secret.and_then(|s| nostr_bbs_core::keys::pubkey_hex(&s).ok());
-    if of.is_some() {
-        named = of;
-    }
-    if !ending.takes(named.as_deref()) {
+/// read first: it goes only when its key is one that is `leaving`, and only
+/// while it is still that record. One that cannot be read counts as the
+/// account's its boot profile named. Over one connection, because opening it can
+/// be what takes the time.
+pub(crate) async fn forget_record(leaving: Leaving) -> Result<(), BakeError> {
+    if leaving == Leaving::default() {
         return Ok(());
     }
-    // An app that did not say whose it is, and is one that goes.
-    if boot_profile().is_some_and(|p| p.pubkey.is_none()) {
-        Area::Local.remove(BOOTPROFILE_KEY);
+    let was_noted = noted().as_ref() == Some(&leaving);
+    let records = Records::open().await?;
+    let there = records.read().await?;
+    // A key stored since then stays: the note went when it was stored.
+    if was_noted && noted().as_ref() != Some(&leaving) {
+        return Ok(());
     }
-    delete_record(&record).await
-}
-
-/// What tells one stored record from the next: its initialisation vector.
-/// `None` when there is no record. Empty for one without.
-async fn record_id() -> Result<Option<String>, BakeError> {
-    #[cfg(not(target_arch = "wasm32"))]
-    return Ok(for_tests::id());
-    #[cfg(target_arch = "wasm32")]
-    {
-        let db = open_baked_db().await.map_err(js_err)?;
-        let tx = db.transaction_with_str(BAKED_STORE).map_err(js_err)?;
-        let store = tx.object_store(BAKED_STORE).map_err(js_err)?;
-        let id = stored_id(&store).await;
-        db.close();
-        id.map_err(js_err)
-    }
-}
-
-#[cfg(target_arch = "wasm32")]
-async fn stored_id(store: &web_sys::IdbObjectStore) -> Result<Option<String>, JsValue> {
-    let record = idb_await(&store.get(&JsValue::from_str(BAKED_RECORD_ID))?).await?;
-    if record.is_undefined() || record.is_null() {
-        return Ok(None);
-    }
-    let iv = js_sys::Reflect::get(&record, &REC_ENVELOPE.into())
-        .and_then(|envelope| js_sys::Reflect::get(&envelope, &ENV_IV_HEX.into()))
-        .ok()
-        .and_then(|iv| iv.as_string());
-    Ok(Some(iv.unwrap_or_default()))
-}
-
-/// Delete the record if it is still `record`. In one transaction: no other
-/// window writes between the look and the delete.
-async fn delete_record(record: &str) -> Result<(), BakeError> {
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        for_tests::delete(record);
-        Ok(())
-    }
-    #[cfg(target_arch = "wasm32")]
-    {
-        let db = open_baked_db().await.map_err(js_err)?;
-        let tx = db
-            .transaction_with_str_and_mode(BAKED_STORE, IdbTransactionMode::Readwrite)
-            .map_err(js_err)?;
-        let store = tx.object_store(BAKED_STORE).map_err(js_err)?;
-        if stored_id(&store).await.map_err(js_err)?.as_deref() == Some(record) {
-            let req = store
-                .delete(&JsValue::from_str(BAKED_RECORD_ID))
-                .map_err(js_err)?;
-            idb_await(&req).await.map_err(js_err)?;
+    if let Some((record, secret)) = there {
+        let of = secret.and_then(|s| nostr_bbs_core::keys::pubkey_hex(&s).ok());
+        if leaving.who.covers(of.or(leaving.named.clone()).as_deref()) {
+            // An app that did not say whose it is, and is one that goes.
+            if boot_profile().is_some_and(|p| p.pubkey.is_none()) {
+                Area::Local.remove(BOOTPROFILE_KEY);
+            }
+            records.delete(&record).await?;
         }
-        db.close();
-        Ok(())
     }
+    if noted().as_ref() == Some(&leaving) {
+        Area::Local.remove(LEAVING_KEY);
+    }
+    Ok(())
 }
 
 /// Whether this origin currently carries a valid bake.
@@ -305,7 +318,7 @@ pub(crate) enum Ending {
     /// This account signs out: its keys go.
     SignOut(Option<String>),
     /// Another account takes over: the keys go that the member agreed to.
-    Agreed(crate::auth::Agreed),
+    Agreed(Agreed),
 }
 
 impl Ending {
@@ -320,272 +333,20 @@ impl Ending {
     }
 }
 
-/// Remove the boot trigger of the installed app if its key goes with `ending`,
-/// at once: a tab closed before the key itself is gone must not boot into the
-/// account. Returns the account it named. [`forget_record`] does the rest.
-pub(crate) fn forget_boot_profile(ending: &Ending) -> Option<String> {
-    let of = boot_profile()?.pubkey;
-    if !ending.takes(of.as_deref()) {
-        return None;
-    }
-    Area::Local.remove(BOOTPROFILE_KEY);
-    of
-}
-
 /// Decrypt and return the baked 32-byte secret, or `None` when nothing usable
 /// is stored. Failures are quiet: the caller falls back to its sign-in page.
 /// Both clients open the installed app through
 /// [`crate::auth::AuthStore::open_installed_app`], so a key baked for either
 /// interface opens both.
 pub(crate) async fn adopt_baked_secret() -> Option<zeroize::Zeroizing<[u8; 32]>> {
-    #[cfg(not(target_arch = "wasm32"))]
-    return for_tests::secret();
-    #[cfg(target_arch = "wasm32")]
-    read_record().await
+    let records = Records::open().await.ok()?;
+    records.read().await.ok()??.1
 }
-
-/// The key record off the browser, where there is no IndexedDB.
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) mod for_tests {
-    use std::cell::Cell;
-    thread_local! {
-        static RECORD: Cell<Option<[u8; 32]>> = const { Cell::new(None) };
-        /// The key cannot be read, though there is a record.
-        static UNREADABLE: Cell<bool> = const { Cell::new(false) };
-        /// What another window does while the key is being read.
-        static MEANWHILE: Cell<Option<fn()>> = const { Cell::new(None) };
-    }
-    pub(super) fn secret() -> Option<zeroize::Zeroizing<[u8; 32]>> {
-        let secret = read();
-        if let Some(meanwhile) = MEANWHILE.with(Cell::take) {
-            meanwhile();
-        }
-        secret
-    }
-    fn read() -> Option<zeroize::Zeroizing<[u8; 32]>> {
-        if UNREADABLE.with(Cell::get) {
-            return None;
-        }
-        RECORD.with(Cell::get).map(zeroize::Zeroizing::new)
-    }
-    pub(super) fn id() -> Option<String> {
-        RECORD.with(Cell::get).map(hex::encode)
-    }
-    pub(super) fn delete(record: &str) {
-        if id().as_deref() == Some(record) {
-            RECORD.with(|r| r.set(None));
-        }
-    }
-    /// The stored key, readable or not.
-    #[cfg(test)]
-    pub(crate) fn raw() -> Option<[u8; 32]> {
-        RECORD.with(Cell::get)
-    }
-    /// Let reading the key fail, or work again.
-    #[cfg(test)]
-    pub(crate) fn unreadable(is: bool) {
-        UNREADABLE.with(|u| u.set(is));
-    }
-    /// Let another window do this the next time the key is read.
-    #[cfg(test)]
-    pub(crate) fn meanwhile(does: fn()) {
-        MEANWHILE.with(|m| m.set(Some(does)));
-    }
-    /// Make `secret` the stored key.
-    #[cfg(test)]
-    pub(crate) fn store(secret: Option<[u8; 32]>) {
-        RECORD.with(|r| r.set(secret));
-    }
-}
-
-#[cfg(target_arch = "wasm32")]
-async fn read_record() -> Option<zeroize::Zeroizing<[u8; 32]>> {
-    use zeroize::Zeroize;
-
-    let db = open_baked_db().await.ok()?;
-    let tx = db.transaction_with_str(BAKED_STORE).ok()?;
-    let store = tx.object_store(BAKED_STORE).ok()?;
-    let req = store.get(&JsValue::from_str(BAKED_RECORD_ID)).ok()?;
-    let record = idb_await(&req).await.ok()?;
-    db.close();
-    if record.is_undefined() || record.is_null() {
-        return None;
-    }
-
-    let envelope = js_sys::Reflect::get(&record, &REC_ENVELOPE.into()).ok()?;
-    let iv_hex = js_sys::Reflect::get(&envelope, &ENV_IV_HEX.into())
-        .ok()?
-        .as_string()?;
-    let ct_hex = js_sys::Reflect::get(&envelope, &ENV_CT_HEX.into())
-        .ok()?
-        .as_string()?;
-    let iv = hex::decode(&iv_hex).ok()?;
-    let mut ct = hex::decode(&ct_hex).ok()?;
-    if iv.len() != AES_IV_LEN {
-        ct.zeroize();
-        return None;
-    }
-
-    let wrap_key: web_sys::CryptoKey = js_sys::Reflect::get(&record, &REC_WRAP_KEY.into())
-        .ok()?
-        .dyn_into()
-        .ok()?;
-
-    let crypto = web_sys::window()?.crypto().ok()?;
-    let subtle = crypto.subtle();
-    let dec_algo = js_object(&[(&"name".into(), &AES_ALG.into())]);
-    let iv_view = js_sys::Uint8Array::from(&iv[..]);
-    js_sys::Reflect::set(&dec_algo, &"iv".into(), &iv_view).ok()?;
-
-    let promise = match subtle.decrypt_with_object_and_u8_array(&dec_algo, &wrap_key, &ct) {
-        Ok(p) => p,
-        Err(_) => {
-            ct.zeroize();
-            return None;
-        }
-    };
-    let plain_js = match JsFuture::from(promise).await {
-        Ok(v) => v,
-        Err(_) => {
-            ct.zeroize();
-            return None;
-        }
-    };
-    ct.zeroize();
-
-    let mut vec = js_sys::Uint8Array::new(&plain_js).to_vec();
-    if vec.len() != 32 {
-        vec.zeroize();
-        return None;
-    }
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&vec);
-    vec.zeroize();
-    Some(zeroize::Zeroizing::new(out))
-}
-
-// ---------------------------------------------------------------------------
-// IndexedDB plumbing (mirrors stores::indexed_db, scoped to the baked-key DB)
-// ---------------------------------------------------------------------------
-
-/// Build a JS object from `(key, value)` pairs. Panics only on an impossible
-/// `Reflect::set` failure on a fresh object (never in practice).
-fn js_object(pairs: &[(&JsValue, &JsValue)]) -> js_sys::Object {
-    let obj = js_sys::Object::new();
-    for (k, v) in pairs {
-        let _ = js_sys::Reflect::set(&obj, k, v);
-    }
-    obj
-}
-
-/// Current unix time in seconds (BootProfile `created_at`).
-fn js_now_secs() -> i64 {
-    (js_sys::Date::now() / 1000.0) as i64
-}
-
-/// Resolve an `IdbRequest` to its result once `onsuccess`/`onerror` fires.
-async fn idb_await(request: &IdbRequest) -> Result<JsValue, JsValue> {
-    let promise = js_sys::Promise::new(&mut |resolve, reject| {
-        let req_ok = request.clone();
-        let on_success = Closure::once(move |_: web_sys::Event| {
-            let result = req_ok.result().unwrap_or(JsValue::UNDEFINED);
-            let _ = resolve.call1(&JsValue::NULL, &result);
-        });
-        let req_err = request.clone();
-        let on_error = Closure::once(move |_: web_sys::Event| {
-            let err = req_err
-                .error()
-                .ok()
-                .flatten()
-                .map(JsValue::from)
-                .unwrap_or_else(|| JsValue::from_str("IDB request failed"));
-            let _ = reject.call1(&JsValue::NULL, &err);
-        });
-        request.set_onsuccess(Some(on_success.as_ref().unchecked_ref()));
-        request.set_onerror(Some(on_error.as_ref().unchecked_ref()));
-        on_success.forget();
-        on_error.forget();
-    });
-    JsFuture::from(promise).await
-}
-
-/// Open (or create) `BAKED_DB`, creating the `BAKED_STORE` object store with an
-/// out-of-line key on `onupgradeneeded`.
-async fn open_baked_db() -> Result<IdbDatabase, JsValue> {
-    let factory = web_sys::window()
-        .ok_or_else(|| JsValue::from_str("no window"))?
-        .indexed_db()?
-        .ok_or_else(|| JsValue::from_str("IndexedDB unavailable"))?;
-    let request: IdbOpenDbRequest = factory.open_with_u32(BAKED_DB, BAKED_DB_VERSION)?;
-
-    let upgrade = Closure::once(move |event: web_sys::Event| {
-        let Some(target) = event.target() else { return };
-        let Ok(open_req) = target.dyn_into::<IdbOpenDbRequest>() else {
-            return;
-        };
-        let Ok(result) = open_req.result() else {
-            return;
-        };
-        let Ok(db) = result.dyn_into::<IdbDatabase>() else {
-            return;
-        };
-        if !db.object_store_names().contains(BAKED_STORE) {
-            // Out-of-line key (no keyPath); records are put with an explicit key.
-            let params = IdbObjectStoreParameters::new();
-            if let Err(e) = db.create_object_store_with_optional_parameters(BAKED_STORE, &params) {
-                web_sys::console::warn_1(
-                    &format!("[bake] create_object_store failed: {e:?}").into(),
-                );
-            }
-        }
-    });
-    request.set_onupgradeneeded(Some(upgrade.as_ref().unchecked_ref()));
-    upgrade.forget();
-
-    let db = idb_await(request.as_ref()).await?;
-    db.dyn_into::<IdbDatabase>()
-        .map_err(|_| JsValue::from_str("open() did not return IdbDatabase"))
-}
-
-/// Put the `{ id, wrapKey, envelope }` record under `BAKED_RECORD_ID`.
-async fn put_record(
-    db: &IdbDatabase,
-    wrap_key: &web_sys::CryptoKey,
-    envelope: &WrappedKeyEnvelope,
-) -> Result<(), JsValue> {
-    let tx = db.transaction_with_str_and_mode(BAKED_STORE, IdbTransactionMode::Readwrite)?;
-    let store = tx.object_store(BAKED_STORE)?;
-
-    let env_obj = js_sys::Object::new();
-    js_sys::Reflect::set(
-        &env_obj,
-        &ENV_IV_HEX.into(),
-        &envelope.iv_hex.as_str().into(),
-    )?;
-    js_sys::Reflect::set(
-        &env_obj,
-        &ENV_CT_HEX.into(),
-        &envelope.ct_hex.as_str().into(),
-    )?;
-
-    let record = js_sys::Object::new();
-    js_sys::Reflect::set(&record, &REC_ID.into(), &BAKED_RECORD_ID.into())?;
-    js_sys::Reflect::set(&record, &REC_WRAP_KEY.into(), wrap_key.as_ref())?;
-    js_sys::Reflect::set(&record, &REC_ENVELOPE.into(), &env_obj)?;
-
-    let req = store.put_with_key(&record, &JsValue::from_str(BAKED_RECORD_ID))?;
-    idb_await(&req).await?;
-    Ok(())
-}
-
-// ---------------------------------------------------------------------------
-// Tests (pure helpers only — the WebCrypto path is wasm-only, covered by the
-// browser QE smoke in the plan's test matrix)
-// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::boot_profile::{WrappedKeyEnvelope, AES_IV_LEN};
 
     #[test]
     fn envelope_hex_roundtrip() {

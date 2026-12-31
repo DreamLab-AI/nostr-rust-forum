@@ -701,6 +701,9 @@ impl AuthStore {
         let Ok(account) = nostr_bbs_core::keys::pubkey_hex(&secret) else {
             return AppOpened::NoKey;
         };
+        if crate::utils::bake::is_leaving(&account) {
+            return AppOpened::NoKey;
+        }
         if !replace::may_open_app(&account).await {
             return AppOpened::No(NOTHING_CHANGED.to_string());
         }
@@ -897,9 +900,10 @@ impl AuthStore {
     /// profile, the push registration, its lists and topic subscriptions.
     /// Another account's stored key stays.
     /// The installed-app key in IndexedDB is deleted asynchronously; the load
-    /// waits for that delete (at most [`UNBAKE_WAIT_MS`]), and neither client
-    /// adopts a baked key without the boot profile, so a tab closed or
-    /// reloaded before the delete finishes still boots signed out.
+    /// waits for that delete (at most [`UNBAKE_WAIT_MS`]), and the next page
+    /// finishes one that takes longer. Neither client adopts a baked key without
+    /// the boot profile, so a tab closed or reloaded before the delete finishes
+    /// still boots signed out.
     ///
     /// When topic subscriptions have changes the member's relay copy lacks
     /// (and the signer is a local key or passkey, never a NIP-07 extension,
@@ -999,10 +1003,16 @@ impl AuthStore {
                 .await;
             }
             // The installed-app key must be gone before the page goes (the
-            // BBS one-shot boot would adopt it); bounded, then load anyway.
+            // BBS one-shot boot would adopt it); bounded, then load anyway: the
+            // next page finishes what is noted.
+            let limit = if crate::utils::bake::is_noted() {
+                UNBAKE_WAIT_MS
+            } else {
+                UNNOTED_WAIT_MS
+            };
             crate::stores::thread_subs::within(
                 Box::pin(async move { unbaked.wait().await }),
-                UNBAKE_WAIT_MS,
+                limit,
             )
             .await;
             // Always a full load: in-app navigation during the wait must not
@@ -1200,12 +1210,12 @@ fn forget_session(ending: Ending) -> Rc<crate::relay::OneShot<()>> {
     // Signing out also forgets the installed-app bake: otherwise the next
     // `?pwa=1` launch would silently adopt this account again (a shared
     // phone would open someone else's account).
-    let named = crate::utils::bake::forget_boot_profile(&ending);
+    let leaving = crate::utils::bake::start_forgetting(&ending);
     session::remove_session();
     let done: Rc<crate::relay::OneShot<()>> = crate::relay::OneShot::new();
     let fill = done.clone();
     host::spawn_local(async move {
-        if let Err(e) = crate::utils::bake::forget_record(&ending, named).await {
+        if let Err(e) = crate::utils::bake::forget_record(leaving).await {
             host::warn(&format!("[logout] unbake failed: {e}"));
         }
         fill.fill(());
@@ -1311,8 +1321,11 @@ fn classify_prior(known: &[String], others: Vec<Holder>, new_pubkey: &str) -> Pr
 pub fn provide_auth() {
     let store = AuthStore::new();
     store.restore_session();
-    // A sign-out can only tell whose installed app it is by the name.
-    host::spawn_local(crate::utils::bake::name_account());
+    host::spawn_local(async {
+        crate::utils::bake::finish_forgetting().await;
+        // A sign-out can only tell whose installed app it is by the name.
+        crate::utils::bake::name_account().await;
+    });
     // The name and picture, where another device has changed them or this one
     // does not know them. Asks nothing of a signer.
     if let Some(account) = store.state.with_untracked(|s| s.pubkey.clone()) {
@@ -1414,6 +1427,10 @@ pub enum AppOpened {
 /// How long a sign-out waits for the installed-app key's delete before the
 /// page loads, milliseconds.
 pub const UNBAKE_WAIT_MS: u32 = 500;
+
+/// The same where the browser refused to note, for the next page, that the key
+/// is still to be deleted.
+const UNNOTED_WAIT_MS: u32 = 10_000;
 
 thread_local! {
     /// Set by a sign-out and never cleared: this document has signed an

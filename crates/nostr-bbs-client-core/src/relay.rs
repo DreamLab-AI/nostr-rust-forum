@@ -2180,7 +2180,7 @@ fn ask_auth_signature(inner_rc: &Rc<RefCell<RelayInner>>) {
 /// connection is not tied to a page, or nobody is signed in there.
 fn is_another_account(page: Option<&PageAccount>, who: &str) -> bool {
     page.and_then(|account| account())
-        .is_some_and(|account| account != who)
+        .is_some_and(|account| !account.eq_ignore_ascii_case(who))
 }
 
 /// Whether the socket is signed in as an account other than the page's.
