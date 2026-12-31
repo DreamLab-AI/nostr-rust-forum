@@ -25,9 +25,9 @@ Names: wrangler resolves `nostr-bbs-relay` only from a config that declares it (
 
 ## 2. Moderators must remove migrated posts
 
-A member's kind-5 naming a sealed original (a post migrated under ADR-2017) is refused with `restricted: migrated (sealed)
-posts can only be removed by a moderator`, and so is any kind-5 naming an id the relay does not hold (`restricted: deletion
-names an event this relay does not hold`) or another member's post (`restricted: TL3+ required to delete others' events`).
+A member's kind-5 naming a sealed original (a post migrated under ADR-2017) is refused, and so is any kind-5 naming an id
+the relay does not hold or another member's post. The answer is the same for all three and does not say which it was:
+`restricted: members delete only their own events that this relay holds; ask a moderator for others`.
 Members therefore cannot delete their own migrated posts, and cannot delete a post before the relay has stored it. Expect
 support requests.
 

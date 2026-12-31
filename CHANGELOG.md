@@ -95,6 +95,15 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
   - A gift wrap for `[[ingress]]` recipients only, such as a website's form, is taken from anyone, as before.
   - With `AUTH_MODE=allowlist`, a connection signs in before it sends a private message to a member.
   - The signed-in key is read once for each event.
+- **A refusal, a count and a section's figures are not built from what their reader may not read**, `nostr-bbs-relay-worker`. No
+  schema change. Who may read, write and delete what is unchanged, except that nobody writes about a report.
+  - A member's refused deletion has one answer, whatever it names: `restricted: members delete only their own events that this
+    relay holds; ask a moderator for others`. It replaces three texts; a client that matched one of them needs the new one.
+  - A reaction, comment or report that names a report is refused as one that names an unknown event, for everyone. A
+    reaction or comment stored before is read by its writer only. The admins still read every report.
+  - A `COUNT` of a channel's or a topic's messages looks at whether the channel is open to its reader before it counts.
+  - The limits of `SECTION-STATS` count only messages of the section. Reactions no longer turn a topic's figures into
+    unknown ([ADR-2038](docs/adr/ADR-2038-one-request-returns-a-section-s-topic-stats.md)).
 
 ## [1.0.0-beta.30] — 2026-12-30
 
