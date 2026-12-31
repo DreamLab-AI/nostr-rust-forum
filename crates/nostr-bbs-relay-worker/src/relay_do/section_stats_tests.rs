@@ -832,6 +832,8 @@ fn what_is_no_message_of_the_section_uses_up_no_cap() {
     };
     let elsewhere = tag(&["e", D, "", "root"]);
     let long = tag(&["x", &"y".repeat(TAGS_READ_MAX)]);
+    // Too many bytes, but not too many characters.
+    let wide = tag(&["x", &"\u{e9}".repeat(TAGS_READ_MAX / 2)]);
     let others = [
         (1984, vec![tag(&["e", &r])]),
         (4, vec![tag(&["e", &r]), tag(&["p", &hex(7)])]),
@@ -857,7 +859,11 @@ fn what_is_no_message_of_the_section_uses_up_no_cap() {
             42,
             vec![tag(&["e", C, "", "root"]), tag(&["e", &r]), long.clone()],
         ),
-        (42, vec![elsewhere, tag(&["e", C]), tag(&["e", &r]), long]),
+        (
+            42,
+            vec![elsewhere.clone(), tag(&["e", C]), tag(&["e", &r]), long],
+        ),
+        (42, vec![elsewhere, tag(&["e", C]), tag(&["e", &r]), wide]),
     ];
     let walk = ACTIVITY_WALK_ROWS as u64 - 1;
     for (edits, replies) in [(walk, 1), (COUNT_VISIT_CAP - 21, 20)] {

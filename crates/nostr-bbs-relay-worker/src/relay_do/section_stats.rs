@@ -113,7 +113,7 @@ pub(crate) const COUNT_VISIT_CAP: u64 = 1_000;
 /// limits.
 pub(crate) const WALK_ROWS_MAX: i64 = 4_000;
 
-/// The longest `tags` text, in characters, of a message read to see where it is
+/// The longest `tags` text, in bytes, not characters, of a message read to see where it is
 /// filed before it counts towards a limit ([`counts_towards_limit`]). A post of
 /// the forum has a few hundred.
 pub(crate) const TAGS_READ_MAX: usize = 2_000;
@@ -209,26 +209,31 @@ pub(crate) fn refusal_for(ctx: &ViewerContext) -> &'static str {
 // SQL
 // ---------------------------------------------------------------------------
 
-/// Whether event `o`, which names a topic of channel `?1`, counts towards a
-/// walk's limit: it is a message of the channel. What else names the topic (a
-/// reaction, a report, a private message, a post of another section) is passed over.
+/// Whether event `o`, which names a topic of channel `?1` by the tag row `named`,
+/// counts towards a walk's limit: it is a message of the channel. What else names the
+/// topic (a reaction, a report, a private message, a post of another section) is
+/// passed over.
 ///
 /// The forum's clients write the channel a message is filed in as its first tag,
 /// marked `root`, and that tag decides. A message written otherwise, or with more
-/// than [`TAGS_READ_MAX`] characters of tags, counts when it names the channel.
+/// than [`TAGS_READ_MAX`] bytes of tags, counts when it names the channel.
+///
+/// Whether it names the channel is asked of `named`, so the index answers before the
+/// event is read. `octet_length` takes the size from the row's header; `length`
+/// would read the text.
 #[cfg_attr(
     not(any(test, target_arch = "wasm32")),
     allow(dead_code, reason = "SQL is run through D1 only")
 )]
 fn counts_towards_limit() -> String {
     format!(
-        "o.kind = 42 AND CASE \
-         WHEN length(o.tags) <= {TAGS_READ_MAX} \
+        "EXISTS (SELECT 1 FROM event_tags c \
+                 WHERE c.name = 'e' AND c.value = ?1 AND c.event_id = named.event_id) \
+         AND o.kind = 42 AND CASE \
+         WHEN octet_length(o.tags) <= {TAGS_READ_MAX} \
               AND json_extract(o.tags, '$[0][0]') = 'e' \
               AND json_extract(o.tags, '$[0][3]') = 'root' \
-         THEN json_extract(o.tags, '$[0][1]') = ?1 \
-         ELSE EXISTS (SELECT 1 FROM event_tags c \
-              WHERE c.name = 'e' AND c.value = ?1 AND c.event_id = o.id) END"
+         THEN json_extract(o.tags, '$[0][1]') = ?1 ELSE 1 END"
     )
 }
 
