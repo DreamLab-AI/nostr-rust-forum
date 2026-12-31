@@ -815,41 +815,39 @@ fn counting_stops_at_the_budget() {
     assert!(next.topics.iter().all(|t| t.replies == Some(200)));
 }
 
-/// What some readers of the section may not read changes nothing in its answer,
-/// though a topic is one event short of a cap. One more event that all of them
-/// may read does.
+/// What is no message of the section changes nothing in its answer, though a topic
+/// is one message short of a cap. One more message of the section does.
 #[test]
-fn what_not_every_reader_may_read_uses_up_no_cap() {
+fn what_is_no_message_of_the_section_uses_up_no_cap() {
     let (r, other) = (hex(1), hex(9_999));
-    let topic = |reactions: u64, replies: u64| {
+    let topic = |edits: u64, replies: u64| {
         let mut events = vec![root(&r, C, &hex(7), 100)];
         for n in 0..replies {
             events.push(reply(&hex(10 + n), C, &r, &hex(8), 110 + n));
         }
-        for n in 0..reactions {
-            let tags = vec![tag(&["e", &r]), tag(&["p", &hex(7)])];
-            events.push(ev(&hex(2_000 + n), &hex(6), 1_000 + n, 7, tags));
+        for n in 0..edits {
+            events.push(edit(&hex(2_000 + n), C, &r, &hex(10), &hex(8), 1_000 + n));
         }
         events
     };
-    let hidden = [
+    let elsewhere = tag(&["e", D, "", "root"]);
+    let others = [
         (1984, vec![tag(&["e", &r])]),
         (4, vec![tag(&["e", &r]), tag(&["p", &hex(7)])]),
-        (42, vec![tag(&["e", D, "", "root"]), tag(&["e", &r])]),
-        (
-            42,
-            vec![tag(&["e", D, "", "root"]), tag(&["e", &r, "", "reply"])],
-        ),
+        (42, vec![elsewhere.clone(), tag(&["e", &r])]),
+        (42, vec![elsewhere.clone(), tag(&["e", C]), tag(&["e", &r])]),
+        (42, vec![elsewhere, tag(&["e", &r, "", "reply"])]),
+        (7, vec![tag(&["e", &r])]),
         (7, vec![tag(&["e", &r]), tag(&["e", &other])]),
         (1111, vec![tag(&["E", &other]), tag(&["e", &r])]),
         (1111, vec![tag(&["a", "30301:x:y"]), tag(&["e", &r])]),
         (1, vec![tag(&["e", &r])]),
     ];
-    let reaction = (7, vec![tag(&["e", &r])]);
+    let one_more = (42, vec![tag(&["e", C, "", "root"]), tag(&["e", &r])]);
     let walk = ACTIVITY_WALK_ROWS as u64 - 1;
-    for (reactions, replies) in [(walk, 1), (COUNT_VISIT_CAP - 21, 20)] {
+    for (edits, replies) in [(walk, 1), (COUNT_VISIT_CAP - 21, 20)] {
         let answers = |more: Option<&(u64, Vec<Vec<String>>)>| {
-            let mut events = topic(reactions, replies);
+            let mut events = topic(edits, replies);
             if let Some((kind, tags)) = more {
                 events.push(ev(&hex(50_000), &hex(6), 9_000, *kind, tags.clone()));
             }
@@ -870,14 +868,48 @@ fn what_not_every_reader_may_read_uses_up_no_cap() {
         };
         let before = answers(None);
         for one in &before {
-            assert_eq!(one.2, Some(replies), "{reactions} reactions");
-            assert_eq!(one.0.is_some(), reactions == walk);
+            assert_eq!(one.2, Some(replies), "{edits} edits");
+            assert_eq!(one.0.is_some(), edits == walk);
         }
-        for more in &hidden {
-            assert_eq!(answers(Some(more)), before, "{reactions}: {more:?}");
+        for more in &others {
+            assert_eq!(answers(Some(more)), before, "{edits}: {more:?}");
         }
-        assert_ne!(answers(Some(&reaction)), before, "{reactions}: at the cap");
+        assert_ne!(answers(Some(&one_more)), before, "{edits}: at the cap");
     }
+}
+
+/// So many events about one topic that a walk may not read them all: its figures
+/// are unknown, not wrong, by either way of counting, and the work stops growing.
+#[test]
+fn a_walk_stops_after_so_many_rows_whoever_may_read_them() {
+    let r = hex(1);
+    let found = |reports: u64, newer: bool| {
+        let c = db();
+        let mut events = vec![
+            root(&r, C, &hex(7), 100),
+            reply(&hex(2), C, &r, &hex(8), if newer { 90_000 } else { 110 }),
+        ];
+        for n in 0..reports {
+            let tags = vec![tag(&["e", &r])];
+            events.push(ev(&hex(100 + n), &hex(6), 200 + n, 1984, tags));
+        }
+        store(&c, &events);
+        let s = Sqlite::new(&c);
+        let live = run(&s, C, true).topics[0].clone();
+        let again = stored_at(&c, C, NOW).unwrap().topics[0].clone();
+        assert_eq!((live.last_at, live.replies), (again.last_at, again.replies));
+        (live.last_at, live.replies, s.steps("stats"))
+    };
+    let most = WALK_ROWS_MAX as u64;
+    let (at, replies, _) = found(most - 2, false);
+    assert_eq!((at, replies), (Some(110), Some(1)), "all of them read");
+    let (at, replies, steps) = found(most, false);
+    assert_eq!((at, replies), (None, None), "not all of them read");
+    let (at, replies, more) = found(3 * most, false);
+    assert_eq!((at, replies), (None, None));
+    assert!(more * 10 < steps * 11, "steps {steps} -> {more}");
+    let (at, replies, _) = found(most, true);
+    assert_eq!((at, replies), (Some(90_000), None), "the newest is found");
 }
 
 #[test]
@@ -889,13 +921,7 @@ fn a_walk_that_runs_out_reports_unknown_activity_not_a_wrong_one() {
         reply(&hex(2), C, &r, &hex(8), 110),
     ];
     for n in 0..ACTIVITY_WALK_ROWS as u64 {
-        events.push(ev(
-            &hex(100 + n),
-            &hex(6),
-            200 + n,
-            7,
-            vec![tag(&["e", &r])],
-        ));
+        events.push(edit(&hex(100 + n), C, &r, &hex(2), &hex(8), 200 + n));
     }
     store(&c, &events);
     let t = answer(&c, C).topics[0].clone();

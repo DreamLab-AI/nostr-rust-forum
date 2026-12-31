@@ -89,7 +89,7 @@ without one request per topic, and without breaking the stored message database.
 
 7. **Bounded cost, one additive index.** All statements bound the rows they *visit*, not only the rows that qualify
    (`relay_do/section_stats.rs`; amended after the PR #134 review, below, and by the note of 2026-12-30: the caps count
-   only what every reader of the channel may read):
+   only messages of the channel):
    - roots: through migration 0017's partial expression index `idx_events_topic_root_channel` (topic roots only, keyed by
      the first tag's value, the channel for every root the forum and the migrator write), so only this channel's roots are
      read. Until 0017 is applied the index is missing (`no such index`), the relay remembers that for 10 minutes and walks at
@@ -209,7 +209,7 @@ index-plus-row reads (`relay_do/read_cache.rs`, `COUNT_WINDOW_ROWS`), the common
 - (7a) For an authenticated reader admitted to an unscoped id with no roots, a missing section costs one more D1
   statement than a gated one; the timing difference is accepted.
 - (7b, closed by the note of 2026-12-30) `last_at: null` tells an admitted reader that 256 or more `e`-tag references to
-  that topic exist, all of which it may read.
+  that topic exist, which are messages of the channel (or have very long tags, or are more than 4,000).
 - (7c) `activity_known` treats the relay's figure as exact, but the relay ignores kind-1111 comments, reply-to-reply
   chains and replies without a `reply` marker that `classify_topics` follows; the worst effect is a wrong "1 updated"
   on a row whose true activity is higher than the relay knows. Accepted.
@@ -266,12 +266,15 @@ paint is not slower than before (3.4–4.5 s); D1 rows read per section open, fr
 
 ## Note, 2026-12-30
 
-The two walks of decision 7 count towards their caps, and towards the budget, only events that every reader of the channel
-may read: kind-42 messages filed in the channel, and reactions and comments that name nothing but the topic and the channel
-(`walk_sql`). Anything else that names the topic (a report, a private message, a post of another channel, a reaction that also
-names something else) is read and passed over, so it changes no figure. The count kept for a topic (ADR-2057) is first
+The two walks of decision 7 count towards their caps, and towards the budget, only kind-42 messages filed in the channel, which
+every reader of the channel may read (`counts_towards_limit`). Whatever else names the topic (a reaction, a report, a private
+message, a post of another channel) is passed over, so it changes no figure. The count kept for a topic (ADR-2057) is first
 taken by the same walk.
 
-The price is that such events are no longer bounded by the caps: each costs its reading, one event and its tags, in every
-uncached answer that walks past it. An answer is computed at most once in 30 seconds for each channel, and each of these events
-had to be accepted by the relay from somebody first.
+What bounds the work:
+
+- One walk reads at most 4,000 tag rows in all, whatever they are (`WALK_ROWS_MAX`). Past that a figure it has not found is
+  `null`, as at the other caps.
+- What is passed over costs two index reads. Only a message that names both the topic and the channel has its tags read to see
+  where it is filed, and only up to 2,000 characters of tags (`TAGS_READ_MAX`; a post of the forum has a few hundred). A longer
+  one counts towards the caps wherever it is filed, so the caps of 256 and 1,000 bound how many of those are read.

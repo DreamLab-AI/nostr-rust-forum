@@ -60,11 +60,11 @@
 //! only the first time it is listed, while it has replies that expire or
 //! something naming it is dated ahead of the relay's clock: a walk of at most
 //! [`COUNT_VISIT_CAP`] rows (past it `null`), until [`COUNT_BUDGET`] such rows
-//! have been visited. Every walk counts the rows it
-//! visits that all readers of the channel may read, not only the ones that
-//! qualify, so a topic's reactions and edits cannot make an answer expensive.
-//! What some of them may not read costs its reading and never an answer: it
-//! does not count towards a limit ([`walk_sql`]). A section of
+//! have been visited. Every walk counts the messages of the channel that it
+//! visits, not only the ones that qualify, so edits cannot make an answer
+//! expensive. Whatever else names a topic does not count towards those limits
+//! ([`counts_towards_limit`]), so it changes no answer; [`WALK_ROWS_MAX`] bounds
+//! what one walk reads in all. A section of
 //! 300 topics costs 5 statements. Answers are memoised per channel for
 //! [`MEMO_TTL_SECS`] (admission is decided before the memo is read), one
 //! computation per channel runs at a time with every concurrent reader
@@ -97,25 +97,34 @@ pub(crate) const VERSION: u32 = 1;
 pub(crate) const MAX_TOPICS: usize = 1_000;
 
 /// Most `e`-tag rows one root's last-activity walk visits (newest first), of
-/// those every reader of the channel may read ([`walk_sql`]). A
-/// walk that meets this many rows naming the root without finding a reply
-/// (reactions, edits, other channels' crafted references) reports the last
+/// those that are messages of the channel ([`counts_towards_limit`]). A walk that
+/// meets this many without finding a reply (edits, say) reports the last
 /// activity as unknown rather than reading further.
 pub(crate) const ACTIVITY_WALK_ROWS: i64 = 256;
 
-/// Most `e`-tag rows one id's count walk visits, counted the same way. A topic with more rows
-/// naming it (replies, but also reactions, quotes, edits) reports its count
-/// as unknown (`null`); the per-topic COUNT, snapshotted for big topics,
+/// Most `e`-tag rows one id's count walk visits, counted the same way. A topic
+/// with more messages naming it (replies, but also edits) reports its count as
+/// unknown (`null`); the per-topic COUNT, snapshotted for big topics,
 /// still supplies it.
 pub(crate) const COUNT_VISIT_CAP: u64 = 1_000;
+
+/// Most `e`-tag rows one walk reads, whoever may read them. Past it a walk that
+/// has not found its answer has none: the figure is unknown, as at the other two
+/// limits. It is far above them, so that what some readers of a channel may not
+/// read has to be thousands of events about one topic to tell.
+pub(crate) const WALK_ROWS_MAX: i64 = 4_000;
+
+/// The longest `tags` text, in characters, of a message read to see where it is
+/// filed before it counts towards a limit ([`counts_towards_limit`]). A post of
+/// the forum has a few hundred.
+pub(crate) const TAGS_READ_MAX: usize = 2_000;
 
 /// Count rows visited per answer, across topics, before counting stops (the
 /// remaining batches report activity only). Checked between statements.
 pub(crate) const COUNT_BUDGET: u64 = 20_000;
 
-/// Ids per [`stats_sql`] statement (bound as one JSON array). One statement
-/// visits at most `STATS_BATCH × (ACTIVITY_WALK_ROWS + 2 × COUNT_VISIT_CAP)`
-/// index rows.
+/// Ids per [`stats_sql`] statement (bound as one JSON array). For each id one
+/// statement runs at most six walks, of at most [`WALK_ROWS_MAX`] rows each.
 pub(crate) const STATS_BATCH: usize = 100;
 
 /// Most section-stats computations running at once in this isolate, across
@@ -201,52 +210,82 @@ pub(crate) fn refusal_for(ctx: &ViewerContext) -> &'static str {
 // SQL
 // ---------------------------------------------------------------------------
 
-/// Whether everyone who reads channel `?1` may read event `o`, which names
-/// `value`, a topic of it: a message filed in the channel, or a reaction or
-/// comment that names nothing else. Only such events count towards a walk's
-/// limit. What else names the topic (a report, a post of another section, a
-/// private message) is passed over, so it changes no answer.
+/// Whether event `o`, which names a topic of channel `?1`, counts towards a
+/// walk's limit: it is a message filed in the channel, which every reader of the
+/// channel may read. What else names the topic (a reaction, a report, a private
+/// message, a post of another section) is passed over, so it changes no answer.
+///
+/// It costs two index reads, and reading the tags only of a message that names
+/// the channel. With more than [`TAGS_READ_MAX`] characters of tags such a message
+/// counts wherever it is filed: the limits then bound what is read of tags.
 #[cfg_attr(
     not(any(test, target_arch = "wasm32")),
     allow(dead_code, reason = "SQL is run through D1 only")
 )]
-fn read_with_channel(value: &str) -> String {
+fn counts_towards_limit() -> String {
     format!(
-        "((o.kind = 42 AND {} = ?1) OR (o.kind IN (7, 1111) AND NOT EXISTS (\
-           SELECT 1 FROM json_each(o.tags) jt WHERE json_type(jt.value) = 'array' \
-             AND json_extract(jt.value, '$[0]') IN ('e', 'E', 'q', 'a', 'A', 'board') \
-             AND COALESCE(json_extract(jt.value, '$[1]'), '') NOT IN ('', {value}, ?1))))",
+        "o.kind = 42 \
+         AND EXISTS (SELECT 1 FROM event_tags c \
+                     WHERE c.name = 'e' AND c.value = ?1 AND c.event_id = o.id) \
+         AND CASE WHEN length(o.tags) > {TAGS_READ_MAX} THEN 1 ELSE {} = ?1 END",
         own_channel("o"),
     )
 }
 
-/// The newest events naming `value` that whoever reads channel `?1` may read
-/// ([`read_with_channel`]), at most `limit`, and of those only the ones that
-/// also meet `when`. Walks `idx_event_tags_time` and stops at the limit.
+/// The first [`WALK_ROWS_MAX`] tag rows naming `value`, newest first.
+#[cfg_attr(
+    not(any(test, target_arch = "wasm32")),
+    allow(dead_code, reason = "SQL is run through D1 only")
+)]
+fn rows_naming(value: &str, when: &str) -> String {
+    format!(
+        "SELECT t.event_id AS event_id, t.created_at AS created_at FROM event_tags t \
+         WHERE t.name = 'e' AND t.value = {value}{when} \
+         ORDER BY t.created_at DESC, t.event_id DESC LIMIT {WALK_ROWS_MAX}"
+    )
+}
+
+/// The newest messages naming `value` that are filed in channel `?1`
+/// ([`counts_towards_limit`]), at most `limit`, among [`rows_naming`]. It has no
+/// order of its own: the join is in the order of those rows (`CROSS JOIN` fixes
+/// which is the outer), and to sort them again would read them all.
 #[cfg_attr(
     not(any(test, target_arch = "wasm32")),
     allow(dead_code, reason = "SQL is run through D1 only")
 )]
 fn walk_sql(value: &str, when: &str, limit: &str) -> String {
     format!(
-        "SELECT w.event_id AS eid, w.created_at AS wat \
-         FROM event_tags w CROSS JOIN events o ON o.id = w.event_id \
-         WHERE w.name = 'e' AND w.value = {value}{when} AND {} \
-         ORDER BY w.created_at DESC, w.event_id DESC LIMIT {limit}",
-        read_with_channel(value)
+        "SELECT named.event_id AS eid \
+         FROM ({}) named CROSS JOIN events o ON o.id = named.event_id \
+         WHERE {} LIMIT {limit}",
+        rows_naming(value, when),
+        counts_towards_limit()
     )
 }
 
-/// Whether `r`, an event of [`walk_sql`], is a reply to `value` in channel `?1`,
-/// expired or not: the walk has seen to the channel. The triggers of
-/// [`crate::topic_counts`] apply the same rule.
+/// `limit` when so many rows name `value` that a walk may have stopped before the
+/// end of them, else `rows`: what a walk that did not see all says it visited.
+#[cfg_attr(
+    not(any(test, target_arch = "wasm32")),
+    allow(dead_code, reason = "SQL is run through D1 only")
+)]
+fn visited_sql(value: &str, when: &str, limit: &str, rows: &str) -> String {
+    format!(
+        "CASE WHEN (SELECT COUNT(*) FROM ({})) >= {WALK_ROWS_MAX} THEN {limit} ELSE {rows} END",
+        rows_naming(value, when)
+    )
+}
+
+/// Whether `r` is a reply to `value` in channel `?1`, expired or not. The
+/// triggers of [`crate::topic_counts`] apply the same rule.
 #[cfg_attr(
     not(any(test, target_arch = "wasm32")),
     allow(dead_code, reason = "SQL is run through D1 only")
 )]
 fn is_reply(value: &str) -> String {
     format!(
-        "r.kind = 42 AND {} = {value} AND NOT {}",
+        "r.kind = 42 AND {} = ?1 AND {} = {value} AND NOT {}",
+        own_channel("r"),
         marked_e("r", "reply"),
         is_edit("r"),
     )
@@ -329,10 +368,9 @@ pub(crate) fn roots_walk_sql() -> String {
 /// statement: `?1` channel, `?2` now, `?3` JSON array of ids, `?4` activity
 /// walk limit ([`ACTIVITY_WALK_ROWS`]), `?5` count walk limit
 /// ([`COUNT_VISIT_CAP`]). Every walk reads the `e`-tag rows naming the id
-/// newest first on `idx_event_tags_time` and stops at its limit of rows that
-/// every reader of the channel may read ([`walk_sql`]), so a topic with many
-/// reactions, quotes or edits costs no more than that; rows some of them may
-/// not read are passed over. Columns: `v`; `last` (`[created_at, pubkey,
+/// newest first on `idx_event_tags_time` and stops at its limit of messages of the
+/// channel ([`counts_towards_limit`]); other rows are passed over, up to
+/// [`WALK_ROWS_MAX`] rows in all. Columns: `v`; `last` (`[created_at, pubkey,
 /// sealed]` of the newest reply within the activity walk, or NULL);
 /// `walked` (activity rows visited, only when `last` is NULL); `n` (replies
 /// within the count walk) and `visited` (count rows visited), NULL without
@@ -342,18 +380,24 @@ pub(crate) fn roots_walk_sql() -> String {
     allow(dead_code, reason = "SQL is run through D1 only")
 )]
 pub(crate) fn stats_sql(with_counts: bool) -> String {
+    // The walk is newest first, so its first reply is the newest, and the rest of
+    // it is not read.
     let walk = |v: &str, lim: &str| walk_sql(v, "", lim);
+    let visited = |v: &str, when: &str, lim: &str| {
+        let rows = format!("(SELECT COUNT(*) FROM ({}))", walk_sql(v, when, lim));
+        visited_sql(v, when, lim, &rows)
+    };
     // The count is as of `?2` (the answer's `as_of`), like COUNT's `until`:
     // the client adds replies dated after it, so one dated ahead of the
     // relay's clock must not be in both.
-    let count_walk = |v: &str, lim: &str| walk_sql(v, " AND w.created_at <= ?2", lim);
+    let by_now = " AND t.created_at <= ?2";
     let counts = if with_counts {
         format!(
             "(SELECT COUNT(*) FROM ({}) y CROSS JOIN events r ON r.id = y.eid WHERE {}) AS n, \
-             (SELECT COUNT(*) FROM ({})) AS visited",
-            count_walk("jv.value", "?5"),
+             {} AS visited",
+            walk_sql("jv.value", by_now, "?5"),
             qualifies("jv.value"),
-            count_walk("jv.value", "?5"),
+            visited("jv.value", by_now, "?5"),
         )
     } else {
         // ?5 stays bound (D1 and SQLite refuse an unused binding).
@@ -361,15 +405,15 @@ pub(crate) fn stats_sql(with_counts: bool) -> String {
     };
     format!(
         "SELECT a.v AS v, a.last AS last, \
-         CASE WHEN a.last IS NULL THEN (SELECT COUNT(*) FROM ({})) ELSE 0 END AS walked, \
+         CASE WHEN a.last IS NULL THEN {} ELSE 0 END AS walked, \
          a.n AS n, a.visited AS visited \
          FROM (SELECT jv.value AS v, \
            (SELECT json_array(r.created_at, r.pubkey, {}) \
               FROM ({}) x CROSS JOIN events r ON r.id = x.eid \
-              WHERE {} ORDER BY x.wat DESC, x.eid DESC LIMIT 1) AS last, \
+              WHERE {} LIMIT 1) AS last, \
            {counts} \
            FROM json_each(?3) jv) a",
-        walk("a.v", "?4"),
+        visited("a.v", "", "?4"),
         has_sealed("r"),
         walk("jv.value", "?4"),
         qualifies("jv.value"),
@@ -405,7 +449,7 @@ pub(crate) fn seed_sql() -> String {
     format!(
         "INSERT INTO topic_reply_counts (topic, channel, replies, expiring) \
          WITH s AS MATERIALIZED (SELECT jv.value AS v, \
-           (SELECT json_array(COUNT(*), TOTAL(q.reply), TOTAL(q.reply AND q.expires)) FROM ( \
+           (SELECT json_array({}, TOTAL(q.reply), TOTAL(q.reply AND q.expires)) FROM ( \
               SELECT CASE WHEN {} THEN 1 ELSE 0 END AS reply, {} AS expires \
               FROM ({}) y LEFT JOIN events r ON r.id = y.eid) q) AS a \
            FROM json_each(?2) jv) \
@@ -414,6 +458,7 @@ pub(crate) fn seed_sql() -> String {
                 ELSE CAST(json_extract(s.a, '$[1]') - json_extract(s.a, '$[2]') AS INTEGER) END, \
            CAST(json_extract(s.a, '$[2]') AS INTEGER) \
          FROM s WHERE true ON CONFLICT (topic, channel) DO NOTHING",
+        visited_sql("jv.value", "", "?3", "COUNT(*)"),
         is_reply("jv.value"),
         has_tag("r", "expiration"),
         walk_sql("jv.value", "", "?3"),
