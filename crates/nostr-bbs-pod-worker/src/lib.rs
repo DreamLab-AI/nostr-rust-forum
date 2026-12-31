@@ -31,6 +31,7 @@ mod patch;
 mod pay_ledger;
 mod payments;
 mod provision;
+mod public_change;
 mod quota;
 mod remote_storage;
 mod serving;
@@ -1635,6 +1636,17 @@ async fn fetch_inner(
                     .map(String::from)
             });
 
+        // The name goes on the card, which everyone may read. A pod is made for a
+        // member under a sanction too, since it holds what is private, but without.
+        let display_name = match display_name {
+            Some(name) => match public_change_refusal(&env, Some(&req_pk), &owner_pubkey).await {
+                None => Some(name),
+                Some(no) if no.status() == 503 => return public_change_refused(&env, no),
+                Some(_) => None,
+            },
+            None => None,
+        };
+
         let pod_base = public_pod_base_url(&env, &nip98_origin);
         let pod_layout = provision::provision_pod(
             &bucket,
@@ -1833,6 +1845,13 @@ async fn fetch_inner(
                         return admin_refused(&env, reason);
                     }
                 }
+                // Other members see a zone's files, whichever zone it is.
+                if method == Method::Put {
+                    let by = requester_pubkey.as_deref();
+                    if let Some(no) = public_change_refusal(&env, by, &owner_pubkey).await {
+                        return public_change_refused(&env, no);
+                    }
+                }
                 attachment = accepted
             }
             Err(no) => {
@@ -1951,6 +1970,20 @@ async fn fetch_inner(
             Some("public_purpose_required"),
         );
     };
+
+    // Taking a file away is not asked about. What a POST to a folder makes is
+    // asked about below, where its path is known.
+    let puts = matches!(method, Method::Put | Method::Post | Method::Patch);
+    if puts
+        && zone_path.is_none()
+        && !is_container_path
+        && acl::is_public(acl_doc.as_ref(), &access_path)
+    {
+        let by = requester_pubkey.as_deref();
+        if let Some(no) = public_change_refusal(&env, by, &owner_pubkey).await {
+            return public_change_refused(&env, no);
+        }
+    }
 
     // Authorised to change the pod: record that its key is known to this
     // server before anything is written or deleted (see
@@ -2642,6 +2675,12 @@ async fn fetch_inner(
                     )
                 };
             }
+            if acl::is_public(child_acl.as_ref(), &child_path) {
+                let by = requester_pubkey.as_deref();
+                if let Some(no) = public_change_refusal(&env, by, &owner_pubkey).await {
+                    return public_change_refused(&env, no);
+                }
+            }
             if let Some(resp) =
                 refuse_legacy_card_on_jsonld_pod(&env, &quota_db, &owner_pubkey, &child_path)
                     .await?
@@ -3297,6 +3336,11 @@ async fn handle_acl_request(
             if !acl::preserves_owner_control(&document, &owner_did, parent_path) {
                 return json_error(env, "ACL must preserve owner acl:Control", 422);
             }
+            if acl::makes_public(&document) {
+                if let Some(no) = public_change_refusal(env, requester_pubkey, owner_pubkey).await {
+                    return public_change_refused(env, no);
+                }
+            }
 
             let put = bucket.put(&r2_key, data).http_metadata(HttpMetadata {
                 content_type: Some("application/ld+json".into()),
@@ -3350,6 +3394,16 @@ async fn handle_acl_request(
             // Check it exists
             if bucket.get(&r2_key).execute().await?.is_none() {
                 return json_error(env, "ACL document not found", 404);
+            }
+
+            // Without it, the rule further up decides. One that cannot be read now
+            // may be public.
+            let next =
+                acl::find_acl_without(bucket, kv, owner_pubkey, parent_path, Some(acl_path)).await;
+            if next.is_none_or(|next| acl::opens_within(&next, parent_path)) {
+                if let Some(no) = public_change_refusal(env, requester_pubkey, owner_pubkey).await {
+                    return public_change_refused(env, no);
+                }
             }
 
             bucket.delete(&r2_key).await?;
@@ -3505,6 +3559,21 @@ async fn admin_change(
         None => Ok(true),
         Some(reason) => Err(reason),
     }
+}
+
+/// Why `requester` may not change what is public in the pod of `owner`, if they may
+/// not ([`public_change::refusal`]).
+async fn public_change_refusal(
+    env: &Env,
+    requester: Option<&str>,
+    owner: &str,
+) -> Option<public_change::Refused> {
+    public_change::refusal(&public_change::Relay(env), requester, owner).await
+}
+
+/// The response to a change refused by it.
+fn public_change_refused(env: &Env, no: public_change::Refused) -> Result<Response> {
+    json_error_with_reason(env, no.message, no.status(), Some(no.reason))
 }
 
 /// The response to an admin refused with `reason`.

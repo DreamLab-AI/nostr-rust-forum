@@ -2,6 +2,7 @@
 # Who the pod, search and auth workers let in, against LOCAL workers: that a pod
 # is torn down only by its owner or an admin, that every search route but the
 # status asks for an admin, whom the auth worker serves a kanban case, and that a
+# sanctioned member changes nothing public in their pod, that a
 # suspended or silenced admin writes nothing there, nor through a device key, there
 # or on the relay, and changes nothing of another's pod. Also for whom the pod lists
 # a folder and what it says about a file it serves.
@@ -101,6 +102,10 @@ GATES_OWNER_SK="$(openssl rand -hex 32)"
 GATES_OTHER_SK="$(openssl rand -hex 32)"
 GATES_READER_SK="$(openssl rand -hex 32)"
 GATES_STRANGER_SK="$(openssl rand -hex 32)"
+# A member the script sanctions, and one it bans before they have a pod.
+GATES_HELD_SK="$(openssl rand -hex 32)"
+GATES_NAMED_SK="$(openssl rand -hex 32)"
+export GATES_HELD_SK GATES_NAMED_SK
 export GATES_ADMIN_SK GATES_OWNER_SK GATES_OTHER_SK GATES_READER_SK GATES_STRANGER_SK
 export GATES_POD="$base" GATES_SEARCH="$base" GATES_AUTH="$base"
 keys="$(run_test print_the_keys)"
@@ -109,6 +114,9 @@ admin_pk="$(key ADMIN)"
 owner_pk="$(key OWNER)"
 other_pk="$(key OTHER)"
 reader_pk="$(key READER)"
+held_pk="$(key HELD)"
+named_pk="$(key NAMED)"
+[ ${#held_pk} -eq 64 ] && [ ${#named_pk} -eq 64 ] || { log "no pubkeys: $keys"; exit 1; }
 [ ${#reader_pk} -eq 64 ] || { log "no reader pubkey: $keys"; exit 1; }
 [ ${#admin_pk} -eq 64 ] && [ ${#owner_pk} -eq 64 ] && [ ${#other_pk} -eq 64 ] || { log "no pubkeys: $keys"; exit 1; }
 
@@ -116,7 +124,9 @@ cd "$pod"
 replay="CREATE TABLE IF NOT EXISTS nip98_replay (event_id TEXT PRIMARY KEY, expires_at INTEGER NOT NULL);"
 wrangle d1 execute nostr-bbs-auth --command "$replay"
 wrangle d1 execute nostr-bbs-relay --command "CREATE TABLE whitelist (pubkey TEXT PRIMARY KEY, is_admin INTEGER NOT NULL DEFAULT 0, cohorts TEXT NOT NULL DEFAULT '[]', expires_at INTEGER, suspended_until INTEGER, silenced INTEGER NOT NULL DEFAULT 0); \
-  INSERT INTO whitelist (pubkey, is_admin) VALUES ('$admin_pk', 1), ('$owner_pk', 0), ('$other_pk', 0);"
+  INSERT INTO whitelist (pubkey, is_admin) VALUES ('$admin_pk', 1), ('$owner_pk', 0), ('$other_pk', 0); \
+  INSERT INTO whitelist (pubkey, cohorts) VALUES ('$held_pk', '[\"a\"]'), ('$named_pk', '[]'); \
+  CREATE TABLE moderation_actions (id TEXT PRIMARY KEY, action TEXT NOT NULL, target_pubkey TEXT NOT NULL, performed_by TEXT NOT NULL, reason TEXT, expires_at INTEGER, event_id TEXT, created_at INTEGER NOT NULL);"
 echo note >"$state/note.txt"
 for pk in "$owner_pk" "$other_pk"; do
   wrangle r2 object put "nostr-bbs-pods/pods/$pk/note.txt" --file "$state/note.txt"
@@ -210,6 +220,32 @@ standing "suspended_until = 1"
 stop
 start /health --var "EXPECTED_ORIGIN:$FORUM_ORIGIN" --var "MEDIA_TICKET_KEY:$(openssl rand -hex 32)" \
   --var "$zones"
+# A sanctioned member and what is public in their pod.
+relay_db() { wrangle d1 execute nostr-bbs-relay --command "$1"; }
+held() { GATES_RUN="$1" GATES_REFUSAL="$2" run_test a_sanctioned_member_changes_nothing_public; }
+acted() { # <id> <action> <member> <end>
+  relay_db "INSERT INTO moderation_actions (id, action, target_pubkey, performed_by, expires_at, created_at) VALUES ('$1', '$2', '$3', '$admin_pk', $4, $1);"
+}
+on_held() { relay_db "UPDATE whitelist SET $1 WHERE pubkey = '$held_pk';"; }
+blocked="blocked: a banned or muted member cannot publish this"
+held 0 ""
+on_held "suspended_until = 99999999999"
+held 1 "blocked: account suspended"
+on_held "suspended_until = 1, silenced = 1"
+held 2 "blocked: account silenced (read-only)"
+on_held "silenced = 0"
+acted 1 ban "$held_pk" NULL
+held 3 "$blocked"
+acted 2 unban "$held_pk" NULL
+acted 3 mute "$held_pk" 99999999999
+held 4 "$blocked"
+acted 4 unmute "$held_pk" NULL
+relay_db "ALTER TABLE moderation_actions RENAME TO away;"
+held 5 "error: the relay is busy and could not check membership; try again"
+relay_db "ALTER TABLE away RENAME TO moderation_actions;"
+held 6 ""
+acted 5 ban "$named_pk" NULL
+run_test a_new_pod_names_nobody_under_a_sanction
 run_test a_pod_is_torn_down_by_its_owner_or_an_admin
 run_test a_folder_is_listed_for_its_owner_and_whom_it_names
 run_test a_pod_file_cannot_run_a_script_whatever_its_type

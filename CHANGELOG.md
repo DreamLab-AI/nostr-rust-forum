@@ -7,6 +7,19 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 
 ## [Unreleased]
 
+**Changes**
+
+- **A sanction covers what is public in a member's pod**, `nostr-bbs-pod-worker`, `nostr-bbs-rate-limit`,
+  `nostr-bbs-relay-worker`, `nostr-bbs-client-core`. No schema change.
+  - While a member is suspended, silenced, banned or muted, nothing public is added or changed in their pod, by them or by
+    anybody they gave access to it: files that everyone or every signed-in agent may read, files in a zone, and access rules
+    that make something public ([ADR-2059](docs/adr/ADR-2059-a-sanctioned-member-changes-nothing-public-in-a-pod.md)).
+  - Reading, private storage, taking files away and access rules that make nothing public are as before.
+  - A pod made for them leaves the name they chose off the public card.
+  - The answer is `403` with the reason `account_sanctioned` or, to somebody else, `pod_restricted`. When a sanction cannot be
+    looked up it is `503`. The forum tells the member that their account is restricted.
+  - `nostr-bbs-rate-limit` has a new module, `ban_mute`, with the rule on bans and mutes that the relay had to itself.
+
 ## [1.0.0-beta.30] — 2026-12-30
 
 `nostr-bbs-core`, `-config`, `-mesh` and `-rate-limit` are published at this version. `-core` gains

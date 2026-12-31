@@ -25,8 +25,10 @@
 //!
 //! [`admin_standing`] reads from the relay's database whether a member is
 //! suspended or silenced, and whether an admin's request may change anything.
+//! [`ban_mute`] reads whether a member is banned or muted.
 
 pub mod admin_standing;
+pub mod ban_mute;
 mod replay;
 
 pub use replay::{

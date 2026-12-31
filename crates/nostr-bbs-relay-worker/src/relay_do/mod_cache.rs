@@ -13,31 +13,22 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 
-use serde::Deserialize;
-use wasm_bindgen::JsValue;
+use nostr_bbs_rate_limit::ban_mute;
+pub use nostr_bbs_rate_limit::ban_mute::Block;
+#[cfg(test)]
+pub(crate) use nostr_bbs_rate_limit::ban_mute::MOD_STATE_SQL;
+#[cfg(any(test, feature = "test-exports"))]
+pub use nostr_bbs_rate_limit::ban_mute::{resolve_block, ActionRow};
 use worker::{js_sys, Env};
+
+/// The binding of the relay's database.
+const DB: &str = "DB";
 
 /// TTL on cache entries (seconds).
 const CACHE_TTL_SECS: u64 = 60;
 
 /// Members remembered at once.
 const CACHE_MAX: usize = 4096;
-
-/// The strongest in-force moderation state for a pubkey.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Block {
-    /// No active ban or mute.
-    None,
-    /// Permanent ban (no expiry).
-    Banned,
-    /// Muted until this unix-second timestamp.
-    MutedUntil(i64),
-    /// P2: moderation state could not be determined (D1 fault). Fail-CLOSED —
-    /// callers MUST treat this as "blocked" so a D1 outage cannot let banned
-    /// or muted users post. The 60s cache TTL ensures this self-heals once D1
-    /// recovers (the next refresh re-reads the real state).
-    Unknown,
-}
 
 #[derive(Debug, Clone)]
 struct Entry {
@@ -72,7 +63,7 @@ impl ModCache {
                 return entry.state;
             }
         }
-        let fresh = load_state(pubkey, now as i64, env).await;
+        let fresh = ban_mute::standing(pubkey, env, DB).await;
         // P2: never cache a transient D1 fault (Block::Unknown). Caching it for
         // 60s would block a legitimate user for the full TTL after D1 recovers;
         // instead we deny THIS request and let the next call retry D1.
@@ -91,110 +82,6 @@ impl ModCache {
             );
         }
         fresh
-    }
-}
-
-#[derive(Deserialize)]
-pub struct ActionRow {
-    pub action: String,
-    pub expires_at: Option<i64>,
-    pub created_at: i64,
-}
-
-/// The newest moderation actions on one member. Binds `?1` pubkey, lower case.
-pub(crate) const MOD_STATE_SQL: &str =
-    "SELECT action, expires_at, created_at FROM moderation_actions \
-     WHERE target_pubkey = ?1 AND action IN ('ban', 'mute', 'unban', 'unmute') \
-     ORDER BY created_at DESC LIMIT 40";
-
-async fn load_state(pubkey: &str, now: i64, env: &Env) -> Block {
-    let Ok(db) = env.d1("DB") else {
-        // P2: D1 binding unavailable — fail CLOSED (do not allow through).
-        return Block::Unknown;
-    };
-    // P0-4(b): read ban/mute AND unban/unmute rows so a lifted ban/mute is no
-    // longer enforced. `resolve_block` applies latest-wins per target.
-    let Ok(stmt) = db.prepare(MOD_STATE_SQL).bind(&[JsValue::from_str(pubkey)]) else {
-        // P2: query prep/bind failure — fail CLOSED.
-        return Block::Unknown;
-    };
-    let Ok(res) = stmt.all().await else {
-        // P2: D1 query error — fail CLOSED so banned users cannot post through
-        // a D1 outage. Not cached (see get_state), so it self-heals on retry.
-        return Block::Unknown;
-    };
-    let rows: Vec<ActionRow> = res.results().unwrap_or_default();
-    resolve_block(&rows, now)
-}
-
-/// Pure resolution of the strongest in-force `Block` from moderation rows.
-///
-/// P0-4(b) latest-wins semantics (per target, rows for one pubkey):
-///   - A `ban` is in force unless a later `unban` cancels it.
-///   - A `mute` is in force unless a later `unmute` cancels it (and unless its
-///     `expires_at` has already passed — NIP-40 expiry, `>` boundary).
-///   - A `ban` (even after considering unbans) dominates any active mute.
-///   - A permanent mute (NULL expiry) with no later unmute == Banned semantics.
-///
-/// Rows need not be pre-sorted; comparison is by `created_at`.
-pub fn resolve_block(rows: &[ActionRow], now: i64) -> Block {
-    // Newest ban / unban / mute / unmute timestamps for this target.
-    let mut last_ban: Option<i64> = None;
-    let mut last_unban: Option<i64> = None;
-    // Strongest still-in-force mute: track the furthest-future expiry among
-    // mutes, plus whether any permanent (NULL-expiry) mute exists, and the
-    // newest mute created_at so a later unmute can cancel.
-    let mut last_mute: Option<i64> = None;
-    let mut last_unmute: Option<i64> = None;
-    let mut mute_perm = false;
-    let mut mute_best_until: Option<i64> = None;
-
-    for r in rows {
-        match r.action.as_str() {
-            "ban" => last_ban = Some(last_ban.map_or(r.created_at, |c| c.max(r.created_at))),
-            "unban" => last_unban = Some(last_unban.map_or(r.created_at, |c| c.max(r.created_at))),
-            "mute" => {
-                last_mute = Some(last_mute.map_or(r.created_at, |c| c.max(r.created_at)));
-                match r.expires_at {
-                    None => mute_perm = true,
-                    Some(t) if t > now => {
-                        mute_best_until = Some(match mute_best_until {
-                            Some(prev) if prev >= t => prev,
-                            _ => t,
-                        });
-                    }
-                    Some(_) => {} // expired mute — ignored
-                }
-            }
-            "unmute" => {
-                last_unmute = Some(last_unmute.map_or(r.created_at, |c| c.max(r.created_at)))
-            }
-            _ => {}
-        }
-    }
-
-    // Ban in force unless a strictly-later unban cancels it.
-    let ban_active = match (last_ban, last_unban) {
-        (Some(b), Some(u)) => b > u,
-        (Some(_), None) => true,
-        _ => false,
-    };
-    if ban_active {
-        return Block::Banned;
-    }
-
-    // Mute in force unless a strictly-later unmute cancels it.
-    let mute_cancelled = matches!((last_mute, last_unmute), (Some(m), Some(u)) if u >= m);
-    if mute_cancelled {
-        return Block::None;
-    }
-
-    if mute_perm {
-        return Block::Banned; // permanent mute == ban semantics
-    }
-    match mute_best_until {
-        Some(t) => Block::MutedUntil(t),
-        None => Block::None,
     }
 }
 

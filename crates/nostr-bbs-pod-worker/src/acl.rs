@@ -170,6 +170,59 @@ pub fn may_list(
     evaluate_access(named.as_ref(), agent, path, AccessMode::Read)
 }
 
+/// `acl` for an agent it does not name: what is left is for everyone or for every
+/// signed-in agent. Groups are not looked up, so a rule for one lets nobody in.
+fn for_strangers(acl: &AclDocument) -> AclDocument {
+    let mut acl = acl.clone();
+    for rule in acl.graph.iter_mut().flatten() {
+        rule.agent = None;
+    }
+    acl
+}
+
+/// Somebody signed in, whom [`for_strangers`] leaves unnamed.
+const STRANGER: Option<&str> = Some("did:nostr:stranger");
+
+/// Whether what is at `path`, which `acl` decides, is public: everyone may read
+/// it, or every signed-in agent.
+pub fn is_public(acl: Option<&AclDocument>, path: &str) -> bool {
+    acl.is_some_and(|acl| {
+        evaluate_access(Some(&for_strangers(acl)), STRANGER, path, AccessMode::Read)
+    })
+}
+
+/// Whether `acl` has a rule by which anything is public, wherever it applies.
+pub fn makes_public(acl: &AclDocument) -> bool {
+    let everywhere = || Some(IdOrIds::Single(IdRef { id: "/".into() }));
+    let mut acl = for_strangers(acl);
+    for rule in acl.graph.iter_mut().flatten() {
+        rule.access_to = everywhere();
+        rule.default = everywhere();
+    }
+    evaluate_access(Some(&acl), STRANGER, "/", AccessMode::Read)
+}
+
+/// Whether `acl` makes `place`, a file or a folder, or anything in it public.
+pub fn opens_within(acl: &AclDocument, place: &str) -> bool {
+    let place = place.trim_end_matches('/');
+    let inside = |path: &str| path == place || path.starts_with(&format!("{place}/"));
+    let rules = acl.graph.iter().flatten();
+    // A rule may name something further down, or be written relative to where it is.
+    let named = rules
+        .flat_map(|rule| [&rule.access_to, &rule.default])
+        .flat_map(|targets| match targets {
+            None => Vec::new(),
+            Some(IdOrIds::Single(one)) => vec![one.id.clone()],
+            Some(IdOrIds::Multiple(all)) => all.iter().map(|one| one.id.clone()).collect(),
+        })
+        .filter(|path| !path.starts_with('/') || inside(path))
+        .flat_map(|path| [format!("{}/x", path.trim_end_matches('/')), path]);
+    let here = ["/", "/x", "/x/x"].map(|below| format!("{place}{below}"));
+    here.into_iter()
+        .chain(named)
+        .any(|path| is_public(Some(acl), &path))
+}
+
 // ---------------------------------------------------------------------------
 // Kit-specific: stricter 64 KiB ACL document cap + R2/KV resolver
 // ---------------------------------------------------------------------------
@@ -499,11 +552,25 @@ pub async fn find_effective_acl(
     owner_pubkey: &str,
     resource_path: &str,
 ) -> Option<AclDocument> {
+    find_acl_without(bucket, kv, owner_pubkey, resource_path, None).await
+}
+
+/// [`find_effective_acl`] as it would be if nothing were stored at `gone`.
+pub async fn find_acl_without(
+    bucket: &worker::Bucket,
+    kv: &worker::kv::KvStore,
+    owner_pubkey: &str,
+    resource_path: &str,
+    gone: Option<&str>,
+) -> Option<AclDocument> {
     // (1) R2 sidecar walk — AUTHORITATIVE. Own sidecar, then each enclosing
     // container sidecar, most-specific first. The first present policy settles, so
     // a per-container delegation grant at `<container>/.acl` is honoured before
     // any broader (pod-level) ACL can apply.
     for (probe_path, inherited) in acl_probe_sequence(resource_path) {
+        if gone == Some(probe_path.as_str()) {
+            continue;
+        }
         let acl_key = format!("pods/{owner_pubkey}{probe_path}");
         let step = match bucket.get(&acl_key).execute().await {
             Ok(None) => classify_kit_policy(&acl_key, PolicyRead::Absent, inherited),
