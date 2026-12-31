@@ -7,6 +7,8 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 
 ## [Unreleased]
 
+## [1.0.0-beta.31] — 2026-12-31
+
 **Changes**
 
 - **Another account's stored key is removed from a device only after a question**, `nostr-bbs-client-core` (both clients). No
