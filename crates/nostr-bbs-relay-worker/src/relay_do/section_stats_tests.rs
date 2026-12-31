@@ -170,12 +170,14 @@ impl StatsDb for Sqlite<'_> {
             Value::Integer(now as i64),
             Value::Integer(ROOTS_READ_MAX as i64),
         ];
+        if !indexed {
+            params.push(Value::Integer(ROOTS_VISIT_CAP as i64));
+        }
+        params.push(Value::Integer(before.0 as i64));
+        params.push(Value::Text(before.1.clone()));
         if indexed {
-            params.push(Value::Integer(before.0 as i64));
-            params.push(Value::Text(before.1.clone()));
             self.rows("roots", &roots_indexed_sql(), params)
         } else {
-            params.push(Value::Integer(ROOTS_VISIT_CAP as i64));
             self.rows("roots", &roots_walk_sql(), params)
         }
     }
@@ -920,6 +922,13 @@ fn marked_replies_hide_no_topic() {
     s.says = |steps| Some(steps / 20);
     let b = run(&s, C, true);
     assert_eq!((b.topics.len(), b.truncated), (30, false));
+    // Without the optional index too.
+    let without = Parts {
+        index: false,
+        ..BOTH
+    };
+    let b = block_on(compute(&s, C, NOW, without)).unwrap().0.unwrap();
+    assert_eq!((b.topics.len(), b.truncated), (30, false));
     // With one that does not, what was not looked at is said to be missing.
     let a = a.0.unwrap();
     assert!(a.truncated || a.topics.len() == 30, "{a:?}");
@@ -1261,7 +1270,15 @@ fn no_statement_scans_events_or_the_channel() {
         ),
         (
             roots_walk_sql(),
-            with(base(), vec![Value::Integer(10), Value::Integer(100)]),
+            with(
+                base(),
+                vec![
+                    Value::Integer(10),
+                    Value::Integer(100),
+                    Value::Integer(9),
+                    Value::Text("9".into()),
+                ],
+            ),
         ),
         (
             activity_sql(),
@@ -1836,6 +1853,8 @@ fn emit_local_d1_check() {
                     now.clone(),
                     "1001".into(),
                     ROOTS_VISIT_CAP.to_string(),
+                    NEWEST.0.to_string(),
+                    quote(&NEWEST.1),
                 ],
             ),
         ),

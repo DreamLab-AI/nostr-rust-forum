@@ -509,7 +509,8 @@ pub(crate) fn roots_indexed_sql() -> String {
 
 /// The fallback without the index: the relay's topic-marked rows newest
 /// first, at most `?4` of them ([`ROOTS_VISIT_CAP`]), kept when they name
-/// this channel: `?1` channel, `?2` now, `?3` row limit. Always one
+/// this channel: `?1` channel, `?2` now, `?3` row limit, and those before the message
+/// of second `?5` and id `?6`. Always one
 /// row at least: `walked` (rows visited) on every row, and a row with a
 /// NULL `id` when none was found.
 #[cfg_attr(
@@ -519,6 +520,7 @@ pub(crate) fn roots_indexed_sql() -> String {
 pub(crate) fn roots_walk_sql() -> String {
     let walk = "SELECT t.event_id AS eid, t.created_at AS tat FROM event_tags t \
                 WHERE t.name = 't' AND t.value = 'topic' \
+                  AND (t.created_at, t.event_id) < (?5, ?6) \
                 ORDER BY t.created_at DESC, t.event_id DESC LIMIT ?4";
     format!(
         "SELECT rt.id AS id, rt.created_at AS created_at, rt.pubkey AS pubkey, rt.sealed AS sealed, \
@@ -703,8 +705,7 @@ pub(crate) type Read<T> = Result<(Vec<T>, Option<u64>), String>;
 #[allow(async_fn_in_trait)]
 pub(crate) trait StatsDb {
     /// [`roots_indexed_sql`] when `indexed`, else [`roots_walk_sql`]: at most
-    /// [`ROOTS_READ_MAX`] rows. Those before the message of second and id `before`,
-    /// when `indexed`.
+    /// [`ROOTS_READ_MAX`] rows, those before the message of second and id `before`.
     async fn roots(
         &self,
         channel: &str,
@@ -969,7 +970,7 @@ pub(crate) async fn compute_metered<D: StatsDb>(
             before = (*at as u64, id.clone());
         }
         marked.extend(page.into_iter().filter(|r| r.root != Some(0.0)));
-        if !more || !indexed {
+        if !more {
             break more || walk_capped;
         }
         let found = marked.iter().filter(|r| r.root.is_some()).count();
@@ -1331,12 +1332,14 @@ mod d1 {
                 JsValue::from_f64(now as f64),
                 JsValue::from_f64(ROOTS_READ_MAX as f64),
             ];
+            if !indexed {
+                params.push(JsValue::from_f64(ROOTS_VISIT_CAP as f64));
+            }
+            params.push(JsValue::from_f64(before.0 as f64));
+            params.push(JsValue::from_str(&before.1));
             if indexed {
-                params.push(JsValue::from_f64(before.0 as f64));
-                params.push(JsValue::from_str(&before.1));
                 self.all(&roots_indexed_sql(), &params).await
             } else {
-                params.push(JsValue::from_f64(ROOTS_VISIT_CAP as f64));
                 self.all(&roots_walk_sql(), &params).await
             }
         }
