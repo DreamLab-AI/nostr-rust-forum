@@ -187,7 +187,8 @@ pub fn WelcomeOnboarding() -> impl IntoView {
                 outcome => {
                     // No app was installed: no durable key may stay at rest.
                     if baked {
-                        let _ = crate::utils::bake::unbake().await;
+                        let me = auth.pubkey().get_untracked().unwrap_or_default();
+                        let _ = crate::utils::bake::forget_app_key(&me).await;
                     }
                     step.set(InstallStep::Note(if outcome == PromptOutcome::Unavailable {
                         "Your browser didn\u{2019}t offer the install. Use its menu to install the app, or carry on in the browser.".into()

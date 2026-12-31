@@ -241,6 +241,10 @@ pub fn configured_zones() -> Option<Vec<Zone>> {
 /// `ZONE_CONFIG` is typically injected as a JSON string (env vars are strings).
 /// If a deploy injects an already-parsed array/object, we re-stringify it.
 fn read_zone_config_json() -> Option<String> {
+    // There is no page to configure the native test builds.
+    if cfg!(not(target_arch = "wasm32")) {
+        return None;
+    }
     let window = web_sys::window()?;
     let env = js_sys::Reflect::get(&window, &"__ENV__".into()).ok()?;
     if env.is_undefined() || env.is_null() {

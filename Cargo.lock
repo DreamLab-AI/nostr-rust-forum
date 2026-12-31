@@ -3277,13 +3277,13 @@ dependencies = [
  "send_wrapper",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "solid-pod-rs",
  "url",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
  "worker",
- "zeroize",
 ]
 
 [[package]]

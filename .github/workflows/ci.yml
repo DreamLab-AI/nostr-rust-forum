@@ -298,7 +298,7 @@ jobs:
       - name: Build the tests
         env:
           CARGO_PROFILE_DEV_DEBUG: "0"
-        run: cargo test --locked --no-run -p nostr-bbs-client-core --target wasm32-unknown-unknown --test zone_key_storage --test zone_key_storage_held
+        run: cargo test --locked --no-run -p nostr-bbs-client-core --target wasm32-unknown-unknown --test zone_key_storage --test zone_key_storage_held --test app_key_storage
 
       # They take seconds; one that waits for ever must not hold the job.
       - name: Test in Chrome
@@ -308,7 +308,7 @@ jobs:
           CARGO_PROFILE_DEV_DEBUG: "0"
         run: |
           export CHROMEDRIVER="$CHROMEWEBDRIVER/chromedriver"
-          cargo test --locked -p nostr-bbs-client-core --target wasm32-unknown-unknown --test zone_key_storage --test zone_key_storage_held
+          cargo test --locked -p nostr-bbs-client-core --target wasm32-unknown-unknown --test zone_key_storage --test zone_key_storage_held --test app_key_storage
 
   # ---------------------------------------------------------------------------
   # Pod handler — the built pod worker in a local workerd, with D1 and R2 in

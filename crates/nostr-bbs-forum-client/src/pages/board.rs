@@ -168,7 +168,7 @@ fn spawn_move(
         return;
     };
     if !needs_approval {
-        let mut input = input_from(&card);
+        let mut input = card.to_input();
         input.pending_move = None;
         input.column = target_col;
         input.rank = now_secs() as i64;
@@ -239,6 +239,18 @@ fn render_description(text: &str) -> impl IntoView {
         .collect_view()
 }
 
+/// Unix seconds -> `YYYY-MM-DD`, local time.
+fn day(ts: u64) -> String {
+    let d = js_sys::Date::new_0();
+    d.set_time((ts as f64) * 1000.0);
+    format!(
+        "{:04}-{:02}-{:02}",
+        d.get_full_year(),
+        d.get_month() + 1,
+        d.get_date()
+    )
+}
+
 /// Unix seconds -> `datetime-local` input value (`YYYY-MM-DDTHH:MM`, local time).
 fn due_to_input_value(ts: u64) -> String {
     let d = js_sys::Date::new_0();
@@ -266,20 +278,19 @@ fn input_value_to_due(raw: &str) -> Option<u64> {
     }
 }
 
-/// Rebuild a [`CardInput`] from an existing card version, preserving identity.
-fn input_from(card: &KanbanCard) -> CardInput {
+/// The next version of `card` with what its edit form says. All else that the
+/// card says is carried over.
+fn edited_card(
+    card: &KanbanCard,
+    title: String,
+    description: String,
+    due: Option<u64>,
+) -> CardInput {
     CardInput {
-        d_tag: Some(card.d_tag.clone()),
-        board: card.board.clone(),
-        title: card.title.clone(),
-        description: card.description.clone(),
-        column: card.column.clone(),
-        rank: card.rank,
-        assignees: card.assignees.clone(),
-        due: card.due,
-        zone: card.zone.clone(),
-        pending_move: card.pending_move.clone(),
-        deleted: card.deleted,
+        title,
+        description,
+        due,
+        ..card.to_input()
     }
 }
 
@@ -863,16 +874,8 @@ fn CardView(
     let request_id = card.pending_move.as_ref().map(|(_, r)| r.clone());
     let pending_target = card.pending_move.as_ref().map(|(t, _)| t.clone());
 
-    let due_label = due.map(|ts| {
-        let d = js_sys::Date::new_0();
-        d.set_time((ts as f64) * 1000.0);
-        format!(
-            "Due {:04}-{:02}-{:02}",
-            d.get_full_year(),
-            d.get_month() + 1,
-            d.get_date()
-        )
-    });
+    let due_label = due.map(|ts| format!("Due {}", day(ts)));
+    let expires_on = StoredValue::new(card.expires_at().map(day));
 
     // Republish a card version. Shared by move/claim/finalise below.
     let publish_card = {
@@ -1017,7 +1020,7 @@ fn CardView(
             let Some((target_col, _)) = card.pending_move.clone() else {
                 return;
             };
-            let mut input = input_from(&card);
+            let mut input = card.to_input();
             input.pending_move = None;
             if state == PendingState::Approved {
                 input.column = target_col;
@@ -1039,7 +1042,7 @@ fn CardView(
                 toasts.show("Already assigned", ToastVariant::Info);
                 return;
             }
-            let mut input = input_from(&card);
+            let mut input = card.to_input();
             input.assignees.push(me);
             publish_card(input, "Card claimed");
         }
@@ -1214,7 +1217,7 @@ fn CardView(
                                             title="Remove assignee"
                                             on:click=move |_| {
                                                 let card = card_sv.get_value();
-                                                let mut input = input_from(&card);
+                                                let mut input = card.to_input();
                                                 input.assignees.retain(|a| *a != pk_full);
                                                 publish_card_sv
                                                     .with_value(|p| p(input, "Assignee removed"));
@@ -1235,7 +1238,7 @@ fn CardView(
                                     toasts.show("Already assigned", ToastVariant::Info);
                                     return;
                                 }
-                                let mut input = input_from(&card);
+                                let mut input = card.to_input();
                                 input.assignees.push(pk);
                                 publish_card_sv.with_value(|p| p(input, "Assignee added"));
                             })
@@ -1430,7 +1433,7 @@ fn CardView(
                                         class="text-[11px] bg-red-600 hover:bg-red-500 text-white rounded px-2 py-1"
                                         on:click=move |_| {
                                             let card = card_sv.get_value();
-                                            let mut input = input_from(&card);
+                                            let mut input = card.to_input();
                                             input.deleted = true;
                                             input.pending_move = None;
                                             publish_card_sv
@@ -1477,6 +1480,11 @@ fn CardView(
                                 on:input=move |ev| edit_due.set(event_target_value(&ev))
                                 class="w-full bg-gray-900 border border-gray-600 rounded px-2 py-1 text-xs text-white za-focus"
                             />
+                            {expires_on.get_value().map(|day| view! {
+                                <p class="text-[11px] text-amber-300">
+                                    "This card expires on " {day} ". Editing it does not change that."
+                                </p>
+                            })}
                             <div class="flex gap-1.5">
                                 <button
                                     class="text-[11px] bg-amber-500 hover:bg-amber-400 text-gray-900 font-semibold rounded px-2 py-1"
@@ -1489,12 +1497,12 @@ fn CardView(
                                             );
                                             return;
                                         }
-                                        let card = card_sv.get_value();
-                                        let mut input = input_from(&card);
-                                        input.title = t;
-                                        input.description = edit_desc.get_untracked();
-                                        input.due =
-                                            input_value_to_due(&edit_due.get_untracked());
+                                        let input = edited_card(
+                                            &card_sv.get_value(),
+                                            t,
+                                            edit_desc.get_untracked(),
+                                            input_value_to_due(&edit_due.get_untracked()),
+                                        );
                                         publish_card_sv.with_value(|p| p(input, "Card updated"));
                                         editing.set(false);
                                     }
@@ -1722,6 +1730,7 @@ fn CreateCardForm(board: KanbanBoard, on_close: Callback<()>) -> impl IntoView {
             zone: zone.clone(),
             pending_move: None,
             deleted: false,
+            tags: Vec::new(),
         };
         let relay = relay.clone();
         wasm_bindgen_futures::spawn_local(async move {
@@ -1781,7 +1790,9 @@ fn CreateCardForm(board: KanbanBoard, on_close: Callback<()>) -> impl IntoView {
 
 #[cfg(test)]
 mod tests {
-    use super::{in_page_zone, pending_view_state, signs_as_admin, visible_cards, PendingState};
+    use super::{
+        edited_card, in_page_zone, pending_view_state, signs_as_admin, visible_cards, PendingState,
+    };
     use nostr_bbs_core::event::NostrEvent;
     use nostr_bbs_core::{KanbanBoard, KanbanCard, PendingMoveState};
 
@@ -1822,6 +1833,26 @@ mod tests {
         e.tags.extend(zone.map(|z| vec!["zone".into(), z.into()]));
         e.tags.extend(extra);
         e
+    }
+
+    /// The edit form changes what it shows, and carries the rest over.
+    #[test]
+    fn an_edited_card_keeps_what_the_form_does_not_show() {
+        let carried = [
+            vec!["colour".to_string(), "red".to_string()],
+            vec!["expiration".to_string(), "1900000000".to_string()],
+        ];
+        let event = card_event("33", 5, Some("family"), carried.to_vec());
+        let card = KanbanCard::from_event(&event).unwrap();
+        let input = edited_card(&card, "New".into(), "Text".into(), Some(7));
+        let next = nostr_bbs_core::kanban::create_card(&[2; 32], &input).unwrap();
+        for tag in carried {
+            assert!(next.tags.contains(&tag), "{tag:?}");
+        }
+        let next = KanbanCard::from_event(&next).unwrap();
+        assert_eq!((next.title.as_str(), next.due), ("New", Some(7)));
+        assert_eq!(next.description, "Text");
+        assert_eq!((next.zone, next.column), (card.zone, card.column));
     }
 
     /// A card version in another zone than the page's, or in none, never

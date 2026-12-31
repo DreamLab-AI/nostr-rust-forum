@@ -150,6 +150,21 @@ fn the_house_s_answer_waits_to_be_opened_and_the_table_says_so() {
 }
 
 #[test]
+fn a_message_that_comes_before_the_house_is_asked_is_not_taken_for_its_answer() {
+    Owner::new().with(|| {
+        let t = table(false);
+        t.offer("c1", 0);
+        assert_eq!(t.awaited(), AwaitedOffer::NotAsked);
+        assert_eq!(t.awaited().button(), Some("Ask the house"));
+        t.store.ask_house();
+        clock::settle();
+        assert_eq!(t.awaited(), AwaitedOffer::Reaching);
+        t.offer("c2", 0);
+        assert_eq!(t.awaited(), AwaitedOffer::Unopened);
+    });
+}
+
+#[test]
 fn a_message_stored_before_the_table_opened_is_not_taken_for_the_answer() {
     Owner::new().with(|| {
         let t = table(false);

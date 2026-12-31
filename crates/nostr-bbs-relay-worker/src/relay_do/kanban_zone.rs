@@ -723,6 +723,31 @@ mod tests {
         event(KIND_KANBAN_CARD, MEMBER, zone, tags)
     }
 
+    /// A card version made from another carries the tags the clients do not know.
+    /// The relay judges it by the zone and board the clients write.
+    #[test]
+    fn tags_carried_over_do_not_change_what_the_relay_reads() {
+        let t = |v: &[&str]| v.iter().map(|v| v.to_string()).collect::<Vec<_>>();
+        let foreign = [
+            t(&["colour", "red"]),
+            t(&["l", "urgent"]),
+            t(&["l", "urgent"]),
+            t(&["estimate", "3", "days"]),
+        ];
+        let mut stored = card(Some("family"));
+        stored.tags.push(t(&["title", "Fix the gate"]));
+        stored.tags.extend(foreign.clone());
+        // What a reader passes over is not written again: the relay refuses a card
+        // with a zone tag that names none.
+        stored.tags.push(t(&["zone"]));
+        let input = KanbanCard::from_event(&stored).unwrap().to_input();
+        let next = nostr_bbs_core::create_card(&[2; 32], &input).unwrap();
+        assert!(next.tags.ends_with(&foreign));
+        let family = StoredBoard::Zone(Some("family".into()));
+        assert_eq!(write_zone(&next, &family, false), Ok(Some("family".into())));
+        assert_eq!(board_of(&next), board_of(&stored));
+    }
+
     /// A database holding `stored`, each under its index as id.
     fn db(stored: &[NostrEvent]) -> Connection {
         let conn = Connection::open_in_memory().unwrap();

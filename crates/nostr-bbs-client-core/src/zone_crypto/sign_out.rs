@@ -5,6 +5,7 @@
 //! of the account's keys the relay would give back, removes those, and signs
 //! out. When some cannot be confirmed, or when confirming would ask a signing
 //! extension, it opens a dialog first; both clients render [`Dialog`].
+//! [`SignOut::switch_to`] does the same before it signs another account in.
 //!
 //! [`super::log_out`] decides what may go. This module asks the relay, runs
 //! the dialog, and hands the decision to storage. Whatever goes wrong on the
@@ -360,6 +361,29 @@ impl SignOut {
     /// Sign out and load `dest`. `done` hears how the sign-out itself went; it
     /// is not called when the member stays.
     pub fn request(self, dest: String, done: impl Fn(LogoutOutcome) + 'static) {
+        self.settled(false, move || done(self.auth.logout_to(&dest)));
+    }
+
+    /// Sign out and load `dest` signed in with `key`, now that the member has
+    /// `agreed`. `done` hears whether that went ahead. Whoever holds the code
+    /// need not be the member who is signed in, so there is no dialog about that
+    /// one's keys: those the relay has just given back go, the others stay, and
+    /// an extension is asked nothing.
+    pub fn switch_to(
+        self,
+        key: zeroize::Zeroizing<String>,
+        agreed: crate::auth::Agreed,
+        dest: String,
+        done: impl Fn(Result<(), String>) + 'static,
+    ) {
+        self.settled(true, move || {
+            done(self.auth.switch_to_local_key(&key, agreed, &dest))
+        });
+    }
+
+    /// Settle the stored keys, `quietly` or with the dialog, then `sign_out`,
+    /// unless the member stays.
+    fn settled(self, quietly: bool, sign_out: impl FnOnce() + 'static) {
         if STEP.with(|s| s.with_untracked(Option::is_some)) {
             return;
         }
@@ -369,14 +393,17 @@ impl SignOut {
         });
         set_begun(true);
         spawn_local(async move {
-            let go = self.settle_keys(run).await;
+            let go = self.settle_keys(run, quietly).await;
             if RUN.with(Cell::get) != run {
                 return;
             }
             show(None);
             if go {
-                done(self.auth.logout_to(&dest));
-            } else {
+                sign_out();
+            }
+            // Not when the account has gone: the member stayed, or the
+            // sign-out itself failed.
+            if !crate::auth::signed_out_here() {
                 set_begun(false);
             }
         });
@@ -396,7 +423,17 @@ impl SignOut {
     }
 
     /// Remove what may go. Returns whether to sign out.
-    async fn settle_keys(self, run: u32) -> bool {
+    async fn settle_keys(self, run: u32, quietly: bool) -> bool {
+        let show = |step: Step| {
+            if !quietly {
+                show(Some(step));
+            }
+        };
+        let leave_note = || {
+            if !quietly {
+                stayed_note::leave();
+            }
+        };
         let live = move || RUN.with(Cell::get) == run;
         let me = self.auth.pubkey().get_untracked();
         let Some(owner) = me.as_deref().and_then(Owner::parse) else {
@@ -406,7 +443,7 @@ impl SignOut {
         let held = match with_timeout(&mut read, QUIET_MS).await {
             Some(held) => held,
             None => {
-                show(Some(Step::Checking));
+                show(Step::Checking);
                 read.await
             }
         };
@@ -414,13 +451,13 @@ impl SignOut {
             return false;
         }
         let Some(held) = held else {
-            stayed_note::leave();
+            leave_note();
             return true;
         };
         if held.keys() == 0 {
             return true;
         }
-        show(Some(Step::Checking));
+        show(Step::Checking);
         let ground = self.store.and_then(|s| s.sign_out_ground(&owner));
         let found = Found {
             served: Rc::default(),
@@ -433,15 +470,17 @@ impl SignOut {
             if !live() {
                 return false;
             }
-            let offer = |requests| {
-                answer(Step::Offer {
-                    keys: held.keys(),
-                    requests,
-                })
+            let held = &held;
+            let offer = |requests| async move {
+                if quietly {
+                    return Choice::Keep;
+                }
+                let keys = held.keys();
+                answer(Step::Offer { keys, requests }).await
             };
             let backup = backup.as_ref();
             match check(
-                &signer, &owner, &held, &wraps, backup, is_admin, &found, offer,
+                &signer, &owner, held, &wraps, backup, is_admin, &found, offer,
             )
             .await
             {
@@ -467,18 +506,18 @@ impl SignOut {
                 only_copy: plan.only_copy,
                 undelivered: plan.undelivered,
             };
-            if answer(left).await != Choice::Keep {
+            if !quietly && answer(left).await != Choice::Keep {
                 return false;
             }
         }
-        show(Some(Step::Removing));
+        show(Step::Removing);
         // The sync must not store a key again after it was removed, nor write
         // back the list of wraps it has dealt with.
         if let Some(store) = self.store {
             store.end_for_sign_out(&plan.unmark);
         }
         if !remove_within(&owner, &plan, STORAGE_LIMIT_MS).await {
-            stayed_note::leave();
+            leave_note();
         }
         true
     }
@@ -1115,16 +1154,30 @@ mod tests {
             "let is_admin = |pubkey: String| async move { fetch_is_admin(&pubkey).await };"
         ));
         let (before, after) = settle.split_once("remove_within(&owner, &plan").unwrap();
-        assert!(before.contains("if answer(left).await != Choice::Keep { return false; }"));
+        assert!(
+            before.contains("if !quietly && answer(left).await != Choice::Keep { return false; }")
+        );
         assert!(before.contains("if !live() { return false; } let plan = plan("));
         // Storage that fails leaves a note and never the member signed in.
-        assert!(before.contains("else { stayed_note::leave(); return true; }"));
-        let end = "STORAGE_LIMIT_MS).await { stayed_note::leave(); } true }";
+        assert!(before.contains("else { leave_note(); return true; }"));
+        let end = "STORAGE_LIMIT_MS).await { leave_note(); } true }";
         assert!(after.trim_start_matches(", ").starts_with(end));
         // The sync ends first, and an extension is asked only after the offer.
-        let last = before.rfind("show(Some(Step::Removing))").unwrap();
+        let last = before.rfind("show(Step::Removing)").unwrap();
         assert!(before[last..].contains("store.end_for_sign_out(&plan.unmark)"));
-        assert!(before.contains("match check( &signer, &owner, &held, &wraps, backup,"));
+        assert!(before.contains("match check( &signer, &owner, held, &wraps, backup,"));
         assert!(!before.contains("confirm("));
+        // A switch by a sign-in code says nothing about the first account's
+        // keys: no step is shown, no extension asked, no note left.
+        assert!(this.contains("self.settled(true, move || { done(self.auth.switch_to_local_key("));
+        for quiet in [
+            "let show = |step: Step| { if !quietly { show(Some(step)); } };",
+            "let leave_note = || { if !quietly { stayed_note::leave(); } };",
+            "if quietly { return Choice::Keep; }",
+        ] {
+            assert!(before.contains(quiet), "{quiet}");
+        }
+        assert_eq!(before.matches("show(Some(").count(), 1);
+        assert_eq!(settle.matches("stayed_note::leave()").count(), 1);
     }
 }

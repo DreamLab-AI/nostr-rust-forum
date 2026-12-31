@@ -89,30 +89,6 @@ fn build_label(version: &str, hash: &str) -> String {
     format!("Build {version} ({hash})")
 }
 
-/// Key used to persist muted pubkeys in localStorage.
-const MUTED_STORAGE_KEY: &str = "nostr_bbs_muted";
-
-fn get_local_storage() -> Option<web_sys::Storage> {
-    web_sys::window()
-        .and_then(|w| w.local_storage().ok())
-        .flatten()
-}
-
-fn load_muted_list() -> Vec<String> {
-    get_local_storage()
-        .and_then(|s| s.get_item(MUTED_STORAGE_KEY).ok())
-        .flatten()
-        .and_then(|json| serde_json::from_str::<Vec<String>>(&json).ok())
-        .unwrap_or_default()
-}
-
-fn save_muted_list(list: &[String]) {
-    if let Some(storage) = get_local_storage() {
-        let json = serde_json::to_string(list).unwrap_or_default();
-        let _ = storage.set_item(MUTED_STORAGE_KEY, &json);
-    }
-}
-
 #[component]
 pub fn SettingsPage() -> impl IntoView {
     let auth = use_auth();
@@ -148,7 +124,7 @@ pub fn SettingsPage() -> impl IntoView {
     let real_name_saving = RwSignal::new(false);
 
     // Muted users
-    let muted = RwSignal::new(load_muted_list());
+    let mutes = crate::stores::mute::use_mute_store();
 
     // Devices (ADR-099, gated on window.__ENV__.DEVICE_KEYS_ENABLED).
     // When the flag is off the whole section is hidden and never fetches.
@@ -287,6 +263,7 @@ pub fn SettingsPage() -> impl IntoView {
                             pwa_busy.set(false);
                             proceed_to_install(pwa_show_manual);
                         }
+                        Err(crate::utils::bake::BakeError::Declined) => pwa_busy.set(false),
                         Err(e) => {
                             web_sys::console::error_1(
                                 &format!("[settings] bake failed: {e}").into(),
@@ -323,8 +300,10 @@ pub fn SettingsPage() -> impl IntoView {
             return;
         }
         wasm_bindgen_futures::spawn_local(async move {
-            match crate::utils::bake::unbake().await {
+            let me = auth.pubkey().get_untracked().unwrap_or_default();
+            match crate::utils::bake::forget_app_key(&me).await {
                 Ok(()) => pwa_baked.set(false),
+                Err(crate::utils::bake::BakeError::Declined) => {}
                 Err(e) => {
                     web_sys::console::error_1(&format!("[settings] unbake failed: {e}").into());
                     toasts.show(
@@ -743,8 +722,7 @@ pub fn SettingsPage() -> impl IntoView {
     // -- Unmute handler --
     let toasts_for_unmute = toasts;
     let on_unmute = move |pk: String| {
-        muted.update(|list| list.retain(|p| p != &pk));
-        save_muted_list(&muted.get_untracked());
+        mutes.toggle_mute_user(&pk);
         toasts_for_unmute.show("User unmuted", ToastVariant::Success);
     };
 
@@ -1071,7 +1049,7 @@ pub fn SettingsPage() -> impl IntoView {
                     <div class="border-t border-gray-700/50"></div>
 
                     {move || {
-                        let list = muted.get();
+                        let list = mutes.muted_user_pubkeys();
                         if list.is_empty() {
                             view! {
                                 <p class="text-gray-500 text-sm">"No muted users."</p>
@@ -1891,6 +1869,14 @@ impl ProfileHydration {
         wait_elapsed && !self.may_save()
     }
 
+    /// `event`, a save that started from `from`, is stored: the next save
+    /// starts from it, unless the page holds something else by now.
+    fn saved(&mut self, from: &Self, event: &NostrEvent) {
+        if self == from {
+            *self = Self::of(event);
+        }
+    }
+
     /// The kind-0 that replaces this one, with the managed fields changed.
     fn into_event(self, author: &str, managed: ManagedFields<'_>) -> UnsignedEvent {
         let (existing, carried) = match self {
@@ -2021,13 +2007,8 @@ fn publish_profile_metadata(
         // The page may be left before the relay answers: `try_`.
         match publish_replacement(&relay, &*signer, unsigned, "Profile not saved").await {
             Ok(saved) => {
-                // The next save starts from this one.
-                let _ = current.try_update(|c| {
-                    if *c == base {
-                        *c = ProfileHydration::of(&saved);
-                    }
-                });
-                auth.set_profile(Some(name), (!pic.is_empty()).then_some(pic));
+                let _ = current.try_update(|c| c.saved(&base, &saved));
+                auth.set_profile(&saved.pubkey, Some(name), (!pic.is_empty()).then_some(pic));
                 toasts.show(success_msg, ToastVariant::Success);
             }
             Err((said, variant)) => toasts.show(said, variant),
@@ -2536,6 +2517,22 @@ mod tests {
             said,
             serde_json::json!({"name": "Mem", "display_name": "Mem", "lud16": "a@b"})
         );
+
+        // The next save starts from the one just stored.
+        let stored = NostrEvent {
+            created_at: event.created_at,
+            tags: event.tags.clone(),
+            content: event.content.clone(),
+            ..held.clone()
+        };
+        let mut page = ProfileHydration::of(&held);
+        page.saved(&ProfileHydration::of(&held), &stored);
+        let next = page.into_event("me", managed("Mem", "more"));
+        assert_eq!(next.created_at, held.created_at + 2);
+        assert_eq!(next.tags, held.tags);
+        let mut other = ProfileHydration::Pending;
+        other.saved(&ProfileHydration::of(&held), &stored);
+        assert_eq!(other, ProfileHydration::Pending, "another account's page");
 
         let first = ProfileHydration::NotFound.into_event("me", managed("Mem", ""));
         assert!(first.tags.is_empty() && first.created_at < held.created_at);

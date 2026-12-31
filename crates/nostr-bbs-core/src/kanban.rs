@@ -89,6 +89,8 @@ pub const PENDING_MOVE_TAG: &str = "pending_move";
 /// tombstone republish IS the newest version for every viewer and hides the
 /// card everywhere while preserving the audit trail.
 pub const DELETED_TAG: &str = "deleted";
+/// NIP-40: when a relay stops keeping an event.
+const EXPIRATION_TAG: &str = "expiration";
 
 // -- Errors ---------------------------------------------------------------------
 
@@ -395,9 +397,59 @@ pub struct KanbanCard {
     pub deleted: bool,
     /// Version timestamp.
     pub created_at: u64,
+    /// Every tag of this version, as signed. A version made from it
+    /// ([`KanbanCard::to_input`]) carries over those this crate does not write.
+    pub tags: Vec<Vec<String>>,
 }
 
 impl KanbanCard {
+    /// This version as the input of the next one: change what is to change and
+    /// publish it ([`create_card_signer`]). It names the same card and holds the
+    /// tags to carry over.
+    ///
+    /// ```
+    /// use nostr_bbs_core::kanban::{create_card, CardInput, KanbanCard};
+    /// let mut first = CardInput {
+    ///     board: format!("30301:{}:board1", "ab".repeat(32)),
+    ///     title: "Fix the gate".into(),
+    ///     column: "todo".into(),
+    ///     ..CardInput::default()
+    /// };
+    /// first.tags = vec![vec!["estimate".into(), "3".into(), "days".into()]];
+    /// let card = KanbanCard::from_event(&create_card(&[2; 32], &first)?).unwrap();
+    /// let moved = CardInput { column: "doing".into(), ..card.to_input() };
+    /// let moved = create_card(&[2; 32], &moved)?;
+    /// assert!(moved.tags.contains(&first.tags[0]));
+    /// # Ok::<(), nostr_bbs_core::kanban::KanbanError>(())
+    /// ```
+    pub fn to_input(&self) -> CardInput {
+        CardInput {
+            d_tag: Some(self.d_tag.clone()),
+            board: self.board.clone(),
+            title: self.title.clone(),
+            description: self.description.clone(),
+            column: self.column.clone(),
+            rank: self.rank,
+            assignees: self.assignees.clone(),
+            due: self.due,
+            zone: self.zone.clone(),
+            pending_move: self.pending_move.clone(),
+            deleted: self.deleted,
+            tags: self.tags.clone(),
+        }
+    }
+
+    /// When the relay stops keeping this card (NIP-40), if its author said so: its
+    /// first `expiration` tag, when that is a number. Every new version keeps it,
+    /// but a deletion mark has none.
+    pub fn expires_at(&self) -> Option<u64> {
+        let tag = self
+            .tags
+            .iter()
+            .find(|t| t.len() >= 2 && t[0] == EXPIRATION_TAG)?;
+        tag[1].parse().ok()
+    }
+
     /// The stable multi-author identity of this card.
     pub fn key(&self) -> (String, String) {
         (self.board.clone(), self.d_tag.clone())
@@ -448,6 +500,7 @@ impl KanbanCard {
             pending_move,
             deleted: tag_value(event, DELETED_TAG).is_some(),
             created_at: event.created_at,
+            tags: event.tags.clone(),
         })
     }
 }
@@ -488,7 +541,7 @@ pub fn fold_cards<I: IntoIterator<Item = KanbanCard>>(cards: I) -> Vec<KanbanCar
 // -- Builders ---------------------------------------------------------------------
 
 /// Input for creating or republishing a card. `d_tag: None` mints a new card.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct CardInput {
     /// Existing card identity, or `None` for a new card.
     pub d_tag: Option<String>,
@@ -512,6 +565,10 @@ pub struct CardInput {
     pub pending_move: Option<(String, String)>,
     /// Publish this version as a deletion tombstone.
     pub deleted: bool,
+    /// The tags of the version this one replaces ([`KanbanCard::tags`]), empty
+    /// for a new card. Those that say what a field above says are written from
+    /// the field. Every other tag is carried over unchanged, in its order.
+    pub tags: Vec<Vec<String>>,
 }
 
 fn board_tags(
@@ -638,6 +695,33 @@ pub async fn create_board_signer(
         .map_err(|e| KanbanError::SigningFailed(e.to_string()))
 }
 
+/// Whether the fields of `input` say what `tag` says, so that it is not carried
+/// over. Every tag of such a name counts, not only the first, which is the one
+/// read: dropping the first alone would bring the next to light. A due date that
+/// could not be read is not in the fields, and is kept until one is set. An
+/// expiry goes from a deletion mark: when the mark lapsed, an older version by
+/// somebody else would show again.
+fn said_by_fields(input: &CardInput, tag: &[String]) -> bool {
+    let value = tag.get(1).map(String::as_str);
+    match tag.first().map(String::as_str) {
+        Some("a") => value == Some(&input.board),
+        Some(DUE_TAG) => input.due.is_some() || value.is_none_or(|v| v.parse::<u64>().is_ok()),
+        Some(EXPIRATION_TAG) => input.deleted,
+        Some(name) => [
+            "d",
+            "title",
+            STATUS_TAG,
+            RANK_TAG,
+            "p",
+            PENDING_MOVE_TAG,
+            DELETED_TAG,
+            crate::calendar::ZONE_TAG,
+        ]
+        .contains(&name),
+        None => false,
+    }
+}
+
 fn card_tags(input: &CardInput, d_tag: String) -> Vec<Vec<String>> {
     let mut tags = vec![
         vec!["d".to_string(), d_tag],
@@ -661,6 +745,15 @@ fn card_tags(input: &CardInput, d_tag: String) -> Vec<Vec<String>> {
     if let Some(z) = &input.zone {
         tags.push(vec![crate::calendar::ZONE_TAG.to_string(), z.clone()]);
     }
+    // A tag that still says the same keeps what it says beyond that, such as the
+    // relay named beside a key.
+    for tag in &mut tags {
+        if let Some(whole) = input.tags.iter().find(|t| t.starts_with(tag)) {
+            tag.clone_from(whole);
+        }
+    }
+    let others = input.tags.iter().filter(|t| !said_by_fields(input, t));
+    tags.extend(others.cloned());
     tags
 }
 
@@ -3124,22 +3217,6 @@ fn checked_current(
     }
 }
 
-fn input_of(card: &KanbanCard) -> CardInput {
-    CardInput {
-        d_tag: Some(card.d_tag.clone()),
-        board: card.board.clone(),
-        title: card.title.clone(),
-        description: card.description.clone(),
-        column: card.column.clone(),
-        rank: card.rank,
-        assignees: card.assignees.clone(),
-        due: card.due,
-        zone: card.zone.clone(),
-        pending_move: card.pending_move.clone(),
-        deleted: card.deleted,
-    }
-}
-
 /// The first check a person's client makes, before it writes `pending_move`.
 /// Returns the version to write.
 ///
@@ -3174,7 +3251,7 @@ pub fn check_before_pending_move(
         decision,
         &is_admin,
     )?;
-    let mut input = input_of(&current);
+    let mut input = current.to_input();
     input.pending_move = Some((target, request.id.clone()));
     Ok(input)
 }
@@ -3204,7 +3281,7 @@ pub fn check_before_move(
     if decision != PendingMoveState::Approved {
         return Err(ResultWriteRefusal::NotApproved);
     }
-    let mut input = input_of(&current);
+    let mut input = current.to_input();
     input.column = target;
     input.pending_move = None;
     Ok(input)
@@ -3323,9 +3400,199 @@ mod tests {
                 zone: board.zone.clone(),
                 pending_move: None,
                 deleted: false,
+                tags: Vec::new(),
             },
         )
         .unwrap()
+    }
+
+    /// Tags no field of a card speaks for: one unknown, one there twice, one with
+    /// extra values, one with none, and one that names something else than the board.
+    fn foreign_tags() -> Vec<Vec<String>> {
+        let other_card = format!("30302:{}:card9", "cd".repeat(32));
+        let tags: [&[&str]; 6] = [
+            &["colour", "red"],
+            &["l", "urgent"],
+            &["l", "urgent"],
+            &["estimate", "3", "days", ""],
+            &["a", &other_card, "wss://relay.example"],
+            &["-"],
+        ];
+        tags.iter()
+            .map(|t| t.iter().map(|v| v.to_string()).collect())
+            .collect()
+    }
+
+    /// The card of `make_card`, with `tags` put in among its own.
+    fn card_with(tags: Vec<Vec<String>>) -> KanbanCard {
+        card_on(&KanbanBoard::from_event(&make_board()).unwrap(), tags)
+    }
+
+    fn card_on(board: &KanbanBoard, tags: Vec<Vec<String>>) -> KanbanCard {
+        let mut event = make_card(board, Some("card1".into()), "todo", 10);
+        event.tags.splice(2..2, tags);
+        KanbanCard::from_event(&event).unwrap()
+    }
+
+    fn next(input: &CardInput) -> KanbanCard {
+        KanbanCard::from_event(&create_card(&test_key(), input).unwrap()).unwrap()
+    }
+
+    fn foreign_in(card: &KanbanCard) -> Vec<Vec<String>> {
+        let foreign = foreign_tags();
+        let kept = card.tags.iter().filter(|t| foreign.contains(t));
+        kept.cloned().collect()
+    }
+
+    #[test]
+    fn an_edited_card_keeps_its_expiry() {
+        let mut input = CardInput {
+            board: format!("30301:{}:b", "ab".repeat(32)),
+            title: "Card".into(),
+            column: "todo".into(),
+            ..CardInput::default()
+        };
+        let card = |input: &CardInput| {
+            KanbanCard::from_event(&create_card(&[2; 32], input).unwrap()).unwrap()
+        };
+        assert_eq!(card(&input).expires_at(), None);
+        input.tags = vec![vec!["expiration".into(), "1800000000".into()]];
+        let mut edited = card(&input).to_input();
+        edited.title = "Another title".into();
+        assert_eq!(card(&edited).expires_at(), Some(1_800_000_000));
+        input.tags[0][1] = "soon".into();
+        assert_eq!(card(&input).expires_at(), None);
+    }
+
+    #[test]
+    fn a_deletion_mark_does_not_expire() {
+        let expiry = vec!["expiration".to_string(), "1800000000".to_string()];
+        // Also one that is there twice, or that the relay would not read.
+        let odd = vec!["expiration".to_string(), "soon".to_string()];
+        let mut tags = foreign_tags();
+        tags.extend([expiry.clone(), expiry, odd]);
+        let card = card_with(tags);
+        assert_eq!(card.expires_at(), Some(1_800_000_000));
+        let mut input = card.to_input();
+        input.deleted = true;
+        let gone = next(&input);
+        assert!(gone.deleted);
+        assert!(!gone.tags.iter().any(|t| t[0] == "expiration"));
+        assert_eq!(foreign_in(&gone), foreign_tags(), "all others are kept");
+    }
+
+    #[test]
+    fn a_republished_card_keeps_the_tags_no_field_speaks_for() {
+        let card = card_with(foreign_tags());
+        let changes: [fn(&mut CardInput); 7] = [
+            |_| {},
+            |c| (c.column, c.rank) = ("doing".into(), 11),
+            |c| c.assignees.push("ef".repeat(32)),
+            |c| c.assignees.clear(),
+            |c| (c.title, c.description, c.due) = ("New".into(), "Text".into(), None),
+            |c| c.pending_move = Some(("done".into(), "9".repeat(64))),
+            |c| c.deleted = true,
+        ];
+        for change in changes {
+            let mut input = card.to_input();
+            change(&mut input);
+            let once = next(&input);
+            assert_eq!(foreign_in(&once), foreign_tags(), "{input:?}");
+            // Nothing grows, is lost or moves when it is done again, and the
+            // fields say what was set.
+            let again = next(&once.to_input());
+            assert_eq!(again.tags, once.tags);
+            let fields = CardInput {
+                tags: once.tags.clone(),
+                ..input
+            };
+            assert_eq!(once.to_input(), fields);
+        }
+    }
+
+    #[test]
+    fn a_tag_that_says_the_same_keeps_its_extra_values() {
+        let t = |v: &[&str]| v.iter().map(|v| v.to_string()).collect::<Vec<_>>();
+        let (kept, gone) = ("ab".repeat(32), "ef".repeat(32));
+        let mut card = card_with(vec![]);
+        card.tags.retain(|t| t[0] != "p" && t[0] != "title");
+        card.tags.extend([
+            t(&["title", "Fix the gate", "en"]),
+            t(&["p", &kept, "wss://relay.example", "lead"]),
+            t(&["p", &gone, "wss://relay.example"]),
+        ]);
+        let once = next(&card.to_input());
+        assert!(once.tags.contains(&t(&["title", "Fix the gate", "en"])));
+        assert!(once
+            .tags
+            .contains(&t(&["p", &kept, "wss://relay.example", "lead"])));
+        assert_eq!(once.assignees, [kept], "one no longer assigned is not kept");
+        let mut input = card.to_input();
+        input.title = "Other".into();
+        let titles: Vec<_> = next(&input).tags;
+        let titles: Vec<_> = titles.iter().filter(|t| t[0] == "title").collect();
+        assert_eq!(titles, [&t(&["title", "Other"])]);
+    }
+
+    #[test]
+    fn what_a_card_no_longer_says_does_not_come_back_from_a_second_tag() {
+        let t = |v: &[&str]| v.iter().map(|v| v.to_string()).collect::<Vec<_>>();
+        let twice = [
+            t(&["pending_move", "done", "r1"]),
+            t(&["pending_move", "done", "r2"]),
+            t(&["due", "5"]),
+            t(&["s", "doing"]),
+            t(&["deleted", "1"]),
+            t(&["zone", "other"]),
+            t(&["d", "card2"]),
+        ];
+        let card = card_with(twice.to_vec());
+        let cleared = next(&CardInput {
+            pending_move: None,
+            due: None,
+            deleted: false,
+            column: "done".into(),
+            zone: Some("family".into()),
+            ..card.to_input()
+        });
+        assert_eq!((cleared.pending_move, cleared.due), (None, None));
+        assert_eq!(cleared.zone.as_deref(), Some("family"));
+        assert!(!cleared.deleted);
+        for tag in &twice {
+            assert!(!cleared.tags.contains(tag), "{tag:?}");
+        }
+    }
+
+    #[test]
+    fn a_due_date_that_cannot_be_read_stays_until_one_is_set() {
+        let odd = vec!["due".to_string(), "2027-01-31".to_string()];
+        let mut card = card_with(vec![odd.clone()]);
+        assert_eq!(card.due, None);
+        assert!(next(&card.to_input()).tags.contains(&odd));
+        card.due = Some(7);
+        let set = next(&card.to_input());
+        assert_eq!((set.due, set.tags.contains(&odd)), (Some(7), false));
+    }
+
+    /// A move is asked for and approved by the request's own tags. What else the
+    /// card carries is neither in the request nor in the way of it.
+    #[test]
+    fn a_card_with_foreign_tags_can_be_asked_for_and_approved() {
+        let signer = crate::signer::PrfSigner::new(crate::generate_keypair().unwrap());
+        let board = KanbanBoard::from_event(&make_board()).unwrap();
+        let card = card_on(&board, foreign_tags());
+        let request = create_card_approval_request_signer(&signer, &card, "done", "");
+        let request = block_on(request).unwrap();
+        assert_eq!(check_request_form(&request), Ok(()));
+        for tag in foreign_tags() {
+            assert!(!request.tags.contains(&tag), "{tag:?}");
+        }
+        let waiting = next(&CardInput {
+            pending_move: Some(("done".into(), request.id.clone())),
+            ..card.to_input()
+        });
+        let shown = card_to_approve(&board, [waiting], &request);
+        assert_eq!(shown.unwrap().card.tags.len(), card.tags.len() + 1);
     }
 
     #[test]
@@ -3845,17 +4112,9 @@ mod tests {
         let tomb_event = create_card(
             &test_key(),
             &CardInput {
-                d_tag: Some(live.d_tag.clone()),
-                board: live.board.clone(),
-                title: live.title.clone(),
-                description: live.description.clone(),
-                column: live.column.clone(),
-                rank: live.rank,
-                assignees: live.assignees.clone(),
-                due: live.due,
-                zone: live.zone.clone(),
                 pending_move: None,
                 deleted: true,
+                ..live.to_input()
             },
         )
         .unwrap();
@@ -3930,6 +4189,7 @@ mod tests {
             pending_move: pending.map(|(c, r)| (c.to_string(), r.to_string())),
             deleted: false,
             created_at: 10,
+            tags: Vec::new(),
         }
     }
 
@@ -5330,7 +5590,7 @@ mod tests {
         block_on(async {
             let signer = test_signer();
             let (_, _, card) = triage_card(Some("family"));
-            let mut input = input_of(&card);
+            let mut input = card.to_input();
             input.title = "title-marker".into();
             input.description = "description-marker".into();
             input.due = Some(1_234_567_891);
@@ -5419,7 +5679,7 @@ mod tests {
                 &test_key(),
                 &CardInput {
                     deleted: true,
-                    ..input_of(&KanbanCard::from_event(&zoned).unwrap())
+                    ..KanbanCard::from_event(&zoned).unwrap().to_input()
                 },
             )
             .unwrap();
@@ -5683,7 +5943,7 @@ mod tests {
             );
             let cleared = |store: &[KanbanCard]| CardInput {
                 pending_move: None,
-                ..input_of(&store[0])
+                ..store[0].to_input()
             };
             let next = written(&cleared(&store), at + 2);
             relay_keeps(&mut store, next);
@@ -5707,7 +5967,7 @@ mod tests {
                 assignees: vec!["ee".repeat(32)],
                 due: Some(1_900_000_000),
                 rank: 77,
-                ..input_of(&store[0])
+                ..store[0].to_input()
             };
             relay_keeps(&mut store, written(&changed, at + 4));
             let move_input = go(&store, &second, Approved).unwrap();
@@ -5742,7 +6002,7 @@ mod tests {
             // refuses a second move, and the person clears the card.
             let back = CardInput {
                 column: "doing".into(),
-                ..input_of(&store[0])
+                ..store[0].to_input()
             };
             relay_keeps(&mut store, written(&back, at + 6));
             assert_eq!(
@@ -5853,7 +6113,7 @@ mod tests {
             let changed = written(
                 &CardInput {
                     description: "other text".into(),
-                    ..input_of(&card)
+                    ..card.to_input()
                 },
                 card.created_at + 1,
             );
@@ -6041,7 +6301,7 @@ mod tests {
             ] {
                 let input = CardInput {
                     title: title.into(),
-                    ..input_of(&card)
+                    ..card.to_input()
                 };
                 let event = create_card(&test_key(), &input).unwrap();
                 let request = answer_to(&event, "").await;
@@ -6297,7 +6557,7 @@ mod tests {
                 let input = CardInput {
                     title,
                     d_tag: Some(d),
-                    ..input_of(&card)
+                    ..card.to_input()
                 };
                 async move {
                     let event = create_card(&test_key(), &input).unwrap();
@@ -6361,7 +6621,7 @@ mod tests {
             let build = |title: String, column: &'static str, note: &'static str| {
                 let input = CardInput {
                     title,
-                    ..input_of(&card)
+                    ..card.to_input()
                 };
                 async move {
                     let event = create_card(&test_key(), &input).unwrap();

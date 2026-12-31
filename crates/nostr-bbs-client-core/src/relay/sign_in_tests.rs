@@ -3,7 +3,7 @@
 
 use super::sign_in::ASK_AGAIN_AFTER_MS;
 use super::*;
-use crate::auth::nip07::WRONG_ACCOUNT;
+use crate::auth::nip07::{INVALID_ANSWER, WRONG_ACCOUNT};
 use crate::utils::host::virtual_time as clock;
 use futures::channel::oneshot;
 
@@ -40,9 +40,18 @@ impl Extension {
     }
 }
 
+/// The page's account.
+const ME: &str = "ab";
+
 fn signed(id: &str) -> NostrEvent {
+    signed_by(ME, id, 0)
+}
+
+/// Signed by `who`, asked for `secs` ago.
+fn signed_by(who: &str, id: &str, secs: u64) -> NostrEvent {
+    let asked = host::now_ms() as u64 / 1000 - secs;
     serde_json::from_value(serde_json::json!({
-        "id": id, "pubkey": "ab", "created_at": 1, "kind": 22242,
+        "id": id, "pubkey": who, "created_at": asked, "kind": 22242,
         "tags": [], "content": "", "sig": "cd",
     }))
     .expect("an event")
@@ -196,6 +205,14 @@ fn an_extension_on_another_account_is_named_and_nothing_is_sent() {
     assert_eq!(auths(&c), 0);
     let console = clock::take_console().join("\n");
     assert!(console.contains(WRONG_ACCOUNT), "{console}");
+}
+
+#[test]
+fn an_answer_that_does_not_verify_is_not_called_a_refusal() {
+    let (c, ext) = waiting();
+    ext.answer(Err(format!("{INVALID_ANSWER}: event ID mismatch")));
+    assert_eq!(state(&c), SignIn::SignerInvalid);
+    assert_eq!(auths(&c), 0);
 }
 
 #[test]
@@ -429,6 +446,20 @@ fn posts_held_for_a_silent_extension_are_released_after_a_reconnect_too() {
 }
 
 #[test]
+fn a_challenge_held_back_has_its_own_time_limit() {
+    let (c, _ext) = waiting();
+    c.test_socket_closed();
+    c.test_socket_opened();
+    // The relay takes a while to ask.
+    clock::advance(20_000);
+    challenge(&c, "c2");
+    clock::advance(AUTH_SIGN_TIMEOUT_MS as u64 - 1);
+    assert!(!c.inner.borrow().auth_refused);
+    clock::advance(1);
+    assert!(c.inner.borrow().auth_refused);
+}
+
+#[test]
 fn another_session_s_open_request_does_not_hold_up_this_one() {
     let (c, _old) = waiting();
     c.clear_auth_signer();
@@ -489,4 +520,401 @@ fn a_page_that_never_loaded_asks_for_the_sign_in_or_a_new_socket() {
     c.retry_page();
     clock::settle();
     assert_eq!((ext.requests(), c.test_connects()), (0, 1), "the relay");
+}
+
+#[test]
+fn nothing_is_asked_unprompted_while_a_request_is_unanswered() {
+    let (c, ext) = waiting();
+    for _ in 0..10 {
+        clock::advance(2 * ASK_AGAIN_AFTER_MS as u64);
+        for cue in [Cue::Visible, Cue::Signed] {
+            c.signer_cue(cue);
+            clock::settle();
+        }
+    }
+    assert_eq!(ext.requests(), 1);
+    // Nor on a later socket.
+    drop_sockets(&c, 3);
+    c.signer_cue(Cue::Visible);
+    clock::settle();
+    assert_eq!(ext.requests(), 1);
+    // The member can ask, and is then waited for alike.
+    c.retry_sign_in();
+    clock::settle();
+    clock::advance(2 * ASK_AGAIN_AFTER_MS as u64);
+    c.signer_cue(Cue::Visible);
+    clock::settle();
+    assert_eq!(ext.requests(), 2);
+}
+
+#[test]
+fn the_minute_runs_from_the_answer() {
+    let wait = ASK_AGAIN_AFTER_MS as u64;
+    let (c, ext) = waiting();
+    for between_sockets in [false, true] {
+        // A window that hid the page for longer than the minute.
+        clock::advance(3 * wait / 2);
+        if between_sockets {
+            c.test_socket_closed();
+        }
+        ext.answer(Err("User rejected".into()));
+        if between_sockets {
+            c.test_socket_opened();
+            challenge(&c, "c2");
+        }
+        c.signer_cue(Cue::Visible);
+        clock::advance(wait - 1);
+        c.signer_cue(Cue::Visible);
+        clock::settle();
+        assert_eq!(ext.requests(), 0, "between sockets: {between_sockets}");
+        clock::advance(1);
+        c.signer_cue(Cue::Visible);
+        clock::settle();
+        assert_eq!(ext.requests(), 1, "between sockets: {between_sockets}");
+    }
+}
+
+/// A signature for a request made more than ten minutes ago.
+fn late(id: &str) -> Answer {
+    Ok(signed_by(ME, id, 601))
+}
+
+#[test]
+fn a_signature_that_comes_too_late_is_asked_for_once_more() {
+    let (c, ext) = waiting();
+    ext.answer(late("a1"));
+    assert_eq!((auths(&c), ext.requests()), (0, 1), "not sent; asked anew");
+    assert_eq!(state(&c), SignIn::AwaitingSigner);
+    ext.answer(Ok(signed("a2")));
+    assert_eq!(auths(&c), 1);
+    relay_says(&c, "a2", true, "");
+    assert_eq!(state(&c), SignIn::Accepted);
+    // The oldest that is sent.
+    let (c, ext) = waiting();
+    ext.answer(Ok(signed_by(ME, "a1", 590)));
+    assert_eq!((auths(&c), ext.requests()), (1, 0));
+    let (c, ext) = waiting();
+    ext.answer(Ok(signed_by(ME, "a1", 591)));
+    assert_eq!((auths(&c), ext.requests()), (0, 1));
+}
+
+#[test]
+fn after_a_second_late_signature_or_a_refusal_only_the_member_asks() {
+    for second in [late("a2"), Err("User rejected".into())] {
+        let (c, ext) = waiting();
+        ext.answer(late("a1"));
+        let is_late = second.is_ok();
+        ext.answer(second);
+        assert_eq!((auths(&c), ext.requests()), (0, 0), "two requests in all");
+        assert_eq!(state(&c) == SignIn::SignerLate, is_late);
+        assert!(state(&c).has_failed());
+        assert!(c.inner.borrow().auth_refused, "posts are not held for ever");
+        for _ in 0..5 {
+            clock::advance(2 * ASK_AGAIN_AFTER_MS as u64);
+            for cue in [Cue::Visible, Cue::Signed] {
+                c.signer_cue(cue);
+                clock::settle();
+            }
+            drop_sockets(&c, 1);
+        }
+        assert_eq!(ext.requests(), 0);
+        // The button works, and then allows one more late answer.
+        c.retry_sign_in();
+        clock::settle();
+        assert_eq!(ext.requests(), 1);
+        ext.answer(late("a3"));
+        assert_eq!(ext.requests(), 1);
+    }
+}
+
+#[test]
+fn a_late_signature_for_an_earlier_socket_counts_as_the_one() {
+    let (c, ext) = waiting();
+    drop_sockets(&c, 1);
+    ext.answer(late("a1"));
+    assert_eq!((auths(&c), ext.requests()), (0, 1), "this challenge");
+    drop_sockets(&c, 1);
+    ext.answer(late("a2"));
+    assert_eq!((state(&c), ext.requests()), (SignIn::SignerLate, 0));
+}
+
+#[test]
+fn a_late_signature_waits_for_another_request_still_open() {
+    let (c, ext) = waiting();
+    clock::advance(ASK_AGAIN_AFTER_MS as u64);
+    c.retry_sign_in();
+    clock::settle();
+    assert_eq!(ext.requests(), 2);
+    ext.answer(late("a1"));
+    assert_eq!(ext.requests(), 1, "the second may still sign in");
+    ext.answer(Ok(signed("a2")));
+    assert_eq!(auths(&c), 1);
+}
+
+#[test]
+fn a_cue_counts_once_until_a_sign_in_or_the_member() {
+    let refuse = |ext: &Extension| ext.answer(Err("Podkey is locked".into()));
+    let cue = |c: &RelayConnection| {
+        c.signer_cue(Cue::Signed);
+        clock::settle();
+    };
+    let (c, ext) = waiting();
+    refuse(&ext);
+    cue(&c);
+    refuse(&ext);
+    // Still spent on the next socket.
+    drop_sockets(&c, 1);
+    cue(&c);
+    assert_eq!(ext.requests(), 0);
+    // The button makes room for another.
+    c.retry_sign_in();
+    clock::settle();
+    refuse(&ext);
+    cue(&c);
+    assert_eq!(ext.requests(), 1);
+    // So does a sign-in.
+    ext.answer(Ok(signed("a1")));
+    relay_says(&c, "a1", true, "");
+    challenge(&c, "c9");
+    refuse(&ext);
+    cue(&c);
+    assert_eq!(ext.requests(), 1);
+}
+
+#[test]
+fn a_cue_asks_as_the_member_s_button_does() {
+    let (c, ext) = waiting();
+    ext.answer(Err("Podkey is locked".into()));
+    assert!(c.inner.borrow().auth_refused);
+    c.signer_cue(Cue::Signed);
+    clock::settle();
+    assert!(!c.inner.borrow().auth_refused, "posts wait for the answer");
+    assert_eq!(ext.requests(), 1);
+}
+
+#[test]
+fn a_key_held_by_the_page_is_not_cued() {
+    let c = RelayConnection::for_tests();
+    let asked = Rc::new(std::cell::Cell::new(0));
+    let count = asked.clone();
+    c.set_auth_signer(Rc::new(move |_| {
+        count.set(count.get() + 1);
+        Err("No signing key available".into())
+    }));
+    challenge(&c, "c1");
+    clock::advance(2 * ASK_AGAIN_AFTER_MS as u64);
+    for cue in [Cue::Signed, Cue::Visible] {
+        c.signer_cue(cue);
+    }
+    clock::settle();
+    assert_eq!(asked.get(), 1);
+}
+
+#[test]
+fn a_new_signer_inherits_nothing_from_the_last() {
+    // A refusal, a spent cue and a late signature.
+    let (c, ext) = waiting();
+    ext.answer(Err("Podkey is locked".into()));
+    c.signer_cue(Cue::Signed);
+    clock::settle();
+    ext.answer(late("a1"));
+    ext.answer(late("a2"));
+    let new = Extension::attach(&c);
+    drop_sockets(&c, 1);
+    assert_eq!(new.requests(), 1, "asked on the next socket");
+    new.answer(Err("User rejected".into()));
+    c.signer_cue(Cue::Signed);
+    clock::settle();
+    assert_eq!(new.requests(), 1, "its own cue");
+    new.answer(late("b1"));
+    assert_eq!(new.requests(), 1, "its own late signature");
+
+    // An open request, whose answer is not this session's.
+    let (c, old) = waiting();
+    let new = Extension::attach(&c);
+    drop_sockets(&c, 1);
+    old.answer(Ok(signed("old")));
+    assert_eq!((auths(&c), new.requests()), (0, 1));
+
+    // A key held by the page signs in at once after an extension refused.
+    let (c, ext) = waiting();
+    ext.answer(Err("Podkey is locked".into()));
+    c.set_auth_signer(Rc::new(|_| Ok(signed("k1"))));
+    drop_sockets(&c, 1);
+    assert_eq!(state(&c), SignIn::Confirming);
+}
+
+/// A connection tied to a page, and the page's account.
+fn tied() -> (RelayConnection, Rc<RefCell<Option<String>>>) {
+    let c = RelayConnection::for_tests();
+    let page = Rc::new(RefCell::new(Some(ME.to_string())));
+    let account = page.clone();
+    c.belong_to(Rc::new(move || account.borrow().clone()));
+    let account = page.clone();
+    // As the app's signers do, it signs as whoever is signed in.
+    c.set_auth_signer(Rc::new(move |_| {
+        let who = account.borrow().clone().ok_or("nobody")?;
+        Ok(signed_by(&who, &format!("auth-{who}"), 0))
+    }));
+    c.test_socket_opened();
+    challenge(&c, "c1");
+    relay_says(&c, "auth-ab", true, "");
+    assert_eq!(state(&c), SignIn::Accepted);
+    (c, page)
+}
+
+fn subscribe(c: &RelayConnection) -> Rc<std::cell::Cell<u32>> {
+    let ended = Rc::new(std::cell::Cell::new(0));
+    let count = ended.clone();
+    let done: EoseCallback = Rc::new(move || count.set(count.get() + 1));
+    c.subscribe(vec![Filter::default()], Rc::new(|_| {}), Some(done));
+    ended
+}
+
+/// Something a page does with the connection, by name.
+type Action = (&'static str, fn(&RelayConnection));
+
+#[test]
+fn an_account_written_in_capitals_is_the_same_one() {
+    let (c, page) = tied();
+    *page.borrow_mut() = Some("AB".into());
+    subscribe(&c);
+    assert_eq!(c.test_connects(), 0, "the socket is still its own");
+    challenge(&c, "c2");
+    relay_says(&c, "auth-AB", true, "");
+    assert_eq!(state(&c), SignIn::Accepted);
+}
+
+#[test]
+fn a_socket_of_another_account_is_closed_before_anything_is_sent() {
+    let actions: [Action; 5] = [
+        ("subscribe", |c| drop(subscribe(c))),
+        ("count", |c| drop(c.count(vec![], Rc::new(|_| {})))),
+        ("one-shot", |c| {
+            drop(c.topic_groups(serde_json::json!({}), Rc::new(|_| {})));
+        }),
+        ("publish", |c| c.publish(&signed("post"))),
+        ("publish with ack", |c| {
+            c.publish_with_ack(&signed("post"), None).unwrap();
+        }),
+    ];
+    for (name, act) in actions {
+        let (c, page) = tied();
+        act(&c);
+        assert_eq!(c.test_connects(), 0, "{name}: the same account");
+        *page.borrow_mut() = Some("cd".into());
+        c.test_clear_sent();
+        act(&c);
+        assert_eq!(c.test_connects(), 1, "{name}");
+        assert!(!c.authenticated().get_untracked(), "{name}");
+        // The new socket signs in as the account on the page.
+        c.test_socket_opened();
+        challenge(&c, "c2");
+        relay_says(&c, "auth-cd", true, "");
+        assert_eq!(state(&c), SignIn::Accepted, "{name}");
+        act(&c);
+        assert_eq!(c.test_connects(), 1, "{name}: now its own");
+    }
+}
+
+#[test]
+fn what_waits_for_its_turn_does_not_go_out_on_another_account_s_socket() {
+    let (c, page) = tied();
+    c.test_clear_sent();
+    c.with_inner(|rc| super::queue_paced(rc, "a frame".to_string()));
+    let waiting = ["a frame"];
+    // The turn comes after the page has another account.
+    *page.borrow_mut() = Some("cd".into());
+    assert!(c.test_drain().is_empty());
+    assert_eq!(c.test_sent(), waiting);
+    *page.borrow_mut() = Some(ME.into());
+    assert_eq!(c.test_drain(), waiting);
+}
+
+#[test]
+fn a_socket_already_closed_stays_closed() {
+    let (c, page) = tied();
+    c.disconnect();
+    *page.borrow_mut() = Some("cd".into());
+    drop(subscribe(&c));
+    assert_eq!(c.test_connects(), 0, "it is nobody's");
+}
+
+#[test]
+fn the_account_on_the_page_is_asked_whatever_the_other_answered() {
+    let (c, page) = tied();
+    let ext = Extension::attach(&c);
+    // The relay asks the first account again, and its extension refuses.
+    challenge(&c, "c2");
+    ext.answer(Err("User rejected".into()));
+    assert_eq!(state(&c), SignIn::RenewalFailed);
+    *page.borrow_mut() = Some("cd".into());
+    drop(subscribe(&c));
+    c.test_socket_opened();
+    challenge(&c, "c3");
+    assert_eq!(ext.requests(), 1);
+}
+
+#[test]
+fn nothing_is_delivered_from_a_socket_of_another_account() {
+    let (c, page) = tied();
+    let ended = subscribe(&c);
+    let eose = serde_json::json!(["EOSE", wire_id("sub_1", 0)]);
+    c.test_feed(&eose);
+    c.test_feed(&eose);
+    let before = ended.get();
+    assert!(before > 0, "the same account");
+    *page.borrow_mut() = Some("cd".into());
+    c.test_feed(&eose);
+    c.test_feed(&eose);
+    assert_eq!(ended.get(), before);
+    clock::settle();
+    assert_eq!(c.test_connects(), 1, "closed once");
+    assert_eq!(c.test_subscriptions().len(), 1, "asked for again");
+}
+
+#[test]
+fn a_signature_of_another_account_does_not_sign_in() {
+    let (c, _page) = tied();
+    c.set_auth_signer(Rc::new(|_| Ok(signed_by("cd", "other", 0))));
+    c.test_clear_sent();
+    c.test_socket_closed();
+    c.test_socket_opened();
+    challenge(&c, "c2");
+    assert_eq!((state(&c), auths(&c)), (SignIn::WrongAccount, 0));
+}
+
+#[test]
+fn signing_out_does_not_reopen_the_socket() {
+    // The last publishes of a sign-out go out on it; the sign-out closes it.
+    let (c, page) = tied();
+    *page.borrow_mut() = None;
+    c.publish(&signed("last"));
+    clock::settle();
+    assert_eq!(c.test_connects(), 0);
+}
+
+#[test]
+fn the_page_and_the_extension_are_watched_for_cues() {
+    // Neither has a browser to run in here.
+    let relay = include_str!("../relay.rs");
+    let set = relay.split("pub fn set_auth_signer_async").nth(1).unwrap();
+    let set = set.split("\n    }\n").next().unwrap();
+    assert!(set.contains("when_it_answers(Rc::new(move || conn.signer_cue(Cue::Signed)))"));
+    assert!(set.contains("self.watch_visibility();"));
+    let watch = relay.split("fn watch_visibility").nth(1).unwrap();
+    let watch = watch.split("\n    }\n").next().unwrap();
+    assert!(watch.contains(r#"EventListener::new(&doc, "visibilitychange""#));
+    assert!(
+        watch.contains("if !page.hidden() {\n                    conn.signer_cue(Cue::Visible);")
+    );
+
+    let nip07 = include_str!("../auth/nip07.rs");
+    let sign = nip07.split("async fn nip07_sign_event").nth(1).unwrap();
+    let sign = sign.split("\n}\n").next().unwrap();
+    // The sign-in itself is none.
+    assert!(sign.contains("if event.kind != 22242 {\n        it_answered();"));
+    let methods = nip07.split("impl Signer for Nip07Signer").nth(1).unwrap();
+    let methods = methods.split("\n}\n").next().unwrap();
+    assert_eq!(methods.matches(".inspect(|_| it_answered())").count(), 4);
 }

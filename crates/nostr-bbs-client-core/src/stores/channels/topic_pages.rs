@@ -2143,6 +2143,18 @@ mod tests {
     }
 
     #[test]
+    fn a_retry_that_outlives_the_client_does_nothing() {
+        rig(true, |r| {
+            r.open(PageSelector::Last);
+            r.refuse("error: topic pages unavailable, try again");
+            let sent = r.verb_frames().len();
+            Owner::current().expect("the rig's owner").cleanup();
+            fire_timers(VERB_RETRY_MS[0]);
+            assert_eq!(r.verb_frames().len(), sent);
+        });
+    }
+
+    #[test]
     fn a_body_that_is_refused_is_asked_again_once_and_then_fails() {
         rig(true, |r| {
             r.open(PageSelector::Last);

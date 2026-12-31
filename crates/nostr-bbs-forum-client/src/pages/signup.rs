@@ -264,8 +264,10 @@ pub fn SignupPage() -> impl IntoView {
 
     // returnTo: same hostile-input validation as login.rs (ADR-090 closeout) —
     // app-internal relative paths only, everything else falls back to /forums.
+    // Untracked: it changes as the page is left, which must not navigate again.
     let query = use_query_map();
-    let return_to = move || safe_return_to(&query.read().get("returnTo").unwrap_or_default());
+    let return_to =
+        move || safe_return_to(&query.read_untracked().get("returnTo").unwrap_or_default());
 
     // Phase 1 → 2: create identity (generate key, publish kind-0, store the
     // optional admin-only real name, provision the pod).
@@ -291,55 +293,57 @@ pub fn SignupPage() -> impl IntoView {
         let real_opt = if real.is_empty() { None } else { Some(real) };
 
         // Generate key + register. This also installs a Signer (see auth/mod.rs).
-        match auth.register_with_generated_key(&display) {
-            Ok(hex) => {
-                privkey_hex.set(hex);
-                phase.set(Phase::Profile);
-                is_busy.set(false);
-                let auth_for_pod = auth;
-                let display_for_handle = display.clone();
-                spawn_local(async move {
-                    // Auto-derive a federated handle from the display name (no
-                    // prompt) and claim it. The claim creates the auth-worker
-                    // registration row that the admin auth queue reads AND stores
-                    // the optional admin-only real name. Without a claim there is
-                    // no registration row, so new joiners were invisible to the
-                    // admin and their real name was silently dropped.
-                    let pubkey = auth.pubkey().get_untracked().unwrap_or_default();
-                    if !pubkey.is_empty() {
-                        let handle = derive_username(&display_for_handle, &pubkey);
-                        match claim_username(&handle, real_opt.as_deref(), auth).await {
-                            Ok(()) => {
-                                // The claim just granted this joiner their cohorts
-                                // server-side (auto-approval). Re-fetch zone access
-                                // so the client learns them now — without this a
-                                // new joiner keeps the empty cohorts read before
-                                // the grant and is never landed in their zone.
-                                zone_access.refresh();
+        spawn_local(async move {
+            match auth.register_with_generated_key(&display).await {
+                Ok(hex) => {
+                    privkey_hex.set(hex);
+                    phase.set(Phase::Profile);
+                    is_busy.set(false);
+                    let auth_for_pod = auth;
+                    let display_for_handle = display.clone();
+                    spawn_local(async move {
+                        // Auto-derive a federated handle from the display name (no
+                        // prompt) and claim it. The claim creates the auth-worker
+                        // registration row that the admin auth queue reads AND stores
+                        // the optional admin-only real name. Without a claim there is
+                        // no registration row, so new joiners were invisible to the
+                        // admin and their real name was silently dropped.
+                        let pubkey = auth.pubkey().get_untracked().unwrap_or_default();
+                        if !pubkey.is_empty() {
+                            let handle = derive_username(&display_for_handle, &pubkey);
+                            match claim_username(&handle, real_opt.as_deref(), auth).await {
+                                Ok(()) => {
+                                    // The claim just granted this joiner their cohorts
+                                    // server-side (auto-approval). Re-fetch zone access
+                                    // so the client learns them now — without this a
+                                    // new joiner keeps the empty cohorts read before
+                                    // the grant and is never landed in their zone.
+                                    zone_access.refresh();
+                                }
+                                Err(e) => web_sys::console::warn_1(
+                                    &format!("[signup] handle claim deferred: {e}").into(),
+                                ),
+                            }
+                        }
+                        // Eagerly provision the Solid pod (non-blocking; lazy path
+                        // still covers any failure on first pod access).
+                        match provision_pod(auth_for_pod).await {
+                            Ok(reported) => {
+                                confirmed_webid.try_set(reported);
+                                web_sys::console::log_1(&"[signup] pod provisioned".into());
                             }
                             Err(e) => web_sys::console::warn_1(
-                                &format!("[signup] handle claim deferred: {e}").into(),
+                                &format!("[signup] pod provision deferred: {e}").into(),
                             ),
                         }
-                    }
-                    // Eagerly provision the Solid pod (non-blocking; lazy path
-                    // still covers any failure on first pod access).
-                    match provision_pod(auth_for_pod).await {
-                        Ok(reported) => {
-                            confirmed_webid.try_set(reported);
-                            web_sys::console::log_1(&"[signup] pod provisioned".into());
-                        }
-                        Err(e) => web_sys::console::warn_1(
-                            &format!("[signup] pod provision deferred: {e}").into(),
-                        ),
-                    }
-                });
+                    });
+                }
+                Err(e) => {
+                    auth.set_error(&e);
+                    is_busy.set(false);
+                }
             }
-            Err(e) => {
-                auth.set_error(&e);
-                is_busy.set(false);
-            }
-        }
+        });
     };
 
     // Preserve the device's existing sign-in preference. Continuing does
