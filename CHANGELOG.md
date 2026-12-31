@@ -7,6 +7,19 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 
 ## [Unreleased]
 
+**Changes**
+
+- **A log-out on slow storage says when the installed app's key is still there**, `nostr-bbs-client-core`, both clients. The
+  next page opened in this browser removes a key that takes longer than half a second to go. When the browser refuses to note
+  that for the next page, the log-out waits up to ten seconds. If the key is still there then, the page that opens tries again
+  and says so.
+- **What is stored under a public key in capitals is found under the lower-case one**, `nostr-bbs-client-core`, both clients:
+  lists, alerts, read marks and drafts. Where both exist, lists are joined. Of two texts, such as drafts, the lower-case one is
+  used and the other stays. An old entry goes only once its copy is stored.
+- **A private message says under it when it was not delivered, and why**, `nostr-bbs-client-core`, both clients. The reason is
+  the relay's, in plain words. A message that the relay has not answered yet is said to be that, not to have failed, and an
+  answer that comes later still counts. The practice table's coach tells the member too when a request is refused.
+
 ## [1.0.0-beta.31] — 2026-12-31
 
 **Changes**
@@ -27,9 +40,7 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
     Another account's key stays where it is until a sign-in asks and the member goes on. Until then it signs nobody in but
     its own account, and no page says whose it is. A key whose account cannot be told counts as another account's.
   - A log-out waits up to half a second for the installed app's key to go. No app opens with that key from then on, and the
-    next page opened in this browser removes one that takes longer. A page load removes no other key. When the browser refuses
-    to note that for the next page, the log-out waits up to ten seconds; if the key is still there then, the page that opens
-    tries again and says so.
+    next page opened in this browser removes one that takes longer. A page load removes no other key.
   - A key kept for one window only is seen by that window only, so the question about it is asked there. It goes when the
     window closes.
   - A page that loads with another account's key kept beside the saved session ends that session, says so and leaves the key.
@@ -66,12 +77,6 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
   - An extension that writes its key, ids or signatures in capitals can be used, and so can a session stored with its public
     key in capitals. An answer that is not a valid signature has
     its own message (`relay::sign_in::SignIn::{SignerInvalid, SignerLate}`).
-  - Lists, alerts, read marks and drafts stored under a public key in capitals are found under the lower-case one. Where both
-    exist, lists are joined. Of two texts, such as drafts, the lower-case one is used and the other stays. An old entry goes
-    only once its copy is stored.
-- **A private message says under it when it was not delivered, and why**, `nostr-bbs-client-core`, both clients. The reason is
-  the relay's, in plain words. A message that the relay has not answered yet is said to be that, not to have failed, and an
-  answer that comes later still counts. The practice table's coach tells the member too when a request is refused.
 - **A new version of a board card carries every tag that no field of the card speaks for**, unchanged and in order,
   `nostr-bbs-core`, `nostr-bbs-client-core`, both clients. A tag that still says the same keeps its extra values, such as
   the relay named beside an assignee. Tags the fields speak for are written once, from the fields.
