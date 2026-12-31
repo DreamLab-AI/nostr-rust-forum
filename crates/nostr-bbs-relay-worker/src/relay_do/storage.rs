@@ -510,8 +510,8 @@ impl NostrRelayDO {
     ///   a little before it subtracts the gap, both through the
     ///   `(name, value, created_at)` index.
     ///
-    /// `open`: whether whoever asks may read the messages of `value`, when it is
-    /// a channel. For anybody else no snapshot is taken: how long that takes, and
+    /// `open`: whether whoever asks may read the messages of `value`, a channel or
+    /// a topic. For anybody else no snapshot is taken: how long that takes, and
     /// whether it is done in time, says how much there is.
     ///
     /// `Err`: D1 could not answer, and the caller must not report a count.

@@ -229,18 +229,21 @@ start_worker warn --var "RECIPIENT_KEYS_ENABLED:true"
 RELAY_INBOX_KEY="$(openssl rand -hex 32)"
 RELAY_CARD_AUTHOR="$(openssl rand -hex 32)"
 export RELAY_INBOX_KEY RELAY_CARD_AUTHOR
-card_posts() { # <id prefix> <first second> <channel digit> <how many>
+card_posts() { # <id prefix> <first second> <channel digit> <how many> [topic]
   printf "INSERT INTO events (id, pubkey, created_at, kind, tags, content, sig) \
     WITH RECURSIVE n(v) AS (SELECT 1 UNION ALL SELECT v + 1 FROM n WHERE v < %s) \
-    SELECT printf('%s%%062d', v), '%s', %s + v, 42, '[[\"e\",\"%s\",\"\",\"root\"]]', '', '' FROM n;" \
-    "$4" "$1" "$RELAY_CARD_AUTHOR" "$2" "$(printf "$3%.0s" $(seq 1 64))"
+    SELECT printf('%s%%062d', v), '%s', %s + v, 42, '[[\"e\",\"%s\",\"\",\"root\"]%s]', '', '' FROM n;" \
+    "$4" "$1" "$RELAY_CARD_AUTHOR" "$2" "$(printf "$3%.0s" $(seq 1 64))" "${5:+,[\"e\",\"$5\",\"\",\"reply\"]}"
 }
 d1 nostr-bbs-relay "INSERT INTO recipient_keys (key, owner_pubkey, role, created_at) VALUES ('$RELAY_INBOX_KEY', '$reader_pk', 'inbox', $now); \
   $(card_posts ca 1000 b 3) $(card_posts cb 2000 d 5001)"
 run_test a_message_to_an_inbox_key_is_found_by_its_owner
 run_test a_card_counts_the_posts_its_viewer_may_read
-# More posts in the encrypted zone than one count takes in.
-d1 nostr-bbs-relay "$(card_posts cc 20000 c 50000)"
+# More posts in the encrypted zone than one count takes in, all in one topic.
+topic="$(printf '0f%.0s' $(seq 1 32))"
+d1 nostr-bbs-relay "INSERT INTO events (id, pubkey, created_at, kind, tags, content, sig) VALUES \
+  ('$topic', '$RELAY_CARD_AUTHOR', 19999, 42, '[[\"e\",\"$(printf 'c%.0s' $(seq 1 64))\",\"\",\"root\"]]', '', ''); \
+  $(card_posts cc 20000 c 50000 "$topic")"
 run_test a_count_of_a_closed_channel_is_that_of_no_channel
 d1 nostr-bbs-relay "ALTER TABLE whitelist RENAME COLUMN is_admin TO was_admin;"
 run_test what_takes_an_admin_can_be_tried_again_while_nobody_knows_who_is_one

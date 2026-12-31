@@ -22,7 +22,7 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
     relay holds; ask a moderator for others`. It replaces three texts; a client that matched one of them needs the new one.
   - A reaction, comment or report that names a report is refused as one that names an unknown event, for everyone. A
     reaction or comment stored before is read by its writer only. The admins still read every report.
-  - A `COUNT` of a channel's messages looks at whether the channel is open to its reader before it counts.
+  - A `COUNT` of a channel's or a topic's messages looks at whether the channel is open to its reader before it counts.
   - The limits of `SECTION-STATS` count only messages of the section. Reactions no longer turn a topic's figures into
     unknown ([ADR-2038](docs/adr/ADR-2038-one-request-returns-a-section-s-topic-stats.md)).
 

@@ -3904,6 +3904,31 @@ impl NostrRelayDO {
         Ok(channels)
     }
 
+    /// Whether the viewer may read the messages of `value`: a channel, or else a
+    /// topic, which is read where it is filed. An id that is neither, or that could
+    /// not be looked up, is not open.
+    async fn count_open(&self, value: &str, zones: &ZoneConfig, ctx: &ViewerContext) -> bool {
+        let open = |zone: &Result<Option<String>, trust::ZoneLookupError>| {
+            matches!(
+                channel_read_decision_for(42, zone, zones, ctx),
+                ReadDecision::Deliver
+            )
+        };
+        let zone = self.cached_channel_zone(value, zones).await;
+        if !matches!(zone, Ok(None)) {
+            return open(&zone);
+        }
+        let Ok(channels) = self.reference_target_channels(value, 0).await else {
+            return false;
+        };
+        for channel in &channels {
+            if !open(&self.cached_channel_zone(channel, zones).await) {
+                return false;
+            }
+        }
+        !channels.is_empty()
+    }
+
     /// The channel(s) a reply's topic `root` lives in, for the F2 placement
     /// check: every stored match must be a kind-42 (a live root, or a sealed
     /// envelope wrapping it). `Err` otherwise.
@@ -4483,14 +4508,10 @@ impl NostrRelayDO {
         }
 
         if let Some((value, since, until)) = filter::channel_count_target(&filters) {
-            // Whether the channel asked about is open to the viewer comes before any
-            // counting: a first count of all there is takes longer the more there
-            // is, and can end in "busy".
-            let zone = self.cached_channel_zone(&value, &zones).await;
-            let open = matches!(
-                channel_read_decision_for(42, &zone, &zones, &ctx),
-                ReadDecision::Deliver
-            );
+            // Whether the channel asked about, or the one the topic is filed in, is
+            // open to the viewer comes before any counting: a first count of all
+            // there is takes longer the more there is, and can end in "busy".
+            let open = self.count_open(&value, &zones, &ctx).await;
             let cached = match self
                 .count_channel_messages_cached(&value, open, since, until)
                 .await

@@ -1712,8 +1712,9 @@ fn a_refusal_is_the_same_for_what_is_there_and_what_is_not() {
 }
 
 /// The script stored 50,000 posts in the channel `c` of a zone that the member is
-/// not in: too many to count in one go. The member's count is of the one readable
-/// post that names it, as it is for a channel that is not there.
+/// not in, all in one topic: too many to count in one go. The member's count, of the
+/// channel or of the topic, is of the one readable post that names it, as it is for
+/// an id that is not there.
 #[test]
 #[ignore = "needs a local relay: scripts/tests/relay-handlers-local-relay.sh"]
 fn a_count_of_a_closed_channel_is_that_of_no_channel() {
@@ -1721,9 +1722,10 @@ fn a_count_of_a_closed_channel_is_that_of_no_channel() {
     let [reader, member] =
         ["READER", "MEMBER"].map(|who| Identity::from_env(&format!("RELAY_{who}_SK")).unwrap());
     let (closed, gone, open) = ("c".repeat(64), "0e".repeat(32), "0".repeat(64));
+    let topic = "0f".repeat(32);
     on_one_thread(async {
         let mut asking = RelaySession::connect(&url, &member).await.unwrap();
-        for named in [&closed, &gone] {
+        for named in [&topic, &closed, &gone] {
             let tags: &[&[&str]] = &[&["e", &open, "", "root"], &["e", named, "", "mention"]];
             let post = signed(&member, 42, now_secs(), tags, "names another channel");
             accepted(&asking.publish(&post, &member).await.unwrap());
@@ -1732,15 +1734,17 @@ fn a_count_of_a_closed_channel_is_that_of_no_channel() {
         }
         // The reader is in the zone, and gets the count of all, taken in steps.
         let mut asking = RelaySession::connect(&url, &reader).await.unwrap();
-        let count = json!(["COUNT", "all", { "kinds": [42], "#e": [closed] }]);
-        asking.send(count).await.unwrap();
-        let first = loop {
-            let frame = asking.recv().await.unwrap().unwrap();
-            if frame[1] == "all" {
-                break frame;
-            }
-        };
-        assert_eq!(first[0], "CLOSED", "more than one go: {first:?}");
+        for named in [&closed, &topic] {
+            let count = json!(["COUNT", named, { "kinds": [42], "#e": [named] }]);
+            asking.send(count).await.unwrap();
+            let first = loop {
+                let frame = asking.recv().await.unwrap().unwrap();
+                if frame[1] == *named.as_str() {
+                    break frame;
+                }
+            };
+            assert_eq!(first[0], "CLOSED", "more than one go: {first:?}");
+        }
     });
 }
 
