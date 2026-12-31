@@ -8,6 +8,8 @@ use std::collections::HashMap;
 use nostr_bbs_core::event::NostrEvent;
 use serde::{Deserialize, Serialize};
 
+use super::readable::{Readable, ZoneLookup};
+
 // ---------------------------------------------------------------------------
 // NIP-01 filter type
 // ---------------------------------------------------------------------------
@@ -133,7 +135,17 @@ impl Binds {
 ///
 /// Without a tag filter the query reads `events` directly; with a single kind
 /// `idx_events_kind_time (kind, created_at)` serves the ORDER BY.
-pub fn build_filter_query(filter: &NostrFilter, limit: u32) -> FilterQuery {
+///
+/// **What `viewer` may not read takes no place.** Its condition ([`Readable`])
+/// applies before the limit, and before the text match, which is not run on a
+/// row the viewer may not read. It binds one value, and the limit is then written
+/// out instead of bound, so a filter that fits D1's bound values still does.
+/// `None`: every event counts, for tests of the plans.
+pub(crate) fn build_filter_query(
+    filter: &NostrFilter,
+    limit: u32,
+    viewer: Option<&Readable>,
+) -> FilterQuery {
     let mut b = Binds { params: Vec::new() };
     let mut conds: Vec<String> = Vec::new();
 
@@ -193,14 +205,41 @@ pub fn build_filter_query(filter: &NostrFilter, limit: u32) -> FilterQuery {
     }
 
     // NIP-50: full-text search on content.
+    let mut text = None;
     if let Some(search) = search_term(filter) {
         let ph = b.text(&like_pattern(search));
-        conds.push(format!("events.content LIKE {ph} ESCAPE '\\'"));
+        text = Some(format!("events.content LIKE {ph} ESCAPE '\\'"));
     }
+    let doc = format!("?{}", b.params.len() + 1);
+    let few = driver
+        .as_ref()
+        .is_some_and(|(_, values)| values.len() <= MAX_UNION_BRANCHES);
+    let lookup = if few || filter.ids.is_some() {
+        ZoneLookup::EachRow
+    } else {
+        ZoneLookup::Once
+    };
+    let readable = viewer.and_then(|v| v.condition(filter.kinds.as_deref(), &doc, lookup));
+    let limits_viewer = readable.is_some();
+    if let Some((condition, document)) = readable {
+        if let Some(document) = document {
+            b.text(&document);
+        }
+        // One expression, so that SQLite cannot match the text first.
+        conds.push(match text.take() {
+            Some(text) => format!("CASE WHEN ({condition}) THEN {text} ELSE 0 END"),
+            None => format!("({condition})"),
+        });
+    }
+    conds.extend(text);
 
     let since = filter.since.map(|s| b.int(s as i64));
     let until = filter.until.map(|u| b.int(u as i64));
-    let limit_ph = b.int(i64::from(limit));
+    let limit_ph = if limits_viewer {
+        limit.to_string()
+    } else {
+        b.int(i64::from(limit))
+    };
 
     let sql = match driver {
         Some((name_ph, values)) if values.len() <= MAX_UNION_BRANCHES => {
@@ -273,8 +312,12 @@ pub fn build_filter_query(filter: &NostrFilter, limit: u32) -> FilterQuery {
 /// The channel a channel-scoped kind-42 belongs to, in SQL over `events.tags`:
 /// the same rule as [`channel_tag`] (the first `e` tag marked `root`, else the
 /// first `e` tag), so a count can apply that channel's read gate exactly as
-/// `authorize_event` does per event.
-const SQL_CHANNEL_TAG: &str = "COALESCE(\
+/// `authorize_event` does per event. A post whose very first tag is that marked
+/// one, as the clients write it, is answered from that tag without a walk over
+/// the others.
+pub(crate) const SQL_CHANNEL_TAG: &str = "CASE WHEN json_extract(events.tags, '$[0][0]') = 'e' \
+       AND json_extract(events.tags, '$[0][3]') = 'root' \
+     THEN json_extract(events.tags, '$[0][1]') ELSE COALESCE(\
      (SELECT json_extract(j.value, '$[1]') FROM json_each(events.tags) j \
       WHERE json_type(j.value) = 'array' AND json_array_length(j.value) >= 2 \
         AND json_extract(j.value, '$[0]') = 'e' AND json_extract(j.value, '$[3]') = 'root' \
@@ -282,7 +325,15 @@ const SQL_CHANNEL_TAG: &str = "COALESCE(\
      (SELECT json_extract(j.value, '$[1]') FROM json_each(events.tags) j \
       WHERE json_type(j.value) = 'array' AND json_array_length(j.value) >= 2 \
         AND json_extract(j.value, '$[0]') = 'e' \
-      ORDER BY j.key LIMIT 1))";
+      ORDER BY j.key LIMIT 1)) END";
+
+/// The value of an event's first `p` tag, in SQL: whom a gift wrap is for
+/// (`gift_wrap_recipient`).
+pub(crate) const SQL_FIRST_P_TAG: &str = "(SELECT json_extract(j.value, '$[1]') \
+     FROM json_each(events.tags) j \
+     WHERE json_type(j.value) = 'array' AND json_array_length(j.value) >= 2 \
+       AND json_extract(j.value, '$[0]') = 'p' \
+     ORDER BY j.key LIMIT 1)";
 
 /// Whether the event carries any NIP-40 `expiration` tag, in SQL.
 const SQL_HAS_EXPIRATION: &str = "EXISTS (SELECT 1 FROM json_each(events.tags) j \
@@ -313,7 +364,8 @@ pub struct ChannelCountQueries {
 /// The most own-channel groups a fast COUNT resolves (one zone lookup each).
 /// A channel count has one group and a topic count one per channel its
 /// replies sit in (one); more means events crafted to spread over made-up
-/// channels, and the caller falls back to the generic, row-capped path.
+/// channels, and the caller counts what its reader may read in one statement
+/// ([`build_readable_count`]).
 pub const COUNT_MAX_GROUPS: usize = 8;
 
 /// The `created_at` of the tag row `?4` rows into `#e = ?1` within
@@ -360,6 +412,49 @@ pub fn build_channel_count(
             sql: format!("SELECT {EVENT_COLUMNS} {from} AND {SQL_HAS_EXPIRATION}"),
             params,
         },
+    }
+}
+
+/// The most messages [`build_readable_count`] counts; more are reported as
+/// approximate.
+pub const READABLE_COUNT_MAX: u64 = 10_000;
+
+/// How many kind-42s naming `value` in an `e` tag `viewer` may read and have not
+/// expired at `now`, as one row like [`ChannelCountQueries::grouped`]: for a
+/// value whose messages sit in more channels than [`COUNT_MAX_GROUPS`]. Stops at
+/// one more than [`READABLE_COUNT_MAX`].
+pub(crate) fn build_readable_count(
+    value: &str,
+    since: Option<u64>,
+    until: Option<u64>,
+    now: u64,
+    viewer: &Readable,
+) -> FilterQuery {
+    let mut b = Binds { params: Vec::new() };
+    let v = b.text(value);
+    let mut conds = String::new();
+    if let Some(s) = since {
+        conds.push_str(&format!(" AND d.created_at >= {}", b.int(s as i64)));
+    }
+    if let Some(u) = until {
+        conds.push_str(&format!(" AND d.created_at <= {}", b.int(u as i64)));
+    }
+    conds.push_str(&format!(" AND NOT {}", sql_expired(&b.int(now as i64))));
+    let doc = format!("?{}", b.params.len() + 1);
+    if let Some((condition, document)) = viewer.condition(Some(&[42]), &doc, ZoneLookup::Once) {
+        conds.push_str(&format!(" AND ({condition})"));
+        if let Some(document) = document {
+            b.text(&document);
+        }
+    }
+    FilterQuery {
+        sql: format!(
+            "SELECT 'all' AS ch, COUNT(*) AS n FROM (SELECT DISTINCT events.id \
+             FROM event_tags d CROSS JOIN events ON events.id = d.event_id \
+             WHERE d.name = 'e' AND d.value = {v} AND events.kind = 42{conds} LIMIT {})",
+            READABLE_COUNT_MAX + 1
+        ),
+        params: b.params,
     }
 }
 
@@ -1475,7 +1570,7 @@ mod query_builder_tests {
     /// Run the compiled filter; returns `(id, created_at)` in result order and
     /// the statement's VM step count.
     fn run(c: &Connection, filter: &NostrFilter, limit: u32) -> (Vec<(String, u64)>, i32) {
-        let q = build_filter_query(filter, limit);
+        let q = build_filter_query(filter, limit, None);
         run_sql(c, &q.sql, &bind(&q.params))
     }
 
@@ -1719,7 +1814,7 @@ mod query_builder_tests {
             filter(serde_json::json!({"kinds": [42], "#t": ["topic"], "#e": ["a"], "limit": 500}));
         assert_eq!(run(&c, &f, 500).0, reference(&events, &f, 500));
         assert_eq!(run(&c, &f, 500).0.len(), 5, "only channel a's roots");
-        let q = build_filter_query(&f, 500);
+        let q = build_filter_query(&f, 500, None);
         assert!(
             q.sql.contains("d.name = ?2"),
             "the #t filter drives: {}",
@@ -1751,7 +1846,11 @@ mod query_builder_tests {
             let values: Vec<String> = (0..n).map(|i| format!("v{i}")).collect();
             for key in ["#e", "#t", "#sealed"] {
                 let f = filter(serde_json::json!({"kinds": [42], key: values, "limit": 10}));
-                let terms = build_filter_query(&f, 10).sql.matches("UNION ALL").count() + 1;
+                let terms = build_filter_query(&f, 10, None)
+                    .sql
+                    .matches("UNION ALL")
+                    .count()
+                    + 1;
                 assert!(
                     terms <= D1_MAX_COMPOUND_SELECT,
                     "{key} with {n} values compiles to {terms} compound terms"
@@ -1770,7 +1869,7 @@ mod query_builder_tests {
             .collect();
         values.push("c".into());
         let f = filter(serde_json::json!({"kinds": [42], "#e": values, "limit": 10}));
-        let q = build_filter_query(&f, 10);
+        let q = build_filter_query(&f, 10, None);
         assert!(!q.sql.contains("UNION ALL"));
         assert_eq!(run(&c, &f, 10).0, reference(&events, &f, 10));
     }
@@ -2076,11 +2175,11 @@ mod query_builder_tests {
         let plan: Vec<String> = c
             .prepare(&format!(
                 "EXPLAIN QUERY PLAN {}",
-                build_filter_query(&f, 100).sql
+                build_filter_query(&f, 100, None).sql
             ))
             .unwrap()
             .query_map(
-                rusqlite::params_from_iter(bind(&build_filter_query(&f, 100).params).iter()),
+                rusqlite::params_from_iter(bind(&build_filter_query(&f, 100, None).params).iter()),
                 |r| r.get::<_, String>(3),
             )
             .unwrap()

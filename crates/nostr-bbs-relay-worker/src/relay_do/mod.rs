@@ -72,6 +72,7 @@ mod post_rules;
 pub(crate) mod projection_schema;
 mod push_fanout;
 mod read_cache;
+pub(crate) mod readable;
 pub(crate) mod receipts;
 pub(crate) mod reference_lookup;
 mod sanctions;

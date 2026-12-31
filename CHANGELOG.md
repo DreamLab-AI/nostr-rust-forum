@@ -7,6 +7,16 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 
 ## [Unreleased]
 
+**Changes**
+
+- **An answer is built only from events its reader may read**, `nostr-bbs-relay-worker`. No schema change.
+  - Reports (kind 1984), channels and posts of a zone (40, 41, 42), private messages (4, 13, 14, 1059) and moderation events
+    (30910 to 30916) do not count towards a limit or a count for anyone who may not read them, whatever the filter selects by
+    and whether or not it names a kind. Who may read what is unchanged.
+  - A `COUNT` of messages that sit in more than eight channels is of what its reader may read, up to 10,000; more are given as
+    `approximate`.
+  - `GET /api/profile-stats` takes the newest 5,000 posts that the reader may read.
+
 ## [1.0.0-beta.30] — 2026-12-30
 
 `nostr-bbs-core`, `-config`, `-mesh` and `-rate-limit` are published at this version. `-core` gains
