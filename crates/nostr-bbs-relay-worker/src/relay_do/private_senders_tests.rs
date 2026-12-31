@@ -165,65 +165,63 @@ fn the_refusal_is_not_taken_for_a_recipient_who_is_no_member() {
     assert!(!MEMBERS_ONLY.contains("recipient not registered"));
 }
 
-/// A relay with one connection, whose key is not the same after a lookup. It notes
-/// whom each rule asks about.
+/// A relay with one connection. It notes whom each rule asks about.
+#[derive(Default)]
 struct Noting {
-    signed_in: std::cell::Cell<&'static str>,
-    asked: std::cell::RefCell<Vec<String>>,
+    asked: std::cell::RefCell<std::collections::BTreeSet<(&'static str, String)>>,
 }
 
 impl Noting {
-    fn note(&self, key: &str) {
-        self.asked.borrow_mut().push(key.to_string());
-        self.signed_in.set(STRANGER);
+    fn note(&self, rule: &'static str, key: &str) {
+        self.asked.borrow_mut().insert((rule, key.to_string()));
     }
 }
 
 impl Senders for Noting {
     fn is_configured_admin(&self, key: &str) -> bool {
-        self.note(key);
+        self.note("senders", key);
         false
     }
 
     async fn is_member(&self, key: &str) -> Result<bool, LookupFailed> {
-        self.note(key);
+        self.note("senders", key);
         Ok(true)
     }
 
     async fn device(&self, key: &str) -> Result<Option<DeviceLink>, LookupFailed> {
-        self.note(key);
+        self.note("senders", key);
         Ok(None)
     }
 }
 
 impl Standings for Noting {
     async fn owner(&self, key: &str) -> Result<Option<String>, LookupFailed> {
-        self.note(key);
+        self.note("sanctions", key);
         Ok(None)
     }
 
     async fn owner_now(&self, key: &str) -> Result<Option<String>, LookupFailed> {
-        self.note(key);
+        self.note("sanctions", key);
         Ok(None)
     }
 
     async fn suspension(&self, key: &str) -> Result<(bool, bool), LookupFailed> {
-        self.note(key);
+        self.note("sanctions", key);
         Ok((false, false))
     }
 
     async fn standing(&self, key: &str) -> Block {
-        self.note(key);
+        self.note("sanctions", key);
         Block::None
     }
 
     async fn is_admin(&self, key: &str) -> bool {
-        self.note(key);
+        self.note("sanctions", key);
         false
     }
 
     async fn is_member(&self, key: &str) -> Result<bool, LookupFailed> {
-        self.note(key);
+        self.note("sanctions", key);
         Ok(true)
     }
 
@@ -232,24 +230,25 @@ impl Standings for Noting {
     }
 }
 
-/// One identity is judged for the whole of an event, beside its author.
+/// One identity is judged by both rules for the whole of an event: whoever signed in.
+/// The rule on sanctions asks about its author beside.
 #[test]
 fn one_identity_is_judged_for_the_whole_of_an_event() {
     for kind in PRIVATE {
-        let relay = Noting {
-            signed_in: std::cell::Cell::new(MEMBER),
-            asked: Default::default(),
-        };
+        let relay = Noting::default();
         let event = message(kind, &[MEMBER]);
         let author = [event.pubkey.as_str()];
-        let signed_in = Some(relay.signed_in.get());
         let ingress = ingress();
-        let asked = sender_refusal(&relay, &event, signed_in, &ingress, &author);
+        let asked = sender_refusal(&relay, &event, Some(MEMBER), &ingress, &author);
         let got = block_on(asked);
         assert_eq!(got, None, "{kind}");
-        let mut asked = relay.asked.into_inner();
-        asked.sort();
-        asked.dedup();
-        assert_eq!(asked, [MEMBER, author[0]], "{kind}");
+        let asked: Vec<_> = relay.asked.into_inner().into_iter().collect();
+        let expected = [
+            ("sanctions", MEMBER),
+            ("sanctions", author[0]),
+            ("senders", MEMBER),
+        ];
+        let expected = expected.map(|(rule, key)| (rule, key.to_string()));
+        assert_eq!(asked, expected, "{kind}");
     }
 }
