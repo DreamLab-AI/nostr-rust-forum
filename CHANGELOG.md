@@ -7,13 +7,6 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 
 ## [Unreleased]
 
-**Before deploying**
-
-- **Bind the relay's database to the search worker** before deploying it: a `[[d1_databases]]` entry `RELAY_DB` with the relay's
-  database, the same as the pod worker's. Without it `/search`, `/embed`, `/ingest` and `/admin/purge` answer 503, `/status` names
-  it under `missingBindings`, and nothing else changes. Members' search does not use these routes. A deployment without a search
-  worker has nothing to do.
-
 **Changes**
 
 - **Members and the services the operator has configured send private messages to members**, `nostr-bbs-relay-worker`. No
@@ -22,6 +15,24 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
     list, for kinds 4, 13, 14 and 1059. Nothing changes for members.
   - A gift wrap for `[[ingress]]` recipients only, such as a website's form, is taken from anyone, as before.
   - With `AUTH_MODE=allowlist`, a connection signs in before it sends a private message to a member.
+
+## [1.0.0-beta.30] — 2026-12-30
+
+`nostr-bbs-core`, `-config`, `-mesh` and `-rate-limit` are published at this version. `-core` gains
+`nip98::create_token_with_nonce`; no public item is removed or changes its signature. The other three have no source change and
+move to keep one version.
+
+**Before deploying**
+
+- The relay adds the table `topic_reply_counts` and two triggers on `events` on its first request (migration 0022). Nothing
+  is applied by hand.
+- **Bind the relay's database to the search worker** before deploying it: a `[[d1_databases]]` entry `RELAY_DB` with the relay's
+  database, the same as the pod worker's. Without it `/search`, `/embed`, `/ingest` and `/admin/purge` answer 503, `/status` names
+  it under `missingBindings`, and nothing else changes. Members' search does not use these routes. A deployment without a search
+  worker has nothing to do.
+
+**Changes**
+
 - **A section's reply counts are kept, not counted again each time**, `nostr-bbs-relay-worker`. New table
   `topic_reply_counts` with two triggers on `events` (migration 0022); the relay creates them itself on its first request
   after a deploy.

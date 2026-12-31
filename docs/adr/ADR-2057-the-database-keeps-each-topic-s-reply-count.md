@@ -4,7 +4,7 @@ title: The database keeps each topic's reply count
 date: 2026-12-30
 decision_status: accepted
 implementation_status: complete
-activation_status: inactive
+activation_status: live
 supersedes: []
 superseded_by: []
 verified_commit: branch fix/section-stats-running-counts-2026-12-30, on e3957886
@@ -13,8 +13,8 @@ owner: jjohare
 review_trigger: any statement that updates or REPLACEs a row of events; any change to what counts as a reply (section_stats is_reply); SECTION-STATS returning to the top of the relay's D1 query list
 repo: nostr-rust-forum
 domain: BASELINE-architecture.md
-evidence_class: source+test
-acceptance_boundary: Established by native tests running the relay's exact SQL, triggers included, against SQLite, and by one run of the schema, the migration file and the statements on a local D1 (wrangler 4.176.2) with results identical to SQLite. Not established - the saving on the hosted D1, which is read from its query metrics after deployment.
+evidence_class: source+test+deployment+runtime
+acceptance_boundary: Established by native tests running the relay's exact SQL, triggers included, against SQLite, and by one run of the schema, the migration file and the statements on a local D1 (wrangler 4.176.2) with results identical to SQLite. Live on dreamlab-ai.com since 2026-12-30 (kit 66e61b0b): 396 stored counts equalled an independent recount on the hosted D1. Not established - the saving over a full day.
 ---
 
 # ADR-2057 — The database keeps each topic's reply count
