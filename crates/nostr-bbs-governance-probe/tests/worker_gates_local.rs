@@ -386,7 +386,8 @@ fn a_new_pod_names_nobody_under_a_sanction() {
             let id = Identity::from_env(&format!("GATES_{who}_SK")).unwrap();
             let pod = format!("{base}/pods/{}", id.pubkey());
             let body = json!({ "display_name": "Chosen Name" });
-            let made = http.post_signed(&id, &format!("{pod}/.provision"), &body);
+            let url = format!("{pod}/.provision");
+            let made = http.post_signed(&id, &url, &body);
             assert_eq!(made.await.unwrap().status, 201, "{who}");
             let card = reqwest::get(format!("{pod}/profile/card.jsonld"))
                 .await
