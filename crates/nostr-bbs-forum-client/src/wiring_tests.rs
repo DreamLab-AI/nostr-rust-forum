@@ -716,3 +716,12 @@ fn a_timer_never_reads_a_signal_that_may_be_gone() {
     }
     assert!(timers > 20, "{timers} timers found");
 }
+
+/// Under a sent message the member reads what became of it.
+#[test]
+fn a_message_says_when_it_was_not_delivered() {
+    let page = include_str!("pages/dm_chat.rs");
+    for shown in [".and_then(|d| d.said())", "said=said", "{said}</p>"] {
+        assert!(page.contains(shown), "{shown}");
+    }
+}

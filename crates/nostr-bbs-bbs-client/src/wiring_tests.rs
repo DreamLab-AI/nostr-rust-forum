@@ -324,3 +324,12 @@ fn a_page_shows_nothing_of_a_locked_account() {
     assert_eq!(shell.matches("if signed_in.get() {").count(), 2);
     assert!(shell.contains("signed_in.get().then(|| view! { <SubsTopBarButton /> })"));
 }
+
+/// Under a sent message the member reads what became of it.
+#[test]
+fn a_message_says_when_it_was_not_delivered() {
+    let page = include_str!("views/dm.rs");
+    for shown in [".and_then(|d| d.said())", "{said}</div>"] {
+        assert!(page.contains(shown), "{shown}");
+    }
+}
