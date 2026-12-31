@@ -1718,8 +1718,8 @@ fn a_refusal_is_the_same_for_what_is_there_and_what_is_not() {
 #[ignore = "needs a local relay: scripts/tests/relay-handlers-local-relay.sh"]
 fn a_count_of_a_closed_channel_is_that_of_no_channel() {
     let url = local_relay();
-    let [admin, member] =
-        ["ADMIN", "MEMBER"].map(|who| Identity::from_env(&format!("RELAY_{who}_SK")).unwrap());
+    let [reader, member] =
+        ["READER", "MEMBER"].map(|who| Identity::from_env(&format!("RELAY_{who}_SK")).unwrap());
     let (closed, gone, open) = ("c".repeat(64), "0e".repeat(32), "0".repeat(64));
     on_one_thread(async {
         let mut asking = RelaySession::connect(&url, &member).await.unwrap();
@@ -1730,8 +1730,8 @@ fn a_count_of_a_closed_channel_is_that_of_no_channel() {
             let count = counted(&mut asking, &json!({ "kinds": [42], "#e": [named] })).await;
             assert_eq!(count, json!(1), "{named}");
         }
-        // Whoever reads the channel gets the count of all, taken in steps.
-        let mut asking = RelaySession::connect(&url, &admin).await.unwrap();
+        // The reader is in the zone, and gets the count of all, taken in steps.
+        let mut asking = RelaySession::connect(&url, &reader).await.unwrap();
         let count = json!(["COUNT", "all", { "kinds": [42], "#e": [closed] }]);
         asking.send(count).await.unwrap();
         let first = loop {
