@@ -220,6 +220,9 @@ async fn put_blob_signer(
         if let Ok(tp) = resp.text() {
             if let Ok(t) = JsFuture::from(tp).await {
                 if let Some(s) = t.as_string() {
+                    if let Some(message) = standing_message(&s) {
+                        return Err(message.to_string());
+                    }
                     return Err(format!("HTTP {}: {}", status, s));
                 }
             }
@@ -319,6 +322,9 @@ impl std::fmt::Display for UploadError {
 /// `too_large` is the type's size cap, a 413 without a reason is the owner's
 /// storage quota.
 pub fn upload_error_message(status: u16, body: &str, kind: AttachmentKind) -> String {
+    if let Some(message) = standing_message(body) {
+        return message.to_string();
+    }
     let reason = refusal_reason(body);
     let what = if kind.is_video() { "video" } else { "EPUB" };
     match (status, reason.as_deref()) {
@@ -379,6 +385,20 @@ pub fn sealed_upload_error_message(
              sent."
             .to_string(),
         _ => upload_error_message(status, body, kind.unwrap_or(AttachmentKind::Epub)),
+    }
+}
+
+/// What to tell a member whose account, or whose standing, is why the worker
+/// refused a change to something public (ADR-2059). Making the pod again would
+/// not help.
+fn standing_message(body: &str) -> Option<&'static str> {
+    match refusal_reason(body)?.as_str() {
+        "account_sanctioned" => {
+            Some("Your account is restricted, so you cannot change what is public in your storage.")
+        }
+        "pod_restricted" => Some("What is public in this storage cannot be changed now."),
+        "standing_unavailable" => Some("Storage is busy. Try again in a moment."),
+        _ => None,
     }
 }
 
@@ -1094,6 +1114,28 @@ mod object_name_tests {
             upload_error_message(415, r#"{"reason":"encryption_required"}"#, book)
                 .contains("end-to-end encrypted")
         );
+    }
+
+    /// No message starts with a status, which would have the pod made again.
+    #[test]
+    fn a_restricted_account_is_told_so() {
+        use super::{sealed_upload_error_message, standing_message, upload_error_message};
+        use crate::utils::attachment::kind_for_filename;
+        let video = kind_for_filename("a.mp4").unwrap();
+        for (status, reason, text) in [
+            (403, "account_sanctioned", "Your account is restricted"),
+            (403, "pod_restricted", "cannot be changed now"),
+            (503, "standing_unavailable", "Try again"),
+        ] {
+            let body = format!(r#"{{"error":"blocked","reason":"{reason}"}}"#);
+            let said = standing_message(&body).unwrap();
+            assert!(said.contains(text) && !said.starts_with("HTTP"), "{said}");
+            assert_eq!(upload_error_message(status, &body, video), said);
+            assert_eq!(sealed_upload_error_message(status, &body, None), said);
+        }
+        for other in ["", "Forbidden", r#"{"reason":"too_large"}"#] {
+            assert_eq!(standing_message(other), None);
+        }
     }
 
     #[test]
