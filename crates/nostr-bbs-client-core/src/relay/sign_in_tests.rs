@@ -775,6 +775,17 @@ fn subscribe(c: &RelayConnection) -> Rc<std::cell::Cell<u32>> {
 type Action = (&'static str, fn(&RelayConnection));
 
 #[test]
+fn an_account_written_in_capitals_is_the_same_one() {
+    let (c, page) = tied();
+    *page.borrow_mut() = Some("AB".into());
+    subscribe(&c);
+    assert_eq!(c.test_connects(), 0, "the socket is still its own");
+    challenge(&c, "c2");
+    relay_says(&c, "auth-AB", true, "");
+    assert_eq!(state(&c), SignIn::Accepted);
+}
+
+#[test]
 fn a_socket_of_another_account_is_closed_before_anything_is_sent() {
     let actions: [Action; 5] = [
         ("subscribe", |c| drop(subscribe(c))),

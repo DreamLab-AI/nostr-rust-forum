@@ -691,6 +691,23 @@ mod tests {
     }
 
     #[test]
+    fn a_session_stored_in_capitals_is_its_account_s() {
+        Owner::new().with(|| {
+            for kind in ["key", "passkey"] {
+                empty_device();
+                let mut session = session_of(2, kind);
+                session.public_key = Some(account(2).to_uppercase());
+                save_session(&session);
+                Area::Local.set(KEY, &hexed(2));
+                let auth = page();
+                assert_eq!(auth.state.get_untracked().pubkey, Some(account(2)));
+                assert_eq!(auth.state.get_untracked().is_authenticated, kind == "key");
+                assert_eq!(crate::auth::persisted_session_pubkey(), Some(account(2)));
+            }
+        });
+    }
+
+    #[test]
     fn a_locked_account_is_not_the_member_on_the_page() {
         Owner::new().with(|| {
             empty_device();
