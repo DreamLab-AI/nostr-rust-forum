@@ -728,6 +728,40 @@ mod tests {
     }
 
     #[test]
+    fn a_key_that_no_boot_profile_names_is_replaced_without_a_question() {
+        let not_valid = [
+            None,
+            Some(r#"{"v":2,"mode":"zone-app","zone":"z","created_at":1}"#),
+            Some(r#"{"v":1,"mode":"zone-app","zone":" ","created_at":1}"#),
+            Some("not json"),
+        ];
+        Owner::new().with(|| {
+            for profile in not_valid {
+                empty_device();
+                store_app_record(Some(secret(1)));
+                if let Some(json) = profile {
+                    Area::Local.set_json(BOOTPROFILE_KEY, json);
+                }
+                // Nothing opens it.
+                let opened = open_app(page());
+                assert_eq!(*opened.borrow(), Some(AppOpened::NoKey), "{profile:?}");
+                save_session(&session_of(2, "key"));
+                let stored = store_app(2);
+                assert!(asked().is_none(), "{profile:?}");
+                assert!(matches!(*stored.borrow(), Some(Ok(()))), "{profile:?}");
+                assert_eq!(app_secret(), Some(secret(2)));
+            }
+            // One that opens is asked about, whoever's it is said to be.
+            empty_device();
+            install_app(Some(1), None);
+            assert_eq!(*open_app(page()).borrow(), Some(AppOpened::Yes));
+            save_session(&session_of(2, "key"));
+            let _stored = store_app(2);
+            assert_eq!(asked(), Some(REMOVE));
+        });
+    }
+
+    #[test]
     fn a_locked_account_is_not_the_member_on_the_page() {
         Owner::new().with(|| {
             empty_device();
