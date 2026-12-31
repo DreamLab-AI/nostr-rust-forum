@@ -201,9 +201,9 @@ impl Stored {
 pub(crate) enum MessageCount {
     /// `(own channel, n)` for each channel, and the messages that expire.
     Groups(Vec<(String, u64)>, Vec<NostrEvent>),
-    /// More channels than get a zone lookup each, or more expiring messages than
-    /// are kept: whoever asks is answered from what they may read
-    /// ([`NostrRelayDO::count_readable`]).
+    /// More channels than get a zone lookup each, more expiring messages than
+    /// are kept, or no snapshot of a channel that is closed to whoever asks: the
+    /// answer is counted from what they may read ([`NostrRelayDO::count_readable`]).
     Spread,
     /// The request itself is not one a snapshot serves.
     NotKept,
@@ -510,10 +510,15 @@ impl NostrRelayDO {
     ///   a little before it subtracts the gap, both through the
     ///   `(name, value, created_at)` index.
     ///
+    /// `open`: whether whoever asks may read the messages of `value`, when it is
+    /// a channel. For anybody else no snapshot is taken: how long that takes, and
+    /// whether it is done in time, says how much there is.
+    ///
     /// `Err`: D1 could not answer, and the caller must not report a count.
     pub(crate) async fn count_channel_messages_cached(
         &self,
         value: &str,
+        open: bool,
         since: Option<u64>,
         until: Option<u64>,
     ) -> std::result::Result<MessageCount, String> {
@@ -526,6 +531,12 @@ impl NostrRelayDO {
         };
         let until = until.map(|u| u.min(COUNT_MAX_TS));
         let now = auth::js_now_secs();
+        if !open
+            && self.count_cache.get(&key, now).is_none()
+            && self.load_count_snapshot(&key, now).await.is_none()
+        {
+            return Ok(MessageCount::Spread);
+        }
         let snap = self.count_snapshot(&key, value, now).await?;
         // Too many expiring rows to keep: the snapshot cannot serve counts.
         let Some(base_rows) = snap.exceptions.clone() else {

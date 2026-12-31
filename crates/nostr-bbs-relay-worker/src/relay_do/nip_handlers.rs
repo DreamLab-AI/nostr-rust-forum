@@ -4483,8 +4483,16 @@ impl NostrRelayDO {
         }
 
         if let Some((value, since, until)) = filter::channel_count_target(&filters) {
+            // Whether the channel asked about is open to the viewer comes before any
+            // counting: a first count of all there is takes longer the more there
+            // is, and can end in "busy".
+            let zone = self.cached_channel_zone(&value, &zones).await;
+            let open = matches!(
+                channel_read_decision_for(42, &zone, &zones, &ctx),
+                ReadDecision::Deliver
+            );
             let cached = match self
-                .count_channel_messages_cached(&value, since, until)
+                .count_channel_messages_cached(&value, open, since, until)
                 .await
             {
                 Ok(c) => c,
