@@ -209,7 +209,7 @@ index-plus-row reads (`relay_do/read_cache.rs`, `COUNT_WINDOW_ROWS`), the common
 - (7a) For an authenticated reader admitted to an unscoped id with no roots, a missing section costs one more D1
   statement than a gated one; the timing difference is accepted.
 - (7b, closed by the note of 2026-12-30) `last_at: null` tells an admitted reader that 256 or more `e`-tag references to
-  that topic exist, which are messages of the channel (or have very long tags, or are more than 4,000).
+  that topic exist, which are messages of the channel.
 - (7c) `activity_known` treats the relay's figure as exact, but the relay ignores kind-1111 comments, reply-to-reply
   chains and replies without a `reply` marker that `classify_topics` follows; the worst effect is a wrong "1 updated"
   on a row whose true activity is higher than the relay knows. Accepted.
@@ -266,15 +266,11 @@ paint is not slower than before (3.4–4.5 s); D1 rows read per section open, fr
 
 ## Note, 2026-12-30
 
-The two walks of decision 7 count towards their caps, and towards the budget, only kind-42 messages filed in the channel, which
-every reader of the channel may read (`counts_towards_limit`). Whatever else names the topic (a reaction, a report, a private
-message, a post of another channel) is passed over, so it changes no figure. The count kept for a topic (ADR-2057) is first
-taken by the same walk.
+The two walks of decision 7 count towards their caps, and towards the budget, only kind-42 messages of the channel
+(`counts_towards_limit`). Whatever else names the topic (a reaction, a report, a private message, a post of another channel)
+is passed over. The forum's clients write the channel a message is filed in as its first tag, marked `root`, and that tag
+decides; a message written otherwise counts when it names the channel. The count kept for a topic (ADR-2057) is first taken by
+the same walk.
 
-What bounds the work:
-
-- One walk reads at most 4,000 tag rows in all, whatever they are (`WALK_ROWS_MAX`). Past that a figure it has not found is
-  `null`, as at the other caps.
-- What is passed over costs two index reads. Only a message that names both the topic and the channel has its tags read to see
-  where it is filed, and only up to 2,000 characters of tags (`TAGS_READ_MAX`; a post of the forum has a few hundred). A longer
-  one counts towards the caps wherever it is filed, so the caps of 256 and 1,000 bound how many of those are read.
+One walk reads a bounded number of tag rows (`WALK_ROWS_MAX`). A figure it has not found by then is `null`, as at the other
+limits.
