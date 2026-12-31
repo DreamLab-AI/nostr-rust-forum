@@ -252,8 +252,7 @@ around it. `verified_commit` above is not re-asserted; the points below were rea
 
 - The purge still emits no kind-5 and no broadcast. It now also writes a relay-side tombstone for each deleted row, under
   the row's author, which is never served to clients (`admin_events.rs:279`).
-- A member's kind-5 naming a sealed original is refused (`restricted: migrated (sealed) posts can only be removed by a
-  moderator`), because the relay cannot read the original's author and the purge does not record it. A moderator's
+- A member's kind-5 naming a sealed original is refused (ADR-2033), because the relay cannot read the original's author and the purge does not record it. A moderator's
   kind-5 naming one also deletes the envelope that wraps it (`relay_do/nip_handlers.rs:3404`). Before this, the only
   effect was each client's own tombstone.
 - The Context and Decision text above cite `fold_deletions` and `channels.rs:345` and `:779`. That function no longer

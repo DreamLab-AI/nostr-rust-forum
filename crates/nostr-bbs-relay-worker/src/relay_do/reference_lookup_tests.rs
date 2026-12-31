@@ -949,6 +949,8 @@ fn a_refusal_does_not_say_whether_a_hidden_thing_exists() {
     );
     db.put("message", &me, 4, &[&["p", &me]]);
     db.put("comment", &me, 1111, &[&["e", "post"]]);
+    db.put("report", &me, 1984, &[&["e", "post"]]);
+    db.put("on-report", &me, 1111, &[&["e", "report"]]);
     let cfg = ZoneConfig::from_json(
         r#"[{"id":"zone2","required_cohorts":["m"],"visibility":"locked"},
             {"id":"family","required_cohorts":["family"],"visibility":"hidden"}]"#,
@@ -987,7 +989,14 @@ fn a_refusal_does_not_say_whether_a_hidden_thing_exists() {
         at(31925, "yes"),
         at(38000, "intent"),
     ]);
-    let not_there = ["gone".to_string(), at(30301, "gone"), at(31923, "gone")];
+    // A report, and what is said of one, are not there for anybody.
+    let not_there = [
+        "gone".to_string(),
+        at(30301, "gone"),
+        at(31923, "gone"),
+        "report".to_string(),
+        "on-report".to_string(),
+    ];
     for kind in [7, 1111, 1984] {
         for id in &not_there {
             for cohorts in [&[][..], &["m", "family"]] {

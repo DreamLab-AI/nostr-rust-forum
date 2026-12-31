@@ -12,7 +12,9 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 
 use nostr_bbs_core::coordinate::{parse_coordinate, Coordinate};
-use nostr_bbs_core::{is_kanban_kind, read_venue_tag, read_zone_tag, NostrEvent};
+use nostr_bbs_core::{
+    is_kanban_kind, read_venue_tag, read_zone_tag, NostrEvent, KIND_REPORT_NIP56,
+};
 use wasm_bindgen::JsValue;
 
 use super::calendar_projection::{is_projected_calendar_kind, project_tier, Projection};
@@ -374,12 +376,17 @@ pub(crate) struct TargetShape {
 }
 
 /// Read the placement of one target from the events stored for it. `Err` when
-/// it cannot be placed: a reference without a usable target list, or several
-/// envelopes that disagree on their channel.
+/// it cannot be placed: a reference without a usable target list, several
+/// envelopes that disagree on their channel, or a report. A report is for its
+/// writer and the admins, so to name one is to name something unknown, whoever
+/// does it.
 pub(crate) fn target_shape(targets: &[NostrEvent]) -> Result<TargetShape, ()> {
     let mut shape = TargetShape::default();
     let mut direct: Vec<Option<String>> = Vec::new();
     for target in targets {
+        if target.kind == KIND_REPORT_NIP56 {
+            return Err(());
+        }
         if is_reference_kind(target.kind) {
             let next = reference_targets(target);
             if next.is_empty() || next.len() > MAX_REFERENCE_TARGETS {

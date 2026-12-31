@@ -63,11 +63,11 @@ decisions in them are ADR-2034 and the 2026-11-22 section of ADR-2016.
 must be 64 lowercase hex and be one of: the signer's own stored event; a gift wrap addressed to one of the signer's
 recipient keys; or an id with a `deleted_events` row for `(id, signer)` and no stored row. Otherwise the whole kind-5 is
 refused, because the event is signed and the relay cannot strip a tag that every client will fold
-(`member_deletion_gate`, `nip_handlers.rs:3349`, called at `:1321`). Refusals, in precedence order: another author's
-stored row (`restricted: TL3+ required to delete others' events`); a sealed original, with no row and a stored kind 42
-naming it in a `sealed` tag (`restricted: migrated (sealed) posts can only be removed by a moderator`), refused even if
-the signer holds a tombstone for it; any other id, including a non-canonical rendering (`restricted: deletion names an
-event this relay does not hold`); a D1 failure (`error: could not check deletion targets, try again`, fail closed). A
+(`member_deletion_gate`, `nip_handlers.rs:3349`, called at `:1321`). Refused are: another author's stored row; a sealed
+original, with no row and a stored kind 42 naming it in a `sealed` tag, even if the signer holds a tombstone for it; any
+other id, including a non-canonical rendering. The answer is one text for all of them, which does not say which it is (note
+of 2026-12-30): `restricted: members delete only their own events that this relay holds; ask a moderator for others`. A D1
+failure is `error: could not check deletion targets, try again` (fail closed). A
 stored row is judged by its author before any flag is read (`classify_member_target`, `:3045`). A kind-5 with only `a`
 targets is not gated by this check. Members cannot delete migrated posts: the original author is inside the envelope's
 ciphertext, and the purge does not record it.
@@ -135,3 +135,8 @@ evidence here. Output is trimmed to the lines cited.
 ADR-2036 moved part of the forum client into `nostr-bbs-client-core` on 2026-11-26. `verified_paths` named files that
 no longer exist; it now names the same files at their new place. Read the older paths in the text the same way
 (`crates/nostr-bbs-forum-client/src/` is now `crates/nostr-bbs-client-core/src/`). Only that the files exist was checked.
+
+## Note, 2026-12-30
+
+A refused deletion has one answer for every target that is not the signer's. A member may name an event they may not read, and an
+answer says nothing of what its reader may not read. Who may delete what is unchanged.

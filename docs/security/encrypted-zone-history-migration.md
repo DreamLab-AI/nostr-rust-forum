@@ -177,7 +177,7 @@ A single `failed` or unverified entry blocks `purge` for the whole run, by desig
   with a dedicated admin key created for the migration, then remove that key
   from the whitelist and delete its grants.
 - **Removing a migrated post later.** A member's kind-5 naming a sealed original is
-  refused (`restricted: migrated (sealed) posts can only be removed by a moderator`):
+  refused, with the answer every deletion of something not one's own has:
   the relay cannot read the original author, and the purge does not record it, so
   members cannot delete their own migrated posts. An admin or TL3+ can: their kind-5
   also deletes the envelope row, but only if the envelope's author (the migrator) is

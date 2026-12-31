@@ -18,10 +18,9 @@ use rusqlite::{params, params_from_iter, types::Value, Connection, StatementStat
 use super::broadcast::count_answer;
 use super::filter::{build_admin_kind_count, SqlParam};
 use super::nip_handlers::{
-    classify_member_target, member_deletion_refusal, reference_read_decision,
-    sealed_copies_or_refusal, with_later_copies, DeletionTargetRow, ReadDecision, RefScope,
-    SealedCopy, ViewerContext, DELETE_LOOKUP_REFUSAL, DELETE_SEALED_REFUSAL, MAX_REFERENCE_TARGETS,
-    SEALED_TARGET_SQL,
+    classify_member_target, reference_read_decision, sealed_copies_or_refusal, with_later_copies,
+    DeletionTargetRow, MemberTarget, ReadDecision, RefScope, SealedCopy, ViewerContext,
+    DELETE_LOOKUP_REFUSAL, MAX_REFERENCE_TARGETS, SEALED_TARGET_SQL,
 };
 use super::reference_lookup::{
     target_shape, Limit, SEALED_TARGETS_SQL, TARGETS_BY_ADDRESS_SQL, TARGETS_BY_AUTHOR_SQL,
@@ -1167,8 +1166,8 @@ struct Seen {
     roots_by_original: usize,
 }
 
-/// What the member kind-5 gate says of one classified target.
-fn member_verdict(row: &Row) -> Option<&'static str> {
+/// Whether the member kind-5 gate takes a target for a sealed original.
+fn is_sealed_original(row: &Row) -> bool {
     let string = |i: usize| match &row[i] {
         Value::Text(s) => Some(s.clone()),
         _ => None,
@@ -1185,7 +1184,7 @@ fn member_verdict(row: &Row) -> Option<&'static str> {
         sealed: number(4).unwrap(),
         tombstoned: number(5).unwrap(),
     };
-    member_deletion_refusal(&[classify_member_target(&row)], None)
+    classify_member_target(&row) == MemberTarget::SealedOriginal
 }
 
 /// The event a row of the companion holds; `None` when its tags are not the
@@ -1298,9 +1297,9 @@ fn compare(c: &Connection, ids: &[String], rng: &mut Rng, seen: &mut Seen) {
             let binds = [json(wanted), text(signer)];
             let old = OLD_DELETION_TARGETS_CLASSIFY_SQL;
             for row in same(DELETION_TARGETS_CLASSIFY_SQL, old, &binds, seen) {
-                let verdict = member_verdict(&row);
-                seen.deletion_sealed += usize::from(verdict == Some(DELETE_SEALED_REFUSAL));
-                seen.deletion_other += usize::from(verdict != Some(DELETE_SEALED_REFUSAL));
+                let sealed = is_sealed_original(&row);
+                seen.deletion_sealed += usize::from(sealed);
+                seen.deletion_other += usize::from(!sealed);
             }
         }
     }
