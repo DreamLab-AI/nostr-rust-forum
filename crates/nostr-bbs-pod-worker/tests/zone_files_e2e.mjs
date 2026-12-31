@@ -203,6 +203,15 @@ Object.assign(checks, {
     same(await w.send("PUT", at("plain", "book.epub"), EPUB, book), [201, undefined]);
     return w;
   },
+  // The auth worker makes the table when the first device key is registered.
+  async "without a table of device keys no key is one, and with one that cannot be read nothing is added"() {
+    const w = await start({});
+    await w.relay.prepare("DROP TABLE device_keys").run();
+    same(await w.send("PUT", at("plain", "one.epub"), EPUB, book), [201, undefined]);
+    await w.relay.prepare("CREATE TABLE device_keys (other TEXT)").run();
+    same(await w.send("PUT", at("plain", "two.epub"), EPUB, book), [503, "standing_unavailable"]);
+    return w;
+  },
   async "an empty gate leaves encryption on"() {
     const w = await start({ ENCRYPTION_ENABLED: "" });
     same(await w.send("PUT", at("sealed", "book.epub"), EPUB, book), [415, "encryption_required"]);
