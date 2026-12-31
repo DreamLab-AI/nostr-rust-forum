@@ -8,6 +8,8 @@ use std::cell::RefCell;
 use std::future::Future;
 use std::rc::Rc;
 
+use leptos::prelude::{GetUntracked, Owner};
+use nostr_bbs_client_core::auth::{answer_question, provide_auth, use_auth, use_question};
 use nostr_bbs_client_core::utils::bake::{bake, BakeError};
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_test::{wasm_bindgen_test, wasm_bindgen_test_configure};
@@ -142,6 +144,27 @@ async fn let_go() {
 async fn sleep(ms: u32) {
     js("await sleep(Number(a))", &ms.to_string(), "").await;
 }
+/// Answer every opening of the app's database `ms` later.
+async fn slow_storage(ms: u32) {
+    js(
+        "IDBFactory.prototype.open = function (name, version) {
+             const q = own.open.call(this, name, version);
+             if (name !== 'nostr_bbs_secure') return q;
+             return new Proxy(q, {
+                 get: (q, k) => (typeof q[k] === 'function' ? q[k].bind(q) : q[k]),
+                 set: (q, k, f) => {
+                     if (k === 'onsuccess') q.addEventListener('success', (e) => setTimeout(() => f.call(q, e), Number(a)));
+                     else q[k] = f;
+                     return true;
+                 },
+             });
+         };",
+        &ms.to_string(),
+        "",
+    )
+    .await;
+}
+
 type Slot<T> = Rc<RefCell<Option<T>>>;
 /// Start `task`; its result once there is one.
 fn start<T: 'static>(task: impl Future<Output = T> + 'static) -> Slot<T> {
@@ -164,6 +187,24 @@ async fn result<T>(slot: &Slot<T>) -> T {
 }
 fn store(n: u8) -> Slot<Result<(), BakeError>> {
     start(async move { bake(&secret(n), "z").await })
+}
+
+/// Member `n` signs in over another account's app, and goes on when asked.
+async fn sign_in_and_go_on(n: u8) {
+    provide_auth();
+    let auth = use_auth();
+    let key = hex::encode(secret(n));
+    let signed_in = start(async move { auth.login_with_local_key(&key).await });
+    let question = use_question();
+    for _ in 0..200 {
+        if question.get_untracked().is_some() {
+            break;
+        }
+        sleep(10).await;
+    }
+    assert!(question.get_untracked().is_some(), "asked");
+    answer_question(true);
+    assert_eq!(result(&signed_in).await, Ok(()));
 }
 
 #[wasm_bindgen_test]
@@ -245,4 +286,34 @@ async fn a_key_whose_name_cannot_be_written_leaves_what_was_there() {
     )
     .await;
     assert_eq!(after, before);
+}
+
+#[wasm_bindgen_test]
+async fn slow_storage_is_opened_once_to_remove_a_key() {
+    let owner = Owner::new();
+    owner.set();
+    empty_device().await;
+    install(1).await;
+    slow_storage(250).await;
+    sign_in_and_go_on(2).await;
+    // As long as a log-out waits before it loads the next page.
+    sleep(nostr_bbs_client_core::auth::UNBAKE_WAIT_MS).await;
+    assert_eq!(app().await, NO_APP);
+}
+
+#[wasm_bindgen_test]
+async fn the_next_page_removes_a_key_the_last_one_had_no_time_for() {
+    let owner = Owner::new();
+    owner.set();
+    empty_device().await;
+    install(1).await;
+    // The page closes before its storage answers.
+    slow_storage(1_000_000).await;
+    sign_in_and_go_on(2).await;
+    assert_eq!(app().await, format!("{} none", hex::encode(secret(1))));
+    // The next one, where it answers after more than a log-out waits.
+    slow_storage(600).await;
+    provide_auth();
+    sleep(1_500).await;
+    assert_eq!(app().await, NO_APP);
 }

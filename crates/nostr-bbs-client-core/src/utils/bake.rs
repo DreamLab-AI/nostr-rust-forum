@@ -26,6 +26,9 @@
 //! `bake/for_tests.rs` stands in for them, so who may store and remove a key is
 //! decided in code that an ordinary `cargo test` runs.
 
+use serde::{Deserialize, Serialize};
+
+use crate::auth::Agreed;
 use crate::boot_profile::{BootProfile, BOOTPROFILE_KEY};
 use crate::utils::web_storage::Area;
 
@@ -96,13 +99,13 @@ pub async fn bake(secret: &[u8; 32], zone_id: &str) -> Result<(), BakeError> {
         return Err(BakeError::NotSignedIn);
     }
     let records = Records::open().await?;
-    let mut agreed = crate::auth::Agreed::to(vec![Some(account.clone())]);
+    let mut agreed = Agreed::to(vec![Some(account.clone())]);
     let seen = loop {
         let before = records.look().await?;
         agreed = crate::auth::may_take_app_key(agreed)
             .await
             .ok_or(BakeError::Declined)?;
-        if records.look().await? == before {
+        if records.look().await?.is_still(&before) {
             break before;
         }
     };
@@ -129,12 +132,20 @@ struct Stored {
     profile: Option<BootProfile>,
 }
 
+impl Stored {
+    /// Whether this is still the same app. A key record that no valid boot
+    /// profile names is no app: nothing can open it, so it may come and go.
+    fn is_still(&self, seen: &Self) -> bool {
+        (self.profile.is_none() && seen.profile.is_none()) || self == seen
+    }
+}
+
 /// Whether `account` may put its key where it has `seen` what is there `now`.
 fn may_replace(account: &str, seen: &Stored, now: &Stored) -> Result<(), BakeError> {
     if !crate::auth::may_store_for(account) {
         return Err(BakeError::NotSignedIn);
     }
-    if now != seen {
+    if !now.is_still(seen) {
         return Err(BakeError::ChangedMeanwhile);
     }
     Ok(())
@@ -144,6 +155,8 @@ fn may_replace(account: &str, seen: &Stored, now: &Stored) -> Result<(), BakeErr
 /// signal the BBS boot and this crate's `is_baked()` key off.
 fn write_boot_profile(profile: &str) -> Result<(), BakeError> {
     if Area::Local.set_json(BOOTPROFILE_KEY, profile) {
+        // The key that was to be removed is the one just replaced.
+        Area::Local.remove(LEAVING_KEY);
         Ok(())
     } else {
         Err(BakeError::Storage("the browser refused it".into()))
@@ -153,41 +166,106 @@ fn write_boot_profile(profile: &str) -> Result<(), BakeError> {
 /// "Forget this device", for `account`: remove the installed app's key. When it
 /// is another account's, the member is asked first.
 pub async fn forget_app_key(account: &str) -> Result<(), BakeError> {
-    let own = crate::auth::Agreed::to(vec![Some(account.to_string())]);
+    let own = Agreed::to(vec![Some(account.to_string())]);
     let Some(agreed) = crate::auth::may_take_app_key(own).await else {
         return Err(BakeError::Declined);
     };
-    let ending = Ending::Agreed(agreed);
-    let named = forget_boot_profile(&ending);
-    forget_record(&ending, named).await
+    forget_record(start_forgetting(&Ending::Agreed(agreed))).await
 }
 
-/// Delete the key record after [`forget_boot_profile`], which gave `named`.
+/// localStorage key of the note that [`start_forgetting`] leaves.
+const LEAVING_KEY: &str = "nostr_bbs_app_key_leaving";
+
+/// What a sign-out has still to remove: the installed app's key record, if its
+/// key is one of these accounts'. Written down until that is done, because
+/// storage can be slower than the page is there: the next page then does it.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Leaving {
+    who: Agreed,
+    /// The account that the boot profile named.
+    named: Option<String>,
+}
+
+fn noted() -> Option<Leaving> {
+    let json: String = Area::Local.get_json(LEAVING_KEY)?;
+    serde_json::from_str(&json).ok()
+}
+
+/// Whether a key is still to be removed, and the next page knows it.
+pub(crate) fn is_noted() -> bool {
+    noted().is_some()
+}
+
+/// Whether the key of `account` is still to be removed: no app opens with it.
+pub(crate) fn is_leaving(account: &str) -> bool {
+    noted().is_some_and(|leaving| leaving.who.covers(Some(account)))
+}
+
+/// Start removing the installed app's key if it goes with `ending`. At once
+/// goes its boot profile, so that no page opens the app, and a note of the rest
+/// is made. [`forget_record`] does that.
+pub(crate) fn start_forgetting(ending: &Ending) -> Leaving {
+    let mut leaving = noted().unwrap_or_default();
+    match ending {
+        Ending::SignOut(None) => {}
+        Ending::SignOut(me) => leaving.who.add(me.clone()),
+        Ending::Agreed(agreed) => leaving.who.add_all(agreed),
+    }
+    if let Some(of) = boot_profile().map(|p| p.pubkey) {
+        if ending.takes(of.as_deref()) {
+            Area::Local.remove(BOOTPROFILE_KEY);
+            leaving.named = of;
+        }
+    }
+    if leaving != Leaving::default() {
+        if let Ok(json) = serde_json::to_string(&leaving) {
+            Area::Local.set_json(LEAVING_KEY, &json);
+        }
+    }
+    leaving
+}
+
+/// Finish what an earlier page of this browser had no time for.
+pub(crate) async fn finish_forgetting() {
+    if let Some(leaving) = noted() {
+        if let Err(e) = forget_record(leaving).await {
+            crate::utils::host::warn(&format!("[pwa] the app's key is still to be removed: {e}"));
+        }
+    }
+}
+
+/// Delete the key record after [`start_forgetting`].
 ///
 /// Another window can store somebody else's key at any moment, so the record is
-/// read first: it goes only when its key is one that goes with `ending`, and
-/// only while it is still that record. One that cannot be read counts as the
-/// account's its boot profile named.
-pub(crate) async fn forget_record(
-    ending: &Ending,
-    mut named: Option<String>,
-) -> Result<(), BakeError> {
-    let Some(record) = Records::open().await?.look().await?.record else {
-        return Ok(());
-    };
-    let secret = adopt_baked_secret().await;
-    let of = secret.and_then(|s| nostr_bbs_core::keys::pubkey_hex(&s).ok());
-    if of.is_some() {
-        named = of;
-    }
-    if !ending.takes(named.as_deref()) {
+/// read first: it goes only when its key is one that is `leaving`, and only
+/// while it is still that record. One that cannot be read counts as the
+/// account's its boot profile named. Over one connection, because opening it can
+/// be what takes the time.
+pub(crate) async fn forget_record(leaving: Leaving) -> Result<(), BakeError> {
+    if leaving == Leaving::default() {
         return Ok(());
     }
-    // An app that did not say whose it is, and is one that goes.
-    if boot_profile().is_some_and(|p| p.pubkey.is_none()) {
-        Area::Local.remove(BOOTPROFILE_KEY);
+    let was_noted = noted().as_ref() == Some(&leaving);
+    let records = Records::open().await?;
+    let there = records.read().await?;
+    // A key stored since then stays: the note went when it was stored.
+    if was_noted && noted().as_ref() != Some(&leaving) {
+        return Ok(());
     }
-    Records::open().await?.delete(&record).await
+    if let Some((record, secret)) = there {
+        let of = secret.and_then(|s| nostr_bbs_core::keys::pubkey_hex(&s).ok());
+        if leaving.who.covers(of.or(leaving.named.clone()).as_deref()) {
+            // An app that did not say whose it is, and is one that goes.
+            if boot_profile().is_some_and(|p| p.pubkey.is_none()) {
+                Area::Local.remove(BOOTPROFILE_KEY);
+            }
+            records.delete(&record).await?;
+        }
+    }
+    if noted().as_ref() == Some(&leaving) {
+        Area::Local.remove(LEAVING_KEY);
+    }
+    Ok(())
 }
 
 /// Whether this origin currently carries a valid bake.
@@ -240,7 +318,7 @@ pub(crate) enum Ending {
     /// This account signs out: its keys go.
     SignOut(Option<String>),
     /// Another account takes over: the keys go that the member agreed to.
-    Agreed(crate::auth::Agreed),
+    Agreed(Agreed),
 }
 
 impl Ending {
@@ -253,18 +331,6 @@ impl Ending {
             (Self::Agreed(agreed), account) => agreed.covers(account),
         }
     }
-}
-
-/// Remove the boot trigger of the installed app if its key goes with `ending`,
-/// at once: a tab closed before the key itself is gone must not boot into the
-/// account. Returns the account it named. [`forget_record`] does the rest.
-pub(crate) fn forget_boot_profile(ending: &Ending) -> Option<String> {
-    let of = boot_profile()?.pubkey;
-    if !ending.takes(of.as_deref()) {
-        return None;
-    }
-    Area::Local.remove(BOOTPROFILE_KEY);
-    of
 }
 
 /// Decrypt and return the baked 32-byte secret, or `None` when nothing usable

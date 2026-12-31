@@ -11,6 +11,8 @@ thread_local! {
     static RECORDS: Cell<u32> = const { Cell::new(0) };
     /// The key cannot be read, though there is a record.
     static UNREADABLE: Cell<bool> = const { Cell::new(false) };
+    /// How long the database takes to open, milliseconds.
+    static OPENS_AFTER: Cell<i32> = const { Cell::new(0) };
     /// What another window does while the key is being read, or made.
     static MEANWHILE: Cell<Option<fn()>> = const { Cell::new(None) };
 }
@@ -49,6 +51,10 @@ pub(super) struct Records;
 
 impl Records {
     pub(super) async fn open() -> Result<Self, BakeError> {
+        let ms = OPENS_AFTER.with(Cell::get);
+        if ms > 0 {
+            crate::utils::host::within(ms, std::future::pending::<()>()).await;
+        }
         Ok(Self)
     }
     pub(super) async fn look(&self) -> Result<Stored, BakeError> {
@@ -97,4 +103,9 @@ pub(crate) fn meanwhile(does: fn()) {
 #[cfg(test)]
 pub(crate) fn store(secret: Option<[u8; 32]>) {
     RECORD.with(|r| r.set(secret.map(|secret| (secret, next_number()))));
+}
+/// Let the database take `ms` to open.
+#[cfg(test)]
+pub(crate) fn opens_after(ms: i32) {
+    OPENS_AFTER.with(|o| o.set(ms));
 }
