@@ -1327,6 +1327,8 @@ fn classify_prior(known: &[String], others: Vec<Holder>, new_pubkey: &str) -> Pr
 }
 
 pub fn provide_auth() {
+    // Before anything that is kept for an account is read.
+    crate::utils::one_spelling::settle();
     let store = AuthStore::new();
     store.restore_session();
     host::spawn_local(async {

@@ -39,6 +39,16 @@ impl Area {
             .is_some_and(|storage| storage.set_item(key, value).is_ok())
     }
 
+    /// Every key there is.
+    pub fn keys(self) -> Vec<String> {
+        let Some(storage) = self.storage() else {
+            return Vec::new();
+        };
+        (0..storage.length().unwrap_or(0))
+            .filter_map(|i| storage.key(i).ok().flatten())
+            .collect()
+    }
+
     /// Remove `key`.
     pub fn remove(self, key: &str) {
         if let Some(storage) = self.storage() {
@@ -77,6 +87,15 @@ impl Area {
                 .insert((self, key.to_string()), value.to_string())
         });
         true
+    }
+
+    /// Every key there is.
+    pub fn keys(self) -> Vec<String> {
+        AREAS.with(|a| {
+            let areas = a.borrow();
+            let here = areas.keys().filter(|(area, _)| *area == self);
+            here.map(|(_, key)| key.clone()).collect()
+        })
     }
 
     /// Remove `key`.

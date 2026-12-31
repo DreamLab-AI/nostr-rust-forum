@@ -12,6 +12,7 @@ pub mod governance_view;
 pub mod host;
 pub mod image_compress;
 pub mod lookup;
+pub(crate) mod one_spelling;
 pub mod paths;
 pub mod pod_client;
 pub mod post_link;

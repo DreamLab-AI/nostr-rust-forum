@@ -410,3 +410,27 @@ async fn a_key_stored_between_the_look_and_the_delete_stays() {
         assert_eq!(app().await, left);
     }
 }
+
+/// Not the app's key, but what the same page does before anything is read.
+#[wasm_bindgen_test]
+async fn a_page_finds_what_is_kept_under_a_key_in_capitals() {
+    let owner = Owner::new();
+    owner.set();
+    empty_device().await;
+    let (new, old) = (account(1), account(1).to_ascii_uppercase());
+    assert_ne!(new, old);
+    js(
+        "localStorage.setItem('nostrbbs:mutes:v2:' + a, '{\"muted_users\":[\"x\"],\"muted_channels\":[]}');",
+        &old,
+        "",
+    )
+    .await;
+    provide_auth();
+    let kept = js(
+        "return [b, a].map((k) => String(localStorage.getItem('nostrbbs:mutes:v2:' + k))).join(' ');",
+        &old,
+        &new,
+    )
+    .await;
+    assert_eq!(kept, "{\"muted_users\":[\"x\"],\"muted_channels\":[]} null");
+}
