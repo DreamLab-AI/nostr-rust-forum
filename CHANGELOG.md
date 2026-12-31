@@ -22,11 +22,10 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
     on this device and the app stored there is still the one that was there when the page asked.
   - The installed app asks before it opens as its own account in a browser where another account signed in last.
   - Logging out removes the stored keys of the account that logs out: in the browser, in the window and in the installed app.
-    A page load removes no key. Another account's key stays where it is until a sign-in asks and the member goes on. Until
-    then it signs nobody in but its own account, and no page says whose it is. A key whose account cannot be told counts as
-    another account's.
+    Another account's key stays where it is until a sign-in asks and the member goes on. Until then it signs nobody in but
+    its own account, and no page says whose it is. A key whose account cannot be told counts as another account's.
   - A log-out waits up to half a second for the installed app's key to go. No app opens with that key from then on, and the
-    next page opened in this browser removes one that takes longer.
+    next page opened in this browser removes one that takes longer. A page load removes no other key.
   - A key kept for one window only is seen by that window only, so the question about it is asked there. It goes when the
     window closes.
   - A page that loads with another account's key kept beside the saved session ends that session, says so and leaves the key.
