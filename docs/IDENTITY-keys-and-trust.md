@@ -209,7 +209,9 @@ notification previews are scoped the same way. The decision is recorded in ADR-2
    An `[[ingress]]` recipient widens only this branch; it is never consulted for
    the author of a non-gift-wrap event, and the `agent` cohort is never how it is
    named (ADR-2022). A suspension, silence, ban or mute of the author, a device key's owner
-   or whoever is signed in on the connection refuses the wrap (ADR-2055).
+   or whoever is signed in on the connection refuses the wrap (ADR-2055). Whoever is signed in
+   has to be a member, an admin or a configured service, unless the wrap names configured
+   recipients only (ADR-2058).
 5. **TL3 is never auto-demoted**; demotion stays time-driven on the cron trigger,
    never inline on the hot admission path.
 6. **A derived subkey is root-recoverable** — this disclaimer must survive any

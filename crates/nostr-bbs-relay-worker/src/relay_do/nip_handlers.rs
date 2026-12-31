@@ -1214,12 +1214,9 @@ impl NostrRelayDO {
         // allowlist check further down then applies as AUTHORISATION on the
         // authenticated identity (see `allowlist_denial_reason`).
         let auth_mode = self.auth_mode();
-        let session_authed = self
-            .sessions
-            .borrow()
-            .get(&session_id)
-            .map(|s| s.authed_pubkey.is_some())
-            .unwrap_or(false);
+        // Whoever is signed in is read once, here: every rule below judges this key.
+        let signed_in = super::session::signed_in_on(&self.sessions.borrow(), session_id);
+        let session_authed = signed_in.is_some();
         if let Err(reason) = nip42::write_auth_ok(auth_mode, session_authed) {
             Self::send_ok(ws, &event.id, false, reason);
             return;
@@ -1259,11 +1256,14 @@ impl NostrRelayDO {
         // recipient is a whitelisted member. This bounds gift-wrap acceptance to
         // messages addressed to existing members (no spam to non-members) while
         // permitting the ephemeral author.
+        let ingress = match nip42::is_correspondence_kind(event.kind) {
+            true => crate::ingress::ingress_from_env(&self.env),
+            false => Vec::new(),
+        };
         if event.kind == GIFT_WRAP_KIND {
             // A recipient declared in config (`INGRESS_RECIPIENTS`) is admitted
             // without a D1 row, so an operator reset cannot silence it. Every
             // other recipient still has to be whitelisted.
-            let ingress = crate::ingress::ingress_from_env(&self.env);
             let is_ingress = gift_wrap_recipient(&event)
                 .is_some_and(|pk| nostr_bbs_config::ingress::is_ingress_recipient(&ingress, &pk));
             if let Err(refusal) = self.gift_wrap_recipient_verdict(&event, is_ingress).await {
@@ -1313,12 +1313,17 @@ impl NostrRelayDO {
             return;
         }
 
-        // WI-2: a suspension, silence, ban or mute of the author, or of whoever is
-        // signed in here.
-        if let Some(reason) = self
-            .sanction_refusal(session_id, &event, &sanction_subjects)
-            .await
-        {
+        // ADR-2058: a private message is taken only from members and the services
+        // the operator has configured, by who is signed in here. WI-2: a suspension,
+        // silence, ban or mute of the author, or of whoever is signed in here.
+        let refused = super::private_senders::sender_refusal(
+            self,
+            &event,
+            signed_in.as_deref(),
+            &ingress,
+            &sanction_subjects,
+        );
+        if let Some(reason) = refused.await {
             Self::send_ok(ws, &event.id, false, reason);
             return;
         }
@@ -2255,12 +2260,7 @@ impl NostrRelayDO {
             // the sender already has their OK, and the pushes themselves go
             // out under `wait_until`.
             if !push_repeat {
-                let submitter = self
-                    .sessions
-                    .borrow()
-                    .get(&session_id)
-                    .and_then(|s| s.authed_pubkey.clone());
-                self.push_fanout(&event, submitter).await;
+                self.push_fanout(&event, signed_in).await;
             }
         } else {
             Self::send_ok(ws, &event.id, false, "error: failed to save event");
