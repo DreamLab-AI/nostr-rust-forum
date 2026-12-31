@@ -4702,21 +4702,13 @@ mod a_ref_target_tests {
 // and clients would hide it on the member's say-so. Only a moderator removes
 // migrated posts, and their deletion also removes the envelope.
 
-/// Refusal for a member's kind-5 naming another author's stored event.
-pub(crate) const DELETE_OTHERS_REFUSAL: &str = "restricted: TL3+ required to delete others' events";
-
-/// Refusal for a member's kind-5 naming a sealed original (ADR-2017). The
-/// relay cannot read the original's author, so a member cannot be shown to own
-/// it; the purge does not yet record original authors.
-pub(crate) const DELETE_SEALED_REFUSAL: &str =
-    "restricted: migrated (sealed) posts can only be removed by a moderator";
-
-/// Refusal for a member's kind-5 naming an id this relay holds no event for,
-/// has no record of the signer deleting, and no envelope wraps. Pre-emptive
-/// deletion of an id not yet stored is given up: the relay cannot tell the
-/// signer's future event from someone else's purged one.
-pub(crate) const DELETE_UNKNOWN_REFUSAL: &str =
-    "restricted: deletion names an event this relay does not hold";
+/// Refusal for a member's kind-5 with a target they cannot be shown to own. It is
+/// one text for another author's stored event, for a sealed original (ADR-2017) and
+/// for an id this relay holds nothing for, because the signer may not be allowed to
+/// know which of them it is. Deleting an id before it is stored is given up too: the
+/// relay cannot tell the signer's future event from someone else's purged one.
+pub(crate) const DELETE_NOT_OWN_REFUSAL: &str =
+    "restricted: members delete only their own events that this relay holds; ask a moderator for others";
 
 /// Refusal when the targets could not be checked. The gate fails closed: an
 /// unchecked kind-5 would be broadcast and folded by every client.
@@ -4815,28 +4807,21 @@ pub(crate) fn needs_recipient_set(targets: &[MemberTarget<'_>]) -> bool {
 /// recipient-key set, `None` when the feature is off or the lookup failed, in
 /// which case no foreign wrap counts as theirs.
 ///
-/// Reported in order foreign, sealed, unknown: a kind-5 that names another
-/// member's stored post keeps the message it always had.
+/// The answer is the same for every target that is not theirs, however many there
+/// are and beside whatever else.
 pub(crate) fn member_deletion_refusal(
     targets: &[MemberTarget<'_>],
     own_keys: Option<&[String]>,
 ) -> Option<&'static str> {
-    let foreign = targets.iter().any(|t| match *t {
-        MemberTarget::Foreign { kind, tags } => !matches!(
+    let theirs = targets.iter().all(|t| match *t {
+        MemberTarget::AlreadyDeleted => true,
+        MemberTarget::Foreign { kind, tags } => matches!(
             (own_keys, tags),
             (Some(set), Some(tags)) if crate::recipient_keys::wrap_addressed_to(kind, tags, set)
         ),
-        _ => false,
+        MemberTarget::SealedOriginal | MemberTarget::Unknown => false,
     });
-    if foreign {
-        return Some(DELETE_OTHERS_REFUSAL);
-    }
-    if targets.contains(&MemberTarget::SealedOriginal) {
-        return Some(DELETE_SEALED_REFUSAL);
-    }
-    targets
-        .contains(&MemberTarget::Unknown)
-        .then_some(DELETE_UNKNOWN_REFUSAL)
+    (!theirs).then_some(DELETE_NOT_OWN_REFUSAL)
 }
 
 /// The envelopes a moderator's deletion may remove: those written by an admin,
@@ -5023,7 +5008,7 @@ mod member_deletion_gate_tests {
         let targets = [MemberTarget::AlreadyDeleted, MemberTarget::Unknown];
         assert_eq!(
             member_deletion_refusal(&targets, None),
-            Some(DELETE_UNKNOWN_REFUSAL)
+            Some(DELETE_NOT_OWN_REFUSAL)
         );
     }
 
@@ -5031,17 +5016,7 @@ mod member_deletion_gate_tests {
     fn a_sealed_original_is_refused_for_a_member() {
         assert_eq!(
             member_deletion_refusal(&[MemberTarget::SealedOriginal], None),
-            Some(DELETE_SEALED_REFUSAL)
-        );
-        let mixed = [
-            MemberTarget::Unknown,
-            MemberTarget::AlreadyDeleted,
-            MemberTarget::SealedOriginal,
-        ];
-        assert_eq!(
-            member_deletion_refusal(&mixed, None),
-            Some(DELETE_SEALED_REFUSAL),
-            "the sealed message wins over the unknown one"
+            Some(DELETE_NOT_OWN_REFUSAL)
         );
     }
 
@@ -5056,20 +5031,26 @@ mod member_deletion_gate_tests {
         assert!(admin_envelopes(&rows, &[]).is_empty());
     }
 
+    /// Whatever a target is, alone or beside others, the answer does not say.
     #[test]
-    fn a_foreign_target_keeps_the_tl3_message_even_beside_an_unknown_one() {
-        let targets = [
+    fn the_refusal_does_not_say_what_a_target_is() {
+        let foreign = |kind| MemberTarget::Foreign { kind, tags: None };
+        let refused = [
             MemberTarget::Unknown,
             MemberTarget::SealedOriginal,
-            MemberTarget::Foreign {
-                kind: 1,
-                tags: None,
-            },
+            foreign(1),
+            foreign(42),
+            foreign(1984),
+            foreign(GIFT_WRAP_KIND),
         ];
-        assert_eq!(
-            member_deletion_refusal(&targets, None),
-            Some(DELETE_OTHERS_REFUSAL)
-        );
+        for one in refused {
+            for other in refused.into_iter().chain([MemberTarget::AlreadyDeleted]) {
+                for targets in [&[one][..], &[one, other], &[other, one]] {
+                    let answer = member_deletion_refusal(targets, None);
+                    assert_eq!(answer, Some(DELETE_NOT_OWN_REFUSAL), "{targets:?}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -5085,7 +5066,7 @@ mod member_deletion_gate_tests {
         assert_eq!(member_deletion_refusal(&mine, Some(&set)), None);
         assert_eq!(
             member_deletion_refusal(&mine, None),
-            Some(DELETE_OTHERS_REFUSAL),
+            Some(DELETE_NOT_OWN_REFUSAL),
             "no recipient set (feature off or lookup failed) refuses"
         );
         let theirs = [MemberTarget::Foreign {
@@ -5094,7 +5075,7 @@ mod member_deletion_gate_tests {
         }];
         assert_eq!(
             member_deletion_refusal(&theirs, Some(&set)),
-            Some(DELETE_OTHERS_REFUSAL)
+            Some(DELETE_NOT_OWN_REFUSAL)
         );
         // Only a wrap can be owned through a recipient key.
         let post = [MemberTarget::Foreign {
@@ -5104,7 +5085,7 @@ mod member_deletion_gate_tests {
         assert!(!needs_recipient_set(&post));
         assert_eq!(
             member_deletion_refusal(&post, Some(&set)),
-            Some(DELETE_OTHERS_REFUSAL)
+            Some(DELETE_NOT_OWN_REFUSAL)
         );
     }
 }
@@ -5130,7 +5111,7 @@ impl NostrRelayDO {
             return None;
         }
         if !targets.iter().all(|t| is_canonical_event_id(t)) {
-            return Some(DELETE_UNKNOWN_REFUSAL);
+            return Some(DELETE_NOT_OWN_REFUSAL);
         }
         let Ok(db) = self.env.d1("DB") else {
             return Some(DELETE_LOOKUP_REFUSAL);
@@ -9221,7 +9202,7 @@ mod deletion_gate_sql_tests {
     /// The gate as `member_deletion_gate` runs it, minus the recipient set.
     fn gate(c: &Connection, signer: &str, targets: &[&str]) -> Option<&'static str> {
         if !targets.iter().all(|t| is_canonical_event_id(t)) {
-            return Some(DELETE_UNKNOWN_REFUSAL);
+            return Some(DELETE_NOT_OWN_REFUSAL);
         }
         let rows = lookup(c, signer, targets);
         let classes: Vec<MemberTarget<'_>> = rows.iter().map(classify_member_target).collect();
@@ -9304,10 +9285,10 @@ mod deletion_gate_sql_tests {
     fn an_id_with_no_row_refuses_even_beside_own_targets() {
         let c = db();
         store(&c, &id(1), ME, 42, serde_json::json!([]));
-        assert_eq!(gate(&c, ME, &[&id(9)]), Some(DELETE_UNKNOWN_REFUSAL));
+        assert_eq!(gate(&c, ME, &[&id(9)]), Some(DELETE_NOT_OWN_REFUSAL));
         assert_eq!(
             gate(&c, ME, &[&id(1), &id(9)]),
-            Some(DELETE_UNKNOWN_REFUSAL),
+            Some(DELETE_NOT_OWN_REFUSAL),
             "own plus junk is refused whole"
         );
     }
@@ -9317,17 +9298,17 @@ mod deletion_gate_sql_tests {
         let c = db();
         store(&c, &id(0xab), THEM, 42, serde_json::json!([]));
         let upper = id(0xab).to_ascii_uppercase();
-        assert_eq!(gate(&c, ME, &[&upper]), Some(DELETE_UNKNOWN_REFUSAL));
+        assert_eq!(gate(&c, ME, &[&upper]), Some(DELETE_NOT_OWN_REFUSAL));
     }
 
     #[test]
-    fn another_authors_row_keeps_the_tl3_refusal() {
+    fn another_authors_row_refuses_beside_own_and_unknown_ones() {
         let c = db();
         store(&c, &id(1), ME, 42, serde_json::json!([]));
         store(&c, &id(2), THEM, 42, serde_json::json!([]));
         assert_eq!(
             gate(&c, ME, &[&id(1), &id(2), &id(9)]),
-            Some(DELETE_OTHERS_REFUSAL)
+            Some(DELETE_NOT_OWN_REFUSAL)
         );
     }
 
@@ -9348,7 +9329,7 @@ mod deletion_gate_sql_tests {
         // Still refused beside junk.
         assert_eq!(
             gate(&c, ME, &[&id(1), &id(9)]),
-            Some(DELETE_UNKNOWN_REFUSAL)
+            Some(DELETE_NOT_OWN_REFUSAL)
         );
     }
 
@@ -9356,7 +9337,7 @@ mod deletion_gate_sql_tests {
     fn another_signers_tombstone_vouches_for_nothing() {
         let c = db();
         claim(&c, &id(1), THEM);
-        assert_eq!(gate(&c, ME, &[&id(1)]), Some(DELETE_UNKNOWN_REFUSAL));
+        assert_eq!(gate(&c, ME, &[&id(1)]), Some(DELETE_NOT_OWN_REFUSAL));
     }
 
     #[test]
@@ -9366,7 +9347,7 @@ mod deletion_gate_sql_tests {
         claim(&c, &id(1), ME);
         let rows = lookup(&c, ME, &[&id(1)]);
         assert_eq!(rows[0].tombstoned, 0.0);
-        assert_eq!(gate(&c, ME, &[&id(1)]), Some(DELETE_OTHERS_REFUSAL));
+        assert_eq!(gate(&c, ME, &[&id(1)]), Some(DELETE_NOT_OWN_REFUSAL));
     }
 
     #[test]
@@ -9374,14 +9355,17 @@ mod deletion_gate_sql_tests {
         let c = db();
         store(&c, &id(1), ME, 42, serde_json::json!([]));
         envelope(&c, &id(100), &id(2));
-        assert_eq!(gate(&c, ME, &[&id(2)]), Some(DELETE_SEALED_REFUSAL));
-        assert_eq!(gate(&c, ME, &[&id(1), &id(2)]), Some(DELETE_SEALED_REFUSAL));
+        assert_eq!(gate(&c, ME, &[&id(2)]), Some(DELETE_NOT_OWN_REFUSAL));
+        assert_eq!(
+            gate(&c, ME, &[&id(1), &id(2)]),
+            Some(DELETE_NOT_OWN_REFUSAL)
+        );
         // A claim written before this gate (or by the kind-5 backfill) does
         // not reopen it.
         claim(&c, &id(2), ME);
         let rows = lookup(&c, ME, &[&id(2)]);
         assert_eq!((rows[0].sealed, rows[0].tombstoned), (1.0, 1.0));
-        assert_eq!(gate(&c, ME, &[&id(2)]), Some(DELETE_SEALED_REFUSAL));
+        assert_eq!(gate(&c, ME, &[&id(2)]), Some(DELETE_NOT_OWN_REFUSAL));
     }
 
     #[test]
@@ -9393,7 +9377,7 @@ mod deletion_gate_sql_tests {
         let rows = lookup(&c, ME, &[&id(2)]);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].sealed, 0.0);
-        assert_eq!(gate(&c, ME, &[&id(2)]), Some(DELETE_OTHERS_REFUSAL));
+        assert_eq!(gate(&c, ME, &[&id(2)]), Some(DELETE_NOT_OWN_REFUSAL));
     }
 
     #[test]
@@ -9406,7 +9390,7 @@ mod deletion_gate_sql_tests {
             1,
             serde_json::json!([["sealed", id(2), "1"]]),
         );
-        assert_eq!(gate(&c, ME, &[&id(2)]), Some(DELETE_UNKNOWN_REFUSAL));
+        assert_eq!(gate(&c, ME, &[&id(2)]), Some(DELETE_NOT_OWN_REFUSAL));
     }
 
     #[test]
@@ -9416,7 +9400,7 @@ mod deletion_gate_sql_tests {
         envelope(&c, &id(100), &id(2));
         c.execute("DELETE FROM events WHERE id = ?1", params![id(100)])
             .unwrap();
-        assert_eq!(gate(&c, ME, &[&id(2)]), Some(DELETE_UNKNOWN_REFUSAL));
+        assert_eq!(gate(&c, ME, &[&id(2)]), Some(DELETE_NOT_OWN_REFUSAL));
     }
 
     #[test]
@@ -9443,7 +9427,7 @@ mod deletion_gate_sql_tests {
         let rows = lookup(&c, ME, &targets);
         assert_eq!(rows.len(), 1, "only the one id with no row comes back");
         assert_eq!(rows[0].target, id(2_000));
-        assert_eq!(gate(&c, ME, &targets), Some(DELETE_UNKNOWN_REFUSAL));
+        assert_eq!(gate(&c, ME, &targets), Some(DELETE_NOT_OWN_REFUSAL));
         claim(&c, &id(2_000), ME);
         assert_eq!(gate(&c, ME, &targets), None);
     }
