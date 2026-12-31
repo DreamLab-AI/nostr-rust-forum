@@ -198,6 +198,7 @@ const _: () = {
     assert!(DEEP_COUNT_BATCH as u64 * count_rows(DEEP_COUNT) <= STATEMENT_ROWS_MAX);
     assert!(ROOTS_ROWS <= STATEMENT_ROWS_MAX);
     assert!(COUNTS_ROWS <= STATEMENT_ROWS_MAX);
+    assert!(ANSWER_ROWS_CEILING == 2_500_000);
     assert!(LISTING_ROWS_BUDGET + ROOTS_ROWS < ANSWER_ROWS_BUDGET);
 };
 
