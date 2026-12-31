@@ -278,6 +278,22 @@ fn input_value_to_due(raw: &str) -> Option<u64> {
     }
 }
 
+/// The next version of `card` with what its edit form says. All else that the
+/// card says is carried over.
+fn edited_card(
+    card: &KanbanCard,
+    title: String,
+    description: String,
+    due: Option<u64>,
+) -> CardInput {
+    CardInput {
+        title,
+        description,
+        due,
+        ..card.to_input()
+    }
+}
+
 /// Whether a board or card event belongs on the page of `zone`.
 fn in_page_zone(event: &NostrEvent, zone: &str) -> bool {
     nostr_bbs_core::read_zone_tag(event) == Some(zone)
@@ -1481,12 +1497,12 @@ fn CardView(
                                             );
                                             return;
                                         }
-                                        let card = card_sv.get_value();
-                                        let mut input = card.to_input();
-                                        input.title = t;
-                                        input.description = edit_desc.get_untracked();
-                                        input.due =
-                                            input_value_to_due(&edit_due.get_untracked());
+                                        let input = edited_card(
+                                            &card_sv.get_value(),
+                                            t,
+                                            edit_desc.get_untracked(),
+                                            input_value_to_due(&edit_due.get_untracked()),
+                                        );
                                         publish_card_sv.with_value(|p| p(input, "Card updated"));
                                         editing.set(false);
                                     }
@@ -1774,7 +1790,9 @@ fn CreateCardForm(board: KanbanBoard, on_close: Callback<()>) -> impl IntoView {
 
 #[cfg(test)]
 mod tests {
-    use super::{in_page_zone, pending_view_state, signs_as_admin, visible_cards, PendingState};
+    use super::{
+        edited_card, in_page_zone, pending_view_state, signs_as_admin, visible_cards, PendingState,
+    };
     use nostr_bbs_core::event::NostrEvent;
     use nostr_bbs_core::{KanbanBoard, KanbanCard, PendingMoveState};
 
@@ -1815,6 +1833,26 @@ mod tests {
         e.tags.extend(zone.map(|z| vec!["zone".into(), z.into()]));
         e.tags.extend(extra);
         e
+    }
+
+    /// The edit form changes what it shows, and carries the rest over.
+    #[test]
+    fn an_edited_card_keeps_what_the_form_does_not_show() {
+        let carried = [
+            vec!["colour".to_string(), "red".to_string()],
+            vec!["expiration".to_string(), "1900000000".to_string()],
+        ];
+        let event = card_event("33", 5, Some("family"), carried.to_vec());
+        let card = KanbanCard::from_event(&event).unwrap();
+        let input = edited_card(&card, "New".into(), "Text".into(), Some(7));
+        let next = nostr_bbs_core::kanban::create_card(&[2; 32], &input).unwrap();
+        for tag in carried {
+            assert!(next.tags.contains(&tag), "{tag:?}");
+        }
+        let next = KanbanCard::from_event(&next).unwrap();
+        assert_eq!((next.title.as_str(), next.due), ("New", Some(7)));
+        assert_eq!(next.description, "Text");
+        assert_eq!((next.zone, next.column), (card.zone, card.column));
     }
 
     /// A card version in another zone than the page's, or in none, never
