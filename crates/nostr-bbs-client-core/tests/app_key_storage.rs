@@ -10,7 +10,7 @@ use std::rc::Rc;
 
 use leptos::prelude::{GetUntracked, Owner};
 use nostr_bbs_client_core::auth::{answer_question, provide_auth, use_auth, use_question};
-use nostr_bbs_client_core::utils::bake::{bake, BakeError};
+use nostr_bbs_client_core::utils::bake::{bake, forget_app_key, BakeError};
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_test::{wasm_bindgen_test, wasm_bindgen_test_configure};
 
@@ -316,4 +316,23 @@ async fn the_next_page_removes_a_key_the_last_one_had_no_time_for() {
     provide_auth();
     sleep(1_500).await;
     assert_eq!(app().await, NO_APP);
+}
+
+#[wasm_bindgen_test]
+async fn a_key_stored_between_the_look_and_the_delete_stays() {
+    for meanwhile in [None, Some(3)] {
+        empty_device().await;
+        sign_in(1).await;
+        install(1).await;
+        hold("decrypt").await;
+        let forgotten = start(async { forget_app_key(&account(1)).await });
+        until_held().await;
+        if let Some(n) = meanwhile {
+            install(n).await;
+        }
+        let_go().await;
+        result(&forgotten).await.unwrap();
+        let left = meanwhile.map_or(NO_APP.to_string(), app_of);
+        assert_eq!(app().await, left);
+    }
 }
