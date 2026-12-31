@@ -7,6 +7,15 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 
 ## [Unreleased]
 
+**Changes**
+
+- **A search waits for the relay, up to 15 seconds**, `nostr-bbs-client-core`, both clients. After a second and a half the
+  search says that it is still searching. "No results" is said only when the relay has said that it holds nothing more. When
+  it does not answer, or refuses, the search shows what came, says that results may be missing and offers to try again. Typing
+  on, or closing the search, ends the request before.
+  - **For Rust code outside this repository:** `sealed_search::search` returns `Found`, which holds the hits and says whether the
+    answer is complete, instead of the hits alone. `relay::stored` is new.
+
 ## [1.0.0-beta.31] — 2026-12-31
 
 **Changes**

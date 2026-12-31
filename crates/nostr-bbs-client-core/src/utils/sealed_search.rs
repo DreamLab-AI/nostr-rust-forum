@@ -66,8 +66,10 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::JsFuture;
 use zeroize::Zeroize;
 
+use crate::relay::stored::stored_events;
 use crate::relay::{Filter, RelayConnection};
 use crate::utils::host::within;
+use crate::utils::lookup::LOOKUP_DEADLINE_MS;
 use crate::utils::restricted_media::SealedFetchError;
 use crate::zone_crypto::store::ZoneKeyStore;
 use crate::zone_crypto::{parse_zk, read_outcome, ReadOutcome, ZoneKey};
@@ -1422,21 +1424,43 @@ pub fn start(store: ZoneKeyStore, signer: Rc<dyn nostr_bbs_core::signer::Signer>
     });
 }
 
-/// Search the loaded sealed zones; returns verified hits, best first.
+/// What a search of the encrypted zones found.
+#[derive(Clone, Debug, Default)]
+pub struct Found {
+    /// Verified hits, best first.
+    pub hits: Vec<SealedHit>,
+    /// The relay has handed over every post it holds for them. `false`: it did
+    /// not answer in time, so there may be more hits than these.
+    pub complete: bool,
+}
+
+impl Found {
+    /// There was nothing to look up.
+    pub fn nothing() -> Self {
+        Self {
+            hits: Vec::new(),
+            complete: true,
+        }
+    }
+}
+
+/// Search the loaded sealed zones. The index names the posts and the relay
+/// hands them over, which can take as long as its sign-in does: the wait is up
+/// to [`LOOKUP_DEADLINE_MS`], and a page shows meanwhile that it is searching.
 pub async fn search(
     relay: &RelayConnection,
     store: &ZoneKeyStore,
     query: &str,
     k: u32,
-) -> Result<Vec<SealedHit>, String> {
+) -> Result<Found, String> {
     let Some(svc) = SVC.with(|s| s.borrow().clone()) else {
-        return Ok(Vec::new());
+        return Ok(Found::nothing());
     };
     // Zones with any shard in the worker: while loading, the answer comes
     // from the shards loaded so far ([`readiness`] says it is partial).
     let zones: Vec<String> = svc.searchable.borrow().iter().cloned().collect();
     if zones.is_empty() || query.trim().is_empty() || !svc.model_ready.get() {
-        return Ok(Vec::new());
+        return Ok(Found::nothing());
     }
     let t0 = now_ms();
     let msg = Object::new();
@@ -1473,7 +1497,7 @@ pub async fn search(
     drop_excluded(&mut want, &svc.kept.borrow());
     ids.retain(|id| want.contains_key(id));
     if ids.is_empty() {
-        return Ok(Vec::new());
+        return Ok(Found::nothing());
     }
     for d in Array::from(&get(&r, "decoys")).iter() {
         if let Some(id) = get(&d, "id").as_string() {
@@ -1488,28 +1512,7 @@ pub async fn search(
     }
 
     let t_worker = now_ms();
-    let got: Rc<RefCell<Vec<NostrEvent>>> = Rc::default();
-    let g2 = got.clone();
-    // Up to 1.5 s, or until the relay's authenticated end of stored events
-    // (zone posts are members-only: an EOSE before AUTH is not the answer).
-    let mut done: Option<js_sys::Function> = None;
-    let delay = Promise::new(&mut |resolve, _| {
-        if let Some(w) = web_sys::window() {
-            let _ = w.set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, 1_500);
-        }
-        done = Some(resolve);
-    });
-    let sid = relay.subscribe_with_receipt(
-        resolve_filters(&ids),
-        Rc::new(move |ev: NostrEvent| g2.borrow_mut().push(ev)),
-        Rc::new(move |authenticated: bool| {
-            if let (true, Some(f)) = (authenticated, done.as_ref()) {
-                let _ = f.call0(&JsValue::NULL);
-            }
-        }),
-    );
-    let _ = JsFuture::from(delay).await;
-    relay.unsubscribe(&sid);
+    let answer = stored_events(relay, resolve_filters(&ids), true, LOOKUP_DEADLINE_MS).await;
     debug(&format!(
         "query: worker {:.0} ms (embed {:.0}, first stage {:.0}, rescore {:.0}), relay {:.0} ms, {} candidate(s)",
         t_worker - t0,
@@ -1520,8 +1523,10 @@ pub async fn search(
         want.len(),
     ));
 
-    let events = got.borrow().clone();
-    Ok(verified_hits(&events, &want, |z, e| store.lookup(z, e)))
+    Ok(Found {
+        hits: verified_hits(&answer.events, &want, |z, e| store.lookup(z, e)),
+        complete: answer.complete,
+    })
 }
 
 /// Where the on-device index for encrypted zones stands, as a search UI

@@ -23,6 +23,19 @@ fn between<'a>(src: &'a str, from: &str, to: &str) -> &'a str {
 }
 
 #[test]
+fn nothing_matching_is_said_only_when_the_relay_has_answered() {
+    let search = code(include_str!("views/search.rs"));
+    assert!(search.contains(".or_else(|| run.wait.get().line().map(str::to_string));"));
+    assert!(search.contains("empty_label(line, searching_sealed.get())"));
+    // The button starts it through the effect, where the relay is found.
+    assert!(search.contains("pressed.track();"));
+    assert!(search.contains("let search_again = move |_| { pressed.update(|n| *n += 1);"));
+    assert_eq!(search.matches("run.start(").count(), 1);
+    assert!(search
+        .contains("self.wait.set(if found.complete { Wait::None } else { Wait::Unanswered });"));
+}
+
+#[test]
 fn every_screen_has_the_sign_in_notice_above_its_content() {
     let app = code(include_str!("app.rs"));
     assert!(app.contains("<TuiShell> <SignInNotice /> {move || match screen.get()"));
