@@ -78,6 +78,24 @@ pub(crate) fn tags_too_large(event: &NostrEvent) -> bool {
     tags_size(event) > crate::nip11::MAX_TAGS_SIZE
 }
 
+/// The most events a channel message (kind 42) names, that is its `e` tags. The
+/// forum's own programs write three at most: the section, the topic, and the
+/// post quoted or edited.
+pub(crate) const MAX_EVENTS_NAMED: usize = 32;
+
+/// OK-false text for a channel message with more than [`MAX_EVENTS_NAMED`] `e` tags.
+pub(crate) const NAMES_TOO_MANY: &str = "invalid: a channel message names at most 32 events";
+
+/// Whether a new event is refused for the number of events it names. One that is
+/// stored already is not asked again.
+pub(crate) fn names_too_many(event: &NostrEvent) -> bool {
+    let named = event
+        .tags
+        .iter()
+        .filter(|t| t.first().is_some_and(|name| name == "e"));
+    event.kind == 42 && named.count() > MAX_EVENTS_NAMED
+}
+
 /// Whether a REQ must be refused for the per-session subscription cap. A REQ
 /// reusing an id the session already holds REPLACES that subscription
 /// (NIP-01), so the count does not grow and it must not be refused: a client
@@ -1145,6 +1163,10 @@ impl NostrRelayDO {
         // Bound the stored row before anything reads the tags.
         if tags_too_large(&event) {
             Self::send_ok(ws, &event.id, false, TAGS_TOO_LARGE);
+            return;
+        }
+        if names_too_many(&event) {
+            Self::send_ok(ws, &event.id, false, NAMES_TOO_MANY);
             return;
         }
 
@@ -10868,6 +10890,25 @@ mod size_limit_tests {
         };
         assert!(!tags_too_large(&ev(String::new(), p_tags(200))));
         assert!(tags_too_large(&ev(String::new(), p_tags(MAX_TAG_COUNT))));
+    }
+
+    #[test]
+    fn a_channel_message_names_at_most_so_many_events() {
+        let names = |n: usize| {
+            let mut tags = vec![vec!["e".to_string(), "1".repeat(64)]; n];
+            tags.extend(vec![vec!["p".to_string(), "2".repeat(64)]; 40]);
+            ev(String::new(), tags)
+        };
+        assert!(!names_too_many(&names(3)), "what the clients write");
+        assert!(!names_too_many(&names(MAX_EVENTS_NAMED)));
+        assert!(names_too_many(&names(MAX_EVENTS_NAMED + 1)));
+        // Short ones count too, and other kinds are not concerned.
+        let short = vec![vec!["e".to_string()]; MAX_EVENTS_NAMED + 1];
+        assert!(names_too_many(&ev(String::new(), short)));
+        let mut deletion = names(MAX_EVENTS_NAMED + 1);
+        deletion.kind = 5;
+        assert!(!names_too_many(&deletion));
+        assert!(NAMES_TOO_MANY.contains(&MAX_EVENTS_NAMED.to_string()));
     }
 
     #[test]
