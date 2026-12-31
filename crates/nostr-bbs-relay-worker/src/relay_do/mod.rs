@@ -235,7 +235,7 @@ pub struct NostrRelayDO {
     pub(crate) activity: ActivityLedger,
     /// ADR-2038: computed `SECTION-STATS` payloads per channel, reused for
     /// `section_stats::MEMO_TTL_SECS`. Read only after admission.
-    pub(crate) section_stats_cache: TtlCache<serde_json::Value>,
+    pub(crate) section_stats_cache: TtlCache<Result<serde_json::Value, String>>,
     visitors: std::cell::RefCell<visitors::Visitors>,
     group_write: std::cell::Cell<bool>,
     /// ADR-2038: one computation per channel, a few at once.

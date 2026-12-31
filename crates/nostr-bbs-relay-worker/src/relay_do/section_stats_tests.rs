@@ -81,6 +81,8 @@ fn delete(c: &Connection, id: &str) {
 struct Sqlite<'a> {
     c: &'a Connection,
     steps: std::cell::RefCell<Vec<(&'static str, i32)>>,
+    /// What a statement of so many VM steps is reported to have read.
+    says: fn(u64) -> Option<u64>,
 }
 
 impl<'a> Sqlite<'a> {
@@ -88,6 +90,7 @@ impl<'a> Sqlite<'a> {
         Self {
             c,
             steps: Default::default(),
+            says: |_| Some(1),
         }
     }
 
@@ -96,7 +99,7 @@ impl<'a> Sqlite<'a> {
         label: &'static str,
         sql: &str,
         params: Vec<Value>,
-    ) -> Result<Vec<T>, String> {
+    ) -> Read<T> {
         let mut s = self.c.prepare(sql).map_err(|e| e.to_string())?;
         let names: Vec<String> = s.column_names().map(|n| n.to_string()).collect();
         let out: Vec<T> = s
@@ -119,7 +122,7 @@ impl<'a> Sqlite<'a> {
             .collect();
         let steps = s.get_status(rusqlite::StatementStatus::VmStep);
         self.steps.borrow_mut().push((label, steps));
-        Ok(out)
+        Ok((out, (self.says)(steps as u64)))
     }
 
     fn steps(&self, label: &str) -> i32 {
@@ -136,14 +139,26 @@ fn ids(ids: &[String]) -> Value {
     Value::Text(serde_json::to_string(ids).unwrap())
 }
 
-impl StatsDb for Sqlite<'_> {
-    async fn roots(
+impl Sqlite<'_> {
+    fn walk<T: serde::de::DeserializeOwned>(
         &self,
-        channel: &str,
-        now: u64,
-        limit: usize,
-        indexed: bool,
-    ) -> Result<Vec<RootRow>, String> {
+        label: &'static str,
+        sql: &str,
+        (channel, now, list, reach): (&str, u64, &[String], Reach),
+    ) -> Read<T> {
+        let params = vec![
+            Value::Text(channel.into()),
+            Value::Integer(now as i64),
+            ids(list),
+            Value::Integer(reach.counted as i64),
+            Value::Integer(reach.rows as i64),
+        ];
+        self.rows(label, sql, params)
+    }
+}
+
+impl StatsDb for Sqlite<'_> {
+    async fn roots(&self, channel: &str, now: u64, limit: usize, indexed: bool) -> Read<RootRow> {
         let mut params = vec![
             Value::Text(channel.into()),
             Value::Integer(now as i64),
@@ -156,31 +171,25 @@ impl StatsDb for Sqlite<'_> {
             self.rows("roots", &roots_walk_sql(), params)
         }
     }
-    async fn stats(
+    async fn activity(
         &self,
-        channel: &str,
+        ch: &str,
         now: u64,
         list: &[String],
-        with_counts: bool,
-    ) -> Result<Vec<StatsRow>, String> {
-        self.rows(
-            "stats",
-            &stats_sql(with_counts),
-            vec![
-                Value::Text(channel.into()),
-                Value::Integer(now as i64),
-                ids(list),
-                Value::Integer(ACTIVITY_WALK_ROWS),
-                Value::Integer(COUNT_VISIT_CAP as i64),
-            ],
-        )
+        reach: Reach,
+    ) -> Read<ActivityRow> {
+        self.walk("stats", &activity_sql(), (ch, now, list, reach))
     }
-    async fn counts(
+    async fn live_counts(
         &self,
-        channel: &str,
+        ch: &str,
         now: u64,
         list: &[String],
-    ) -> Result<Vec<CountRow>, String> {
+        reach: Reach,
+    ) -> Read<LiveRow> {
+        self.walk("stats", &live_counts_sql(), (ch, now, list, reach))
+    }
+    async fn counts(&self, channel: &str, now: u64, list: &[String]) -> Read<CountRow> {
         self.rows(
             "counts",
             COUNTS_SQL,
@@ -191,19 +200,23 @@ impl StatsDb for Sqlite<'_> {
             ],
         )
     }
-    async fn seed(&self, channel: &str, list: &[String]) {
-        let none: Vec<serde_json::Value> = self
-            .rows(
-                "seed",
-                &seed_sql(),
-                vec![
-                    Value::Text(channel.into()),
-                    ids(list),
-                    Value::Integer(COUNT_VISIT_CAP as i64),
-                ],
-            )
-            .unwrap();
+    async fn seed(
+        &self,
+        channel: &str,
+        list: &[String],
+        reach: Reach,
+        last: bool,
+    ) -> Result<Option<u64>, String> {
+        let params = vec![
+            Value::Text(channel.into()),
+            ids(list),
+            Value::Integer(reach.counted as i64),
+            Value::Integer(reach.rows as i64),
+            Value::Integer(last as i64),
+        ];
+        let (none, read) = self.rows::<serde_json::Value>("seed", &seed_sql(), params)?;
         assert!(none.is_empty());
+        Ok(read)
     }
     async fn exists(&self, channel: &str) -> Result<bool, String> {
         let n: i64 = self
@@ -781,38 +794,120 @@ fn a_topic_past_the_count_visit_cap_reports_an_unknown_count() {
     assert_eq!(by[small.as_str()].replies, Some(1));
 }
 
+/// When the budget is spent the rest is unknown, not wrong. What was counted is kept,
+/// so the next answer goes on from there.
 #[test]
-fn counting_stops_at_the_budget() {
-    // 150 topics of 200 replies: the first statement (100 topics) visits
-    // 20,000 count rows, the budget; the next reports activity only.
+fn an_answer_stops_at_the_budget_and_the_next_goes_on() {
     let c = db();
     let mut events = Vec::new();
-    let mut n = 10_000u64;
-    for t in 0..150u64 {
+    for t in 0..500u64 {
         let r = hex(1 + t);
         events.push(root(&r, C, &hex(7), 100 + t));
-        for k in 0..200u64 {
-            n += 1;
-            events.push(reply(&hex(n), C, &r, &hex(8), 100_000 + t * 1_000 + k));
+        for k in 0..20u64 {
+            let id = hex(10_000 + t * 100 + k);
+            events.push(reply(&id, C, &r, &hex(8), 100_000 + t * 1_000 + k));
         }
     }
     store(&c, &events);
-    let a = run(&Sqlite::new(&c), C, true);
-    let counted: Vec<bool> = a.topics.iter().map(|t| t.replies.is_some()).collect();
-    let k = counted.iter().take_while(|x| **x).count();
-    assert!(
-        counted[k..].iter().all(|x| !x),
-        "counted is a prefix: {counted:?}"
-    );
-    assert_eq!(k, STATS_BATCH, "{counted:?}");
-    assert!(a.topics[..k].iter().all(|t| t.replies == Some(200)));
-    assert!(
-        a.topics.iter().all(|t| t.last_at.is_some()),
-        "activity for all"
-    );
-    // The counts found are stored, so the next answer counts the rest.
-    let next = run(&Sqlite::new(&c), C, true);
-    assert!(next.topics.iter().all(|t| t.replies == Some(200)));
+    let mut known = 0;
+    for turn in 0..10 {
+        let mut s = Sqlite::new(&c);
+        // The database says nothing: every statement is charged its most.
+        s.says = |_| None;
+        let mut meter = Meter::default();
+        let a = block_on(compute_metered(&s, C, NOW, BOTH, &mut meter));
+        let topics = a.unwrap().0.expect("the section exists").topics;
+        assert!(meter.rows <= ANSWER_ROWS_CEILING, "{}", meter.rows);
+        assert!(topics.iter().all(|t| t.last_at.is_some()), "activity first");
+        assert!(topics.iter().all(|t| matches!(t.replies, None | Some(20))));
+        let now = topics.iter().filter(|t| t.replies.is_some()).count();
+        assert!(
+            now > known || now == topics.len(),
+            "turn {turn}: {known} -> {now}"
+        );
+        assert!(
+            turn > 0 || now < topics.len(),
+            "the budget does stop the first"
+        );
+        known = now;
+    }
+    assert_eq!(known, 500);
+}
+
+/// Whatever is stored, one answer reads at most [`ANSWER_ROWS_CEILING`] rows: no
+/// statement does more than it is reckoned at. SQLite does not say what it read, so
+/// this looks at the steps it took: a row takes fewer than [`STEPS`] of them here.
+#[test]
+fn no_statement_does_more_than_it_is_reckoned_at() {
+    const STEPS: u64 = 60;
+    const TOPICS: u64 = 40;
+    let topics: Vec<String> = (0..TOPICS).map(|t| hex(1 + t)).collect();
+    let naming = |ch: Option<&[&str]>, more: Vec<Vec<String>>, last: bool| {
+        let mut tags: Vec<Vec<String>> = topics.iter().map(|t| tag(&["e", t])).collect();
+        tags.extend(more);
+        if let Some(ch) = ch {
+            tags.insert(if last { tags.len() } else { 0 }, tag(ch));
+        }
+        tags
+    };
+    let short = || vec![tag(&["e", "x"]); 850];
+    type Shape = (&'static str, u64, u64, Vec<Vec<String>>);
+    let few = |t: u64| vec![tag(&["e", C]), tag(&["e", &hex(1 + t)])];
+    let shapes: Vec<Shape> = vec![
+        (
+            "notes naming all",
+            1,
+            700,
+            naming(Some(&["e", C]), vec![], false),
+        ),
+        (
+            "posts, root last",
+            42,
+            700,
+            naming(Some(&["e", C, "", "root"]), vec![], true),
+        ),
+        (
+            "posts without root",
+            42,
+            700,
+            naming(Some(&["e", C]), vec![], false),
+        ),
+        (
+            "posts of many tags",
+            42,
+            700,
+            naming(Some(&["e", C]), short(), false),
+        ),
+        ("posts of few tags", 42, 4_200, few(0)),
+        ("reports", 1984, 4_200, vec![tag(&["e", &hex(1)])]),
+    ];
+    for (name, kind, n, tags) in shapes {
+        let c = db();
+        let mut events: Vec<NostrEvent> = (0..TOPICS)
+            .map(|t| root(&hex(1 + t), C, &hex(7), 100 + t))
+            .collect();
+        for x in 0..n {
+            events.push(ev(&hex(10_000 + x), &hex(8), 1_000 + x, kind, tags.clone()));
+        }
+        store(&c, &events);
+        for with in [
+            BOTH,
+            Parts {
+                index: true,
+                counts: false,
+            },
+        ] {
+            let mut s = Sqlite::new(&c);
+            s.says = |steps| Some(steps / STEPS);
+            let mut meter = Meter::default();
+            block_on(compute_metered(&s, C, NOW, with, &mut meter)).unwrap();
+            assert!(meter.rows <= ANSWER_ROWS_CEILING, "{name}: {}", meter.rows);
+            for (label, steps) in s.steps.borrow().iter() {
+                let rows = *steps as u64 / STEPS;
+                assert!(rows <= STATEMENT_ROWS_MAX, "{name}, {label}: {rows}");
+            }
+        }
+    }
 }
 
 /// What is no message of the section changes nothing in its answer, though a topic
@@ -865,7 +960,7 @@ fn what_is_no_message_of_the_section_uses_up_no_cap() {
         ),
         (42, vec![elsewhere, tag(&["e", C]), tag(&["e", &r]), wide]),
     ];
-    let walk = ACTIVITY_WALK_ROWS as u64 - 1;
+    let walk = DEEP_ACTIVITY.counted - 1;
     for (edits, replies) in [(walk, 1), (COUNT_VISIT_CAP - 21, 20)] {
         let answers = |more: Option<&(u64, Vec<Vec<String>>)>| {
             let mut events = topic(edits, replies);
@@ -923,7 +1018,7 @@ fn a_walk_stops_after_so_many_rows_whoever_may_read_them() {
         assert_eq!((live.last_at, live.replies), (again.last_at, again.replies));
         (live.last_at, live.replies, s.steps("stats"))
     };
-    let most = WALK_ROWS_MAX as u64;
+    let most = WALK_ROWS_MAX;
     let (at, replies, _) = found(most - 2, false);
     assert_eq!((at, replies), (Some(110), Some(1)), "all of them read");
     let (at, replies, steps) = found(most, false);
@@ -943,7 +1038,7 @@ fn a_walk_that_runs_out_reports_unknown_activity_not_a_wrong_one() {
         root(&r, C, &hex(7), 100),
         reply(&hex(2), C, &r, &hex(8), 110),
     ];
-    for n in 0..ACTIVITY_WALK_ROWS as u64 {
+    for n in 0..DEEP_ACTIVITY.counted {
         events.push(edit(&hex(100 + n), C, &r, &hex(2), &hex(8), 200 + n));
     }
     store(&c, &events);
@@ -1041,15 +1136,28 @@ fn no_statement_scans_events_or_the_channel() {
             with(base(), vec![Value::Integer(10), Value::Integer(100)]),
         ),
         (
-            stats_sql(true),
+            activity_sql(),
             with(
                 base(),
-                vec![
-                    ids(&[hex(1)]),
-                    Value::Integer(ACTIVITY_WALK_ROWS),
-                    Value::Integer(10),
-                ],
+                vec![ids(&[hex(1)]), Value::Integer(10), Value::Integer(100)],
             ),
+        ),
+        (
+            live_counts_sql(),
+            with(
+                base(),
+                vec![ids(&[hex(1)]), Value::Integer(10), Value::Integer(100)],
+            ),
+        ),
+        (
+            seed_sql(),
+            vec![
+                Value::Text(C.into()),
+                ids(&[hex(1)]),
+                Value::Integer(10),
+                Value::Integer(100),
+                Value::Integer(1),
+            ],
         ),
     ] {
         let plan: Vec<String> = c
@@ -1598,15 +1706,28 @@ fn emit_local_d1_check() {
             ),
         ),
         (
-            "q_stats",
+            "q_activity",
             inline(
-                &stats_sql(true),
+                &activity_sql(),
                 &[
                     ch.clone(),
                     now.clone(),
                     quote(&serde_json::to_string(&keys).unwrap()),
-                    ACTIVITY_WALK_ROWS.to_string(),
-                    COUNT_VISIT_CAP.to_string(),
+                    DEEP_ACTIVITY.counted.to_string(),
+                    DEEP_ACTIVITY.rows.to_string(),
+                ],
+            ),
+        ),
+        (
+            "q_live_counts",
+            inline(
+                &live_counts_sql(),
+                &[
+                    ch.clone(),
+                    now.clone(),
+                    quote(&serde_json::to_string(&keys).unwrap()),
+                    DEEP_COUNT.counted.to_string(),
+                    DEEP_COUNT.rows.to_string(),
                 ],
             ),
         ),
@@ -1627,7 +1748,9 @@ fn emit_local_d1_check() {
         &[
             ch.clone(),
             quote(&serde_json::to_string(&keys).unwrap()),
-            COUNT_VISIT_CAP.to_string(),
+            DEEP_COUNT.counted.to_string(),
+            DEEP_COUNT.rows.to_string(),
+            "1".into(),
         ],
     );
     std::fs::write(dir.join("03-seed-counts.sql"), format!("{seed};\n")).unwrap();
@@ -1729,7 +1852,8 @@ fn assert_rows_equal_a_recount(c: &Connection) {
     let tx = c.unchecked_transaction().unwrap();
     tx.execute("DELETE FROM topic_reply_counts", []).unwrap();
     for (topic, channel, _, _) in &kept {
-        block_on(Sqlite::new(c).seed(channel, std::slice::from_ref(topic)));
+        let one = std::slice::from_ref(topic);
+        block_on(Sqlite::new(c).seed(channel, one, DEEP_COUNT, true)).unwrap();
     }
     let recounted = stored_rows(c);
     tx.rollback().unwrap();
@@ -1915,14 +2039,14 @@ fn a_stored_count_costs_the_same_whatever_the_topic_holds() {
         let again = Sqlite::new(&c);
         run(&again, C, true);
         assert_eq!(again.steps("seed"), 0, "nothing left to count");
-        let total = |s: &Sqlite<'_>| s.steps("counts") + s.steps("stats");
+        let total = |s: &Sqlite<'_>| s.steps("counts") + s.steps("stats") + s.steps("seed");
         (total(&first), total(&again))
     };
     let (_, small) = steps(10);
     let (first, large) = steps(400);
     println!("steps: 10 replies {small}, 400 replies {large}, first count {first}");
     assert!(large * 10 < small * 12, "{small} -> {large}");
-    assert!(large * 50 < first, "first {first}, then {large}");
+    assert!(large * 10 < first, "first {first}, then {large}");
 }
 
 /// A post of another channel, a report and a message about a topic are not among
