@@ -6,8 +6,12 @@
 //! another one in, making a new account, and storing an installed app's key all
 //! remove what was there, and that may be the only copy of the key. So none of
 //! them does it before the member has said so. Nothing else removes it: a
-//! log-out removes the key of the account that logs out, and a page load none.
-//! Until then it is used for nobody but its own account.
+//! log-out removes the key of the account that logs out, and a page load none
+//! but one that a log-out had no time for. Until then it is used for nobody but
+//! its own account.
+//!
+//! An app's key record that no valid boot profile names is not such a key:
+//! nothing can open it, so it is replaced without a question.
 //!
 //! [`clear_the_way`] asks, [`Agreed`] is the answer, and
 //! `AuthStore::make_way_for` refuses to remove the key of any account that the
