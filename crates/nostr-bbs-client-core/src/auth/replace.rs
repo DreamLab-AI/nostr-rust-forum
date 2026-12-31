@@ -1368,6 +1368,31 @@ mod tests {
     }
 
     #[test]
+    fn two_log_outs_on_slow_storage_remove_both_accounts_keys() {
+        // The second one's app, or the first one's still.
+        for left in [1, 2] {
+            Owner::new().with(|| {
+                empty_device();
+                install_app(Some(left), None);
+                bake::for_tests::opens_after(1_000_000);
+                for n in [1, 2] {
+                    let ending = bake::Ending::SignOut(Some(account(n)));
+                    let going = bake::start_forgetting(&ending);
+                    host::spawn_local(async move {
+                        let _ = bake::forget_record(going).await;
+                    });
+                    virtual_time::settle();
+                    virtual_time::close_page();
+                }
+                bake::for_tests::opens_after(0);
+                start(bake::finish_forgetting());
+                assert_eq!(app_secret(), None, "member {left}'s");
+                assert!(!bake::is_noted());
+            });
+        }
+    }
+
+    #[test]
     fn an_app_replaced_while_its_key_is_read_keeps_its_own_name() {
         empty_device();
         install_app(Some(1), None);

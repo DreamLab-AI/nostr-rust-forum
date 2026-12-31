@@ -288,6 +288,80 @@ async fn a_key_whose_name_cannot_be_written_leaves_what_was_there() {
     assert_eq!(after, before);
 }
 
+/// The look that decides and the write are one transaction, so that no window
+/// comes in between.
+#[wasm_bindgen_test]
+async fn a_key_is_written_in_the_transaction_that_looked() {
+    let owner = Owner::new();
+    owner.set();
+    empty_device().await;
+    provide_auth();
+    sign_in(1).await;
+    js(
+        "window.__looked = new Set(); window.__wrote = [];
+         const real = { get: IDBObjectStore.prototype.get, put: IDBObjectStore.prototype.put };
+         window.__real = real;
+         IDBObjectStore.prototype.get = function (...x) { __looked.add(this.transaction); return real.get.apply(this, x); };
+         IDBObjectStore.prototype.put = function (...x) {
+             if (this.name === 'baked_keys') __wrote.push(__looked.has(this.transaction));
+             return real.put.apply(this, x);
+         };",
+        "",
+        "",
+    )
+    .await;
+    let stored = result(&store(1)).await;
+    let wrote = js(
+        "Object.assign(IDBObjectStore.prototype, window.__real); return __wrote.join();",
+        "",
+        "",
+    )
+    .await;
+    stored.unwrap();
+    assert_eq!(wrote, "true");
+}
+
+/// A connection left open would keep every other window from changing or
+/// deleting the database.
+#[wasm_bindgen_test]
+async fn no_connection_to_the_app_s_storage_is_left_open() {
+    let owner = Owner::new();
+    owner.set();
+    empty_device().await;
+    provide_auth();
+    sign_in(1).await;
+    js(
+        "window.__connections = [0, 0];
+         const close = IDBDatabase.prototype.close;
+         window.__close = close;
+         IDBFactory.prototype.open = function (name, version) {
+             const q = own.open.call(this, name, version);
+             if (name === 'nostr_bbs_secure') q.addEventListener('success', () => { __connections[0]++; });
+             return q;
+         };
+         IDBDatabase.prototype.close = function () {
+             if (this.name === 'nostr_bbs_secure') __connections[1]++;
+             return close.call(this);
+         };",
+        "",
+        "",
+    )
+    .await;
+    let stored = result(&store(1)).await;
+    let forgotten = forget_app_key(&account(1)).await;
+    let left_open = js(
+        "IDBFactory.prototype.open = own.open;
+         IDBDatabase.prototype.close = window.__close;
+         return String(__connections[0] > 0 && __connections[0] - __connections[1]);",
+        "",
+        "",
+    )
+    .await;
+    stored.unwrap();
+    forgotten.unwrap();
+    assert_eq!(left_open, "0");
+}
+
 #[wasm_bindgen_test]
 async fn slow_storage_is_opened_once_to_remove_a_key() {
     let owner = Owner::new();
