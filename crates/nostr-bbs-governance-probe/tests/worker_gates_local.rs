@@ -136,7 +136,8 @@ fn a_sanctioned_admin_changes_no_pod() {
                         "{method}: {answered} {said}"
                     );
                 } else {
-                    let near = refusal != "blocked: account suspended" || listed;
+                    // Nobody suspended is let near a zone's files. An upload says why.
+                    let near = refusal != "blocked: account suspended" || listed || method == "PUT";
                     let why = if near { &refusal } else { "Forbidden" };
                     assert_eq!(
                         (answered, &said["error"]),
