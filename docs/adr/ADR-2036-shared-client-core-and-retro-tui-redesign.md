@@ -4,7 +4,7 @@ title: Extract shared nostr-bbs-client-core engine and re-imagine the retro BBS 
 date: 2026-11-26
 decision_status: accepted
 implementation_status: complete
-activation_status: staged
+activation_status: live
 supersedes: [ADR-2008]
 superseded_by: []
 verified_commit: branch retro-bbs/integration (4e14871 merged with fix/forum-navigation 9339a11, plus the integration fixes under Verification); not 3d6d557, the main commit 4e14871 was cut from, which does not contain this change
@@ -13,8 +13,8 @@ owner: jjohare
 review_trigger: first production deployment and real-phone touch/viewport verification of the rebuilt /community/bbs/ bundle; any future divergence in protocol stores between forum-client and bbs-client; any future remote-signer or hardware-signer backend added to nostr-bbs-client-core::auth
 repo: nostr-rust-forum
 domain: BASELINE-architecture.md
-evidence_class: source+test
-acceptance_boundary: Established on branch retro-bbs/integration, not on 4e14871 as first committed — cargo fmt --check, clippy -D warnings (workspace, all targets and features; and the three client crates on wasm32-unknown-unknown), cargo check --workspace on wasm32, cargo test --workspace --all-targets --all-features, rustdoc -D warnings, the forum's node tests and table3d recorded-hand test, anti-drift-lint.sh, identity-vector parity, config validation, the ADR frontmatter, evidence and ratchet checks, cargo-deny 0.22.1, and release trunk builds of both clients whose static JS module graphs resolve with no missing file. Not established — live browser or phone rendering, iOS Safari standalone PWA rebind against a live relay, the BBS start-up relay-scope check against production storage, or a production Cloudflare Pages deployment (which also needs the website deploy changes listed under Verification).
+evidence_class: source+test+deployment
+acceptance_boundary: Established on branch retro-bbs/integration, not on 4e14871 as first committed — cargo fmt --check, clippy -D warnings (workspace, all targets and features; and the three client crates on wasm32-unknown-unknown), cargo check --workspace on wasm32, cargo test --workspace --all-targets --all-features, rustdoc -D warnings, the forum's node tests and table3d recorded-hand test, anti-drift-lint.sh, identity-vector parity, config validation, the ADR frontmatter, evidence and ratchet checks, cargo-deny 0.22.1, and release trunk builds of both clients whose static JS module graphs resolve with no missing file. Not established — live browser or phone rendering, iOS Safari standalone PWA rebind against a live relay, or the BBS start-up relay-scope check against production storage. Both web clients built from 5351e7d9, v1.0.0-beta.31, were deployed on 31 December 2026 (dreamlab-ai-website run 52952374621).
 ---
 
 # ADR-2036 — Extract shared `nostr-bbs-client-core` engine and re-imagine the retro BBS client as a responsive desktop and mobile TUI

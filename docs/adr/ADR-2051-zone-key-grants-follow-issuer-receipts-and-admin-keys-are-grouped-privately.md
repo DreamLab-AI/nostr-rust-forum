@@ -4,15 +4,15 @@ title: Zone-key grants follow the issuing admin's invite receipts, and admins gr
 date: 2026-12-20
 decision_status: accepted
 implementation_status: complete
-activation_status: staged
+activation_status: live
 supersedes: []
 superseded_by: []
 verified_commit: "3537801d (worktree HEAD on fix/estate-audit-2026-12-20, three commits past 9b551c1d; read from source on 20 December 2026, nothing built or run)"
 owner: jjohare
 review_trigger: any change to who may deliver a zone key (the first-grant gate in zone_crypto/auto_grant.rs); a second source of receipts besides the auth worker; a proposal to let a group link change access, authorship or decryption; a deployment of the auth worker that serves GET /api/invites/receipts
 repo: nostr-rust-forum
-evidence_class: source
-acceptance_boundary: Source on main shows the auth worker's single-use zone invitation redemption and receipt endpoint, the client's use of a receipt to approve exactly one zone and recipient, and the admin-only group table and its route. It does not establish that any deployment runs this auth worker and client, that the two additive tables exist in a live database, or that an invitee has received a key through this path, and no test was run for this record. activation_status is staged on that basis. It extends the ADR-2016 amendment of 14 December 2026 and does not replace it; the owner accepted the decision on 2026-12-20.
+evidence_class: source+deployment
+acceptance_boundary: Source on main shows the auth worker's single-use zone invitation redemption and receipt endpoint, the client's use of a receipt to approve exactly one zone and recipient, and the admin-only group table and its route. It does not establish that the two additive tables exist in a live database, or that an invitee has received a key through this path, and no test was run for this record. It extends the ADR-2016 amendment of 14 December 2026 and does not replace it; the owner accepted the decision on 2026-12-20. The auth worker deployed on 30 December 2026 (dreamlab-ai-website run 52738431007) was built from e3957886, which contains this, and both web clients built from 5351e7d9, v1.0.0-beta.31, were deployed on 31 December 2026 (dreamlab-ai-website run 52952374621).
 ---
 
 # ADR-2051 — Zone-key grants follow the issuing admin's invite receipts, and admins group a member's keys privately
