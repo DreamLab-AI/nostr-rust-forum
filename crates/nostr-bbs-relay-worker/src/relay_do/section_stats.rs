@@ -54,20 +54,28 @@
 //! roots through migration 0017's partial index (until it is applied, a
 //! walk of at most [`ROOTS_VISIT_CAP`] topic-marked rows that reports
 //! `truncated` when it stops). [`COUNTS_SQL`] reads the reply counts the
-//! database keeps (ADR-2057, [`crate::topic_counts`]). One [`stats_sql`]
-//! statement per [`STATS_BATCH`] ids gives each id its last activity (a walk
-//! of at most [`ACTIVITY_WALK_ROWS`] `e`-tag rows). A topic is counted live
-//! only the first time it is listed, while it has replies that expire or
-//! something naming it is dated ahead of the relay's clock: a walk of at most
-//! [`COUNT_VISIT_CAP`] rows (past it `null`), until [`COUNT_BUDGET`] such rows
-//! have been visited. Every walk counts the messages of the channel that it
-//! visits, not only the ones that qualify, so edits cannot make an answer
-//! expensive. Whatever else names a topic does not count towards those limits
+//! database keeps (ADR-2057, [`crate::topic_counts`]). For the rest every
+//! topic gets a first look ([`NEAR_ACTIVITY`], [`NEAR_COUNT`]), and those it
+//! does not settle a second ([`DEEP_ACTIVITY`], [`DEEP_COUNT`]). What that
+//! does not settle either is unknown, `null`.
+//!
+//! The whole answer is worked out within [`ANSWER_ROWS_BUDGET`] rows: a
+//! [`Meter`] is charged with what the database says each statement read, and
+//! once the budget is used up no other statement is begun, and the figures
+//! still missing are `null`. No statement can read more than
+//! [`STATEMENT_ROWS_MAX`], so [`ANSWER_ROWS_CEILING`] holds for any section.
+//! Counts taken on the way are kept, so the next answer goes on from there.
+//!
+//! A post is judged by its first two tags when it is written as the clients
+//! write it, whatever follows them. Any other is taken apart only when its
+//! tags are few ([`few_tags`]); a figure that depends on one that is not is
+//! unknown, never wrong.
+//!
+//! Walks count towards their limits only messages of the channel
 //! ([`counts_towards_limit`]); [`WALK_ROWS_MAX`] bounds what one walk reads in
-//! all. A section of
-//! 300 topics costs 5 statements. Answers are memoised per channel for
-//! [`MEMO_TTL_SECS`] (admission is decided before the memo is read), one
-//! computation per channel runs at a time with every concurrent reader
+//! all. Answers, and failures, are memoised per channel for [`MEMO_TTL_SECS`]
+//! from when they are ready (admission is decided before the memo is read),
+//! one computation per channel runs at a time with every concurrent reader
 //! waiting for it, and at most [`MAX_CONCURRENT`] run at once.
 
 use std::collections::{HashMap, HashSet};
@@ -80,7 +88,7 @@ use super::nip_handlers::{channel_read_decision_for, ReadDecision, ViewerContext
     allow(unused_imports, reason = "SQL is run through D1 only")
 )]
 use super::post_rules::{
-    expired, has_sealed, has_tag, is_edit, marked_e, own_channel, sealed_inner, SEALED_COLUMN,
+    expired, has_tag, is_edit, marked_e, own_channel, sealed_inner, SEALED_TAGS,
 };
 use super::single_flight;
 use crate::trust::ZoneLookupError;
@@ -96,35 +104,103 @@ pub(crate) const VERSION: u32 = 1;
 /// sets `truncated`; the roots kept are the most recently created.
 pub(crate) const MAX_TOPICS: usize = 1_000;
 
-/// Most `e`-tag rows one root's last-activity walk visits (newest first), of
-/// those that are messages of the channel ([`counts_towards_limit`]). A walk that
-/// meets this many without finding a reply (edits, say) reports the last
-/// activity as unknown rather than reading further.
-pub(crate) const ACTIVITY_WALK_ROWS: i64 = 256;
+/// How far one walk over the rows naming a topic goes, newest first: `counted`
+/// messages of the channel ([`counts_towards_limit`]), and `rows` rows whoever may
+/// read them. A walk that reaches either end without its answer has none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Reach {
+    pub(crate) counted: u64,
+    pub(crate) rows: u64,
+}
 
-/// Most `e`-tag rows one id's count walk visits, counted the same way. A topic
-/// with more messages naming it (replies, but also edits) reports its count as
-/// unknown (`null`); the per-topic COUNT, snapshotted for big topics,
-/// still supplies it.
+/// The first look at every topic, for its last activity and for its replies.
+pub(crate) const NEAR_ACTIVITY: Reach = Reach {
+    counted: 8,
+    rows: 64,
+};
+/// See [`NEAR_ACTIVITY`].
+pub(crate) const NEAR_COUNT: Reach = Reach {
+    counted: 64,
+    rows: 64,
+};
+
+/// The second look, for the topics the first one did not settle. What it does not
+/// settle either is unknown.
+pub(crate) const DEEP_ACTIVITY: Reach = Reach {
+    counted: 256,
+    rows: WALK_ROWS_MAX,
+};
+/// See [`DEEP_ACTIVITY`].
+pub(crate) const DEEP_COUNT: Reach = Reach {
+    counted: COUNT_VISIT_CAP,
+    rows: WALK_ROWS_MAX,
+};
+
+/// Most messages of the channel one topic's count visits. A topic with more messages
+/// naming it (replies, but also edits) reports its count as unknown (`null`); the
+/// per-topic COUNT still supplies it.
 pub(crate) const COUNT_VISIT_CAP: u64 = 1_000;
 
-/// Most `e`-tag rows one walk reads, whoever may read them. Past it a walk that
-/// has not found its answer has none: the figure is unknown, as at the other two
-/// limits.
-pub(crate) const WALK_ROWS_MAX: i64 = 4_000;
+/// Most `e`-tag rows one walk reads, whoever may read them.
+pub(crate) const WALK_ROWS_MAX: u64 = 4_000;
 
-/// The longest `tags` text, in bytes, not characters, of a message read to see where it is
-/// filed before it counts towards a limit ([`counts_towards_limit`]). A post of
-/// the forum has a few hundred.
+/// The longest `tags` text, in bytes, not characters, that is read tag by tag. A post
+/// of the forum has a few hundred.
 pub(crate) const TAGS_READ_MAX: usize = 2_000;
 
-/// Count rows visited per answer, across topics, before counting stops (the
-/// remaining batches report activity only). Checked between statements.
-pub(crate) const COUNT_BUDGET: u64 = 20_000;
+/// The most tags read one by one, for a post not written as the clients write it.
+pub(crate) const TAGS_READ_COUNT: u64 = 16;
 
-/// Ids per [`stats_sql`] statement (bound as one JSON array). For each id one
-/// statement runs at most six walks, of at most [`WALK_ROWS_MAX`] rows each.
+/// Rows one answer may read before it stops asking: what it has not found by then
+/// is unknown. Checked before each statement, so an answer reads at most this and
+/// one statement more ([`ANSWER_ROWS_CEILING`]).
+pub(crate) const ANSWER_ROWS_BUDGET: u64 = 1_500_000;
+
+/// The most rows one statement here may read, whatever is stored.
+pub(crate) const STATEMENT_ROWS_MAX: u64 = 1_000_000;
+
+/// The most rows one answer reads, whatever is stored.
+pub(crate) const ANSWER_ROWS_CEILING: u64 = ANSWER_ROWS_BUDGET + STATEMENT_ROWS_MAX;
+
+/// Rows read for a message that counts: its row again, and at most six passes over
+/// its tags, each of which D1 counts as one row for a tag and one or two more.
+const COUNTED_ROWS: u64 = 1 + 6 * (TAGS_READ_COUNT + 2);
+
+/// The most rows one topic's last activity costs: the walk, and when it found nothing
+/// the walk again to see whether it had come to an end.
+const fn activity_rows(r: Reach) -> u64 {
+    7 * r.rows + r.counted * COUNTED_ROWS
+}
+
+/// The most rows one topic's count costs, stored or not.
+const fn count_rows(r: Reach) -> u64 {
+    4 * r.rows + r.counted * COUNTED_ROWS
+}
+
+/// Topics per statement of the first look (bound as one JSON array).
 pub(crate) const STATS_BATCH: usize = 100;
+/// Topics per statement of the second look.
+pub(crate) const DEEP_ACTIVITY_BATCH: usize = 16;
+/// See [`DEEP_ACTIVITY_BATCH`].
+pub(crate) const DEEP_COUNT_BATCH: usize = 8;
+
+/// The most rows the roots statements read for a channel.
+const ROOTS_ROWS: u64 = ROOTS_READ_MAX as u64 * (2 + COUNTED_ROWS) + 4 * ROOTS_VISIT_CAP as u64;
+
+/// The most rows [`COUNTS_SQL`] reads: a few for each id, of which a topic has two
+/// at most.
+const COUNTS_ROWS: u64 = 5 * 2 * (MAX_TOPICS as u64 + 1);
+
+const _: () = {
+    assert!(STATS_BATCH as u64 * activity_rows(NEAR_ACTIVITY) <= STATEMENT_ROWS_MAX);
+    assert!(STATS_BATCH as u64 * count_rows(NEAR_COUNT) <= STATEMENT_ROWS_MAX);
+    assert!(DEEP_ACTIVITY_BATCH as u64 * activity_rows(DEEP_ACTIVITY) <= STATEMENT_ROWS_MAX);
+    assert!(DEEP_COUNT_BATCH as u64 * count_rows(DEEP_COUNT) <= STATEMENT_ROWS_MAX);
+    assert!(ROOTS_ROWS <= STATEMENT_ROWS_MAX);
+    assert!(COUNTS_ROWS <= STATEMENT_ROWS_MAX);
+    assert!(ANSWER_ROWS_CEILING == 2_500_000);
+    assert!(LISTING_ROWS_BUDGET + ROOTS_ROWS < ANSWER_ROWS_BUDGET);
+};
 
 /// Most section-stats computations running at once in this isolate, across
 /// channels (one per channel by single flight).
@@ -138,7 +214,16 @@ pub(crate) const INDEX_RETRY_SECS: u64 = 600;
 /// while migration 0017's index is absent); hitting it sets `truncated`.
 pub(crate) const ROOTS_VISIT_CAP: usize = 20_000;
 
-/// How long a computed answer is reused for the same channel, in seconds.
+/// Most messages of the channel marked as topics that one statement looks at to find
+/// its topic roots.
+pub(crate) const ROOTS_READ_MAX: usize = 2_000;
+
+/// The roots are looked for until so many rows were read. When some were not looked at
+/// by then, the answer is `truncated`.
+pub(crate) const LISTING_ROWS_BUDGET: u64 = 400_000;
+
+/// How long an answer, or the failure to compute one, is reused for the same channel,
+/// in seconds from the end of the computation.
 pub(crate) const MEMO_TTL_SECS: u64 = 30;
 
 /// The answer's per-topic field order.
@@ -237,115 +322,198 @@ fn counts_towards_limit() -> String {
     )
 }
 
-/// The first [`WALK_ROWS_MAX`] tag rows naming `value`, newest first.
+/// The first `rows` tag rows naming `value`, newest first.
 #[cfg_attr(
     not(any(test, target_arch = "wasm32")),
     allow(dead_code, reason = "SQL is run through D1 only")
 )]
-fn rows_naming(value: &str, when: &str) -> String {
+fn rows_naming(value: &str, when: &str, rows: &str) -> String {
     format!(
         "SELECT t.event_id AS event_id, t.created_at AS created_at FROM event_tags t \
          WHERE t.name = 'e' AND t.value = {value}{when} \
-         ORDER BY t.created_at DESC, t.event_id DESC LIMIT {WALK_ROWS_MAX}"
+         ORDER BY t.created_at DESC, t.event_id DESC LIMIT {rows}"
     )
 }
 
 /// The newest messages naming `value` that are filed in channel `?1`
-/// ([`counts_towards_limit`]), at most `limit`, among [`rows_naming`]. It has no
+/// ([`counts_towards_limit`]), at most `counted`, among [`rows_naming`]. It has no
 /// order of its own: the join is in the order of those rows (`CROSS JOIN` fixes
 /// which is the outer), and to sort them again would read them all.
 #[cfg_attr(
     not(any(test, target_arch = "wasm32")),
     allow(dead_code, reason = "SQL is run through D1 only")
 )]
-fn walk_sql(value: &str, when: &str, limit: &str) -> String {
+fn walk_sql(value: &str, when: &str, counted: &str, rows: &str) -> String {
     format!(
         "SELECT named.event_id AS eid \
          FROM ({}) named CROSS JOIN events o ON o.id = named.event_id \
-         WHERE {} LIMIT {limit}",
-        rows_naming(value, when),
+         WHERE {} LIMIT {counted}",
+        rows_naming(value, when, rows),
         counts_towards_limit()
     )
 }
 
-/// `limit` when so many rows name `value` that a walk may have stopped before the
-/// end of them, else `rows`: what a walk that did not see all says it visited.
+/// `counted` when so many rows name `value` that a walk may have stopped before the
+/// end of them, else `seen`: what a walk that did not see all says it visited.
 #[cfg_attr(
     not(any(test, target_arch = "wasm32")),
     allow(dead_code, reason = "SQL is run through D1 only")
 )]
-fn visited_sql(value: &str, when: &str, limit: &str, rows: &str) -> String {
+fn visited_sql(value: &str, when: &str, counted: &str, rows: &str, seen: &str) -> String {
     format!(
-        "CASE WHEN (SELECT COUNT(*) FROM ({})) >= {WALK_ROWS_MAX} THEN {limit} ELSE {rows} END",
-        rows_naming(value, when)
+        "CASE WHEN (SELECT COUNT(*) FROM ({})) >= {rows} THEN {counted} ELSE {seen} END",
+        rows_naming(value, when, rows)
     )
 }
 
-/// Whether `r` is a reply to `value` in channel `?1`, expired or not. The
-/// triggers of [`crate::topic_counts`] apply the same rule.
+/// Whether the tags of `alias` are few and short enough to be read one by one.
+pub(crate) fn few_tags(alias: &str) -> String {
+    format!(
+        "octet_length({alias}.tags) <= {TAGS_READ_MAX} \
+         AND json_array_length({alias}.tags) <= {TAGS_READ_COUNT}"
+    )
+}
+
+/// Whether the text `"name"` is nowhere in the tags of `alias`, so that no tag has
+/// that name or marker. (The relay writes the column itself, without escapes.)
 #[cfg_attr(
     not(any(test, target_arch = "wasm32")),
     allow(dead_code, reason = "SQL is run through D1 only")
 )]
-fn is_reply(value: &str) -> String {
+fn without(alias: &str, name: &str) -> String {
+    format!("instr({alias}.tags, '\"{name}\"') = 0")
+}
+
+/// Whether `r` is a reply to `value` in channel `?1`: 1, 0, or NULL when that is not
+/// looked into. `and`: a further condition, on the tags read one by one. The triggers
+/// of [`crate::topic_counts`] apply the same rule.
+///
+/// The clients write the channel first, marked `root`, and the topic second, marked
+/// `reply`. The first `root` mark decides where a post is filed, so one that begins
+/// with another channel's is no reply here, nor is one without any `reply` mark; and
+/// one written as the clients do is judged by those two tags, as long as nothing says
+/// it is an edit or expires. All that holds however many tags follow. Any other post
+/// is read tag by tag when it has few tags, and is not looked into when it has many.
+#[cfg_attr(
+    not(any(test, target_arch = "wasm32")),
+    allow(dead_code, reason = "SQL is run through D1 only")
+)]
+fn reply_or_unknown(value: &str, and: &str) -> String {
+    let filed =
+        "json_extract(r.tags, '$[0][0]') = 'e' AND json_extract(r.tags, '$[0][3]') = 'root'";
     format!(
-        "r.kind = 42 AND {} = ?1 AND {} = {value} AND NOT {}",
+        "CASE WHEN {} THEN 0 \
+         WHEN {filed} AND json_extract(r.tags, '$[0][1]') IS NOT ?1 THEN 0 \
+         WHEN {filed} AND json_extract(r.tags, '$[1][0]') = 'e' \
+              AND json_extract(r.tags, '$[1][3]') = 'reply' AND {} AND {} \
+         THEN json_extract(r.tags, '$[1][1]') IS {value} \
+         WHEN {} THEN COALESCE({} = ?1 AND {} = {value} AND NOT {}{and}, 0) END",
+        without("r", "reply"),
+        without("r", "edit"),
+        without("r", "expiration"),
+        few_tags("r"),
         own_channel("r"),
         marked_e("r", "reply"),
         is_edit("r"),
     )
 }
 
-/// Whether `r` is a reply to `value` in channel `?1` at time `?2`.
+/// [`reply_or_unknown`] for a reply that has not expired at `?2`.
 #[cfg_attr(
     not(any(test, target_arch = "wasm32")),
     allow(dead_code, reason = "SQL is run through D1 only")
 )]
-fn qualifies(value: &str) -> String {
-    format!("{} AND NOT {}", is_reply(value), expired("r", "?2"))
+fn reply_now(value: &str) -> String {
+    reply_or_unknown(value, &format!(" AND NOT {}", expired("r", "?2")))
 }
 
+/// Whether `r` carries a tag `name`; `else_` when that is not looked into.
 #[cfg_attr(
     not(any(test, target_arch = "wasm32")),
     allow(dead_code, reason = "SQL is run through D1 only")
 )]
-/// The checks a candidate root row `ev` must pass for channel `?1` at `?2`.
-fn root_shape() -> String {
+fn carries(alias: &str, name: &str, else_: &str) -> String {
     format!(
-        "ev.kind = 42 AND {} = ?1 AND {} IS NULL AND NOT {}",
+        "CASE WHEN {} THEN 0 WHEN {} THEN {} ELSE {else_} END",
+        without(alias, name),
+        few_tags(alias),
+        has_tag(alias, name)
+    )
+}
+
+/// The checks a candidate root row `ev` must pass for channel `?1` at `?2`: 1, 0, or
+/// NULL when that is not looked into (as [`reply_or_unknown`]).
+#[cfg_attr(
+    not(any(test, target_arch = "wasm32")),
+    allow(dead_code, reason = "SQL is run through D1 only")
+)]
+fn root_or_unknown() -> String {
+    format!(
+        "CASE WHEN json_extract(ev.tags, '$[0][0]') = 'e' \
+              AND json_extract(ev.tags, '$[0][3]') = 'root' AND {} AND {} \
+         THEN json_extract(ev.tags, '$[0][1]') = ?1 \
+         WHEN json_extract(ev.tags, '$[1][0]') = 'e' \
+              AND json_extract(ev.tags, '$[1][3]') = 'reply' THEN 0 \
+         WHEN {} THEN COALESCE({} = ?1 AND {} IS NULL AND NOT {}, 0) END",
+        without("ev", "reply"),
+        without("ev", "expiration"),
+        few_tags("ev"),
         marked_e("ev", "root"),
         marked_e("ev", "reply"),
         expired("ev", "?2"),
     )
 }
 
-/// The channel's topic roots through migration 0017's partial index (topic
-/// roots only, keyed by the first tag's value): `?1` channel, `?2` now, `?3`
-/// row limit. Reads this channel's roots and nothing else. Fails with "no
-/// such index" while 0017 is not applied; [`compute`] then uses
-/// [`roots_walk_sql`]. Columns `id`, `created_at`, `pubkey`, `sealed`,
-/// `walked` (always NULL here).
+/// The columns of a candidate root: `root` is [`root_or_unknown`]. A `sealed` that is
+/// not looked into makes the row one too.
+#[cfg_attr(
+    not(any(test, target_arch = "wasm32")),
+    allow(dead_code, reason = "SQL is run through D1 only")
+)]
+fn root_columns() -> String {
+    let unread = format!(
+        "NOT ({}) AND NOT ({})",
+        without("ev", "sealed"),
+        few_tags("ev")
+    );
+    format!(
+        "ev.id AS id, ev.created_at AS created_at, ev.pubkey AS pubkey, \
+         CASE WHEN {} THEN '[]' WHEN {} THEN {SEALED_TAGS} END AS sealed, \
+         CASE WHEN {unread} THEN NULL ELSE {} END AS root",
+        without("ev", "sealed"),
+        few_tags("ev"),
+        root_or_unknown()
+    )
+}
+
+/// The channel's messages marked as topics, through migration 0017's partial index
+/// (keyed by the first tag's value), newest first: `?1` channel, `?2` now, `?3` row
+/// limit, and those before the message of second `?4` and id `?5`. Reads this
+/// channel's and nothing else. Fails with "no such index" while 0017 is not
+/// applied; [`compute`] then uses [`roots_walk_sql`]. Columns `id`, `created_at`,
+/// `pubkey`, `sealed`, `root`, `walked` (always NULL here).
 #[cfg_attr(
     not(any(test, target_arch = "wasm32")),
     allow(dead_code, reason = "SQL is run through D1 only")
 )]
 pub(crate) fn roots_indexed_sql() -> String {
     format!(
-        "SELECT ev.id AS id, ev.created_at AS created_at, ev.pubkey AS pubkey, {SEALED_COLUMN}, \
-         NULL AS walked \
+        "SELECT {}, NULL AS walked \
          FROM events ev INDEXED BY idx_events_topic_root_channel \
          WHERE ev.kind = 42 AND instr(ev.tags, '[\"t\",\"topic\"]') > 0 \
-           AND json_extract(ev.tags, '$[0][1]') = ?1 AND {} \
+           AND json_extract(ev.tags, '$[0][1]') = ?1 \
+           AND (ev.created_at, ev.id) < (?4, ?5) \
          ORDER BY ev.created_at DESC, ev.id DESC LIMIT ?3",
-        root_shape()
+        root_columns()
     )
 }
 
 /// The fallback without the index: the relay's topic-marked rows newest
-/// first, at most `?4` of them ([`ROOTS_VISIT_CAP`]), kept when they are
-/// this channel's roots: `?1` channel, `?2` now, `?3` row limit. Always one
+/// first, at most `?4` of them ([`ROOTS_VISIT_CAP`]), kept when they name
+/// this channel: `?1` channel, `?2` now, `?3` row limit, and those before the message
+/// of second `?5` and id `?6`. Always one
 /// row at least: `walked` (rows visited) on every row, and a row with a
-/// NULL `id` when no root was found.
+/// NULL `id` when none was found.
 #[cfg_attr(
     not(any(test, target_arch = "wasm32")),
     allow(dead_code, reason = "SQL is run through D1 only")
@@ -353,75 +521,73 @@ pub(crate) fn roots_indexed_sql() -> String {
 pub(crate) fn roots_walk_sql() -> String {
     let walk = "SELECT t.event_id AS eid, t.created_at AS tat FROM event_tags t \
                 WHERE t.name = 't' AND t.value = 'topic' \
+                  AND (t.created_at, t.event_id) < (?5, ?6) \
                 ORDER BY t.created_at DESC, t.event_id DESC LIMIT ?4";
     format!(
         "SELECT rt.id AS id, rt.created_at AS created_at, rt.pubkey AS pubkey, rt.sealed AS sealed, \
-         (SELECT COUNT(*) FROM ({walk})) AS walked \
+         rt.root AS root, (SELECT COUNT(*) FROM ({walk})) AS walked \
          FROM (SELECT 1) one LEFT JOIN ( \
-           SELECT ev.id AS id, ev.created_at AS created_at, ev.pubkey AS pubkey, {SEALED_COLUMN}, \
-                  wk.tat AS tat \
+           SELECT {} \
            FROM ({walk}) wk CROSS JOIN events ev ON ev.id = wk.eid \
            WHERE EXISTS (SELECT 1 FROM event_tags c \
                          WHERE c.name = 'e' AND c.value = ?1 AND c.event_id = ev.id) \
-             AND {} \
-           ORDER BY wk.tat DESC, ev.id DESC LIMIT ?3) rt ON 1",
-        root_shape()
+             AND ev.kind = 42 \
+           LIMIT ?3) rt ON 1",
+        root_columns()
     )
 }
 
-/// Each id's newest reply and, when `with_counts`, its reply count, in one
-/// statement: `?1` channel, `?2` now, `?3` JSON array of ids, `?4` activity
-/// walk limit ([`ACTIVITY_WALK_ROWS`]), `?5` count walk limit
-/// ([`COUNT_VISIT_CAP`]). Every walk reads the `e`-tag rows naming the id
-/// newest first on `idx_event_tags_time` and stops at its limit of messages of the
-/// channel ([`counts_towards_limit`]); other rows are passed over, up to
-/// [`WALK_ROWS_MAX`] rows in all. Columns: `v`; `last` (`[created_at, pubkey,
-/// sealed]` of the newest reply within the activity walk, or NULL);
-/// `walked` (activity rows visited, only when `last` is NULL); `n` (replies
-/// within the count walk) and `visited` (count rows visited), NULL without
-/// counts.
+/// Each id's newest reply: `?1` channel, `?2` now, `?3` JSON array of ids, `?4` and
+/// `?5` the walk's [`Reach`]. The walk reads the `e`-tag rows naming the id newest
+/// first on `idx_event_tags_time`, so its first reply is the newest and the rest of
+/// it is not read. Columns: `v`; `last` (`[created_at, pubkey, sealed]` of the newest
+/// reply, `[]` when a message that was not looked into comes before one, NULL when
+/// the walk found neither); `walked` (messages visited, only when `last` is NULL).
 #[cfg_attr(
     not(any(test, target_arch = "wasm32")),
     allow(dead_code, reason = "SQL is run through D1 only")
 )]
-pub(crate) fn stats_sql(with_counts: bool) -> String {
-    // The walk is newest first, so its first reply is the newest, and the rest of
-    // it is not read.
-    let walk = |v: &str, lim: &str| walk_sql(v, "", lim);
-    let visited = |v: &str, when: &str, lim: &str| {
-        let rows = format!("(SELECT COUNT(*) FROM ({}))", walk_sql(v, when, lim));
-        visited_sql(v, when, lim, &rows)
-    };
-    // The count is as of `?2` (the answer's `as_of`), like COUNT's `until`:
-    // the client adds replies dated after it, so one dated ahead of the
-    // relay's clock must not be in both.
-    let by_now = " AND t.created_at <= ?2";
-    let counts = if with_counts {
-        format!(
-            "(SELECT COUNT(*) FROM ({}) y CROSS JOIN events r ON r.id = y.eid WHERE {}) AS n, \
-             {} AS visited",
-            walk_sql("jv.value", by_now, "?5"),
-            qualifies("jv.value"),
-            visited("jv.value", by_now, "?5"),
-        )
-    } else {
-        // ?5 stays bound (D1 and SQLite refuse an unused binding).
-        "NULL AS n, 0 * ?5 AS visited".to_string()
-    };
+pub(crate) fn activity_sql() -> String {
+    let seen = format!(
+        "(SELECT COUNT(*) FROM ({}))",
+        walk_sql("a.v", "", "?4", "?5")
+    );
     format!(
-        "SELECT a.v AS v, a.last AS last, \
-         CASE WHEN a.last IS NULL THEN {} ELSE 0 END AS walked, \
-         a.n AS n, a.visited AS visited \
+        "SELECT a.v AS v, a.last AS last, CASE WHEN a.last IS NULL THEN {} ELSE 0 END AS walked \
          FROM (SELECT jv.value AS v, \
-           (SELECT json_array(r.created_at, r.pubkey, {}) \
-              FROM ({}) x CROSS JOIN events r ON r.id = x.eid \
-              WHERE {} LIMIT 1) AS last, \
-           {counts} \
+           (SELECT CASE WHEN q.reply IS NULL THEN '[]' \
+                        ELSE json_array(q.created_at, q.pubkey, q.sealed) END \
+              FROM (SELECT r.created_at AS created_at, r.pubkey AS pubkey, {} AS sealed, \
+                           {} AS reply \
+                    FROM ({}) x CROSS JOIN events r ON r.id = x.eid) q \
+              WHERE q.reply IS NOT 0 LIMIT 1) AS last \
            FROM json_each(?3) jv) a",
-        visited("a.v", "", "?4"),
-        has_sealed("r"),
-        walk("jv.value", "?4"),
-        qualifies("jv.value"),
+        visited_sql("a.v", "", "?4", "?5", &seen),
+        carries("r", "sealed", "1"),
+        reply_now("jv.value"),
+        walk_sql("jv.value", "", "?4", "?5"),
+    )
+}
+
+/// Each id's replies as of `?2`, counted from the messages: binds as [`activity_sql`].
+/// The count is as of the answer's `as_of`, like COUNT's `until`: the client adds
+/// replies dated after it, so one dated ahead of the relay's clock must not be in
+/// both. Columns: `v`; `n`, NULL when the walk did not see all or one message was not
+/// looked into.
+#[cfg_attr(
+    not(any(test, target_arch = "wasm32")),
+    allow(dead_code, reason = "SQL is run through D1 only")
+)]
+pub(crate) fn live_counts_sql() -> String {
+    let by_now = " AND t.created_at <= ?2";
+    format!(
+        "SELECT jv.value AS v, (SELECT CASE WHEN {} >= ?4 OR COUNT(q.reply) < COUNT(*) \
+                THEN NULL ELSE TOTAL(q.reply) END \
+           FROM (SELECT {} AS reply FROM ({}) y CROSS JOIN events r ON r.id = y.eid) q) AS n \
+         FROM json_each(?3) jv",
+        visited_sql("jv.value", by_now, "?4", "?5", "COUNT(*)"),
+        reply_now("jv.value"),
+        walk_sql("jv.value", by_now, "?4", "?5"),
     )
 }
 
@@ -443,9 +609,10 @@ pub(crate) const COUNTS_SQL: &str = "SELECT jv.value AS v, \
      LEFT JOIN topic_reply_counts c ON c.topic = jv.value AND c.channel = ?1";
 
 /// Count and store the ids in `?2` (JSON array) that have no row yet for
-/// channel `?1`, each by a walk of at most `?3` ([`COUNT_VISIT_CAP`]) rows
-/// naming it. One statement, so no write falls between the count and the row
-/// the triggers then keep; a row stored meanwhile stands.
+/// channel `?1`, each by a walk of [`Reach`] `?3`, `?4`. One statement, so no write
+/// falls between the count and the row the triggers then keep; a row stored
+/// meanwhile stands. An id the walk does not settle gets no row, or with `?5` = 1 the
+/// one that says it cannot be counted.
 #[cfg_attr(
     not(any(test, target_arch = "wasm32")),
     allow(dead_code, reason = "SQL is run through D1 only")
@@ -453,20 +620,22 @@ pub(crate) const COUNTS_SQL: &str = "SELECT jv.value AS v, \
 pub(crate) fn seed_sql() -> String {
     format!(
         "INSERT INTO topic_reply_counts (topic, channel, replies, expiring) \
-         WITH s AS MATERIALIZED (SELECT jv.value AS v, \
-           (SELECT json_array({}, TOTAL(q.reply), TOTAL(q.reply AND q.expires)) FROM ( \
-              SELECT CASE WHEN {} THEN 1 ELSE 0 END AS reply, {} AS expires \
-              FROM ({}) y LEFT JOIN events r ON r.id = y.eid) q) AS a \
+         WITH found AS MATERIALIZED (SELECT jv.value AS v, \
+           (SELECT json_array({} >= ?3 OR COUNT(q.reply) < COUNT(*), \
+                              TOTAL(q.reply), TOTAL(q.reply AND q.expires)) FROM ( \
+              SELECT {} AS reply, {} AS expires \
+              FROM ({}) y CROSS JOIN events r ON r.id = y.eid) q) AS a \
            FROM json_each(?2) jv) \
-         SELECT s.v, ?1, \
-           CASE WHEN json_extract(s.a, '$[0]') >= ?3 THEN NULL \
-                ELSE CAST(json_extract(s.a, '$[1]') - json_extract(s.a, '$[2]') AS INTEGER) END, \
-           CAST(json_extract(s.a, '$[2]') AS INTEGER) \
-         FROM s WHERE true ON CONFLICT (topic, channel) DO NOTHING",
-        visited_sql("jv.value", "", "?3", "COUNT(*)"),
-        is_reply("jv.value"),
-        has_tag("r", "expiration"),
-        walk_sql("jv.value", "", "?3"),
+         SELECT found.v, ?1, \
+           CASE WHEN json_extract(found.a, '$[0]') THEN NULL \
+                ELSE CAST(json_extract(found.a, '$[1]') - json_extract(found.a, '$[2]') AS INTEGER) END, \
+           CAST(json_extract(found.a, '$[2]') AS INTEGER) \
+         FROM found WHERE ?5 = 1 OR NOT json_extract(found.a, '$[0]') \
+         ON CONFLICT (topic, channel) DO NOTHING",
+        visited_sql("jv.value", "", "?3", "?4", "COUNT(*)"),
+        reply_or_unknown("jv.value", ""),
+        carries("r", "expiration", "0"),
+        walk_sql("jv.value", "", "?3", "?4"),
     )
 }
 
@@ -490,18 +659,25 @@ pub(crate) struct RootRow {
     pub(crate) pubkey: Option<String>,
     /// JSON array of the event's `sealed` tags.
     pub(crate) sealed: Option<String>,
+    /// Whether it is a root of the channel; NULL when that was not looked into.
+    pub(crate) root: Option<f64>,
     /// Topic-marked rows the fallback walk visited (NULL on the index path).
     pub(crate) walked: Option<f64>,
 }
 
-/// One row of [`stats_sql`].
+/// One row of [`activity_sql`].
 #[derive(Debug, Clone, Deserialize)]
-pub(crate) struct StatsRow {
+pub(crate) struct ActivityRow {
     pub(crate) v: String,
     pub(crate) last: Option<String>,
     pub(crate) walked: Option<f64>,
+}
+
+/// One row of [`live_counts_sql`].
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct LiveRow {
+    pub(crate) v: String,
     pub(crate) n: Option<f64>,
-    pub(crate) visited: Option<f64>,
 }
 
 /// One row of [`COUNTS_SQL`].
@@ -522,38 +698,66 @@ pub(crate) struct Parts {
     pub(crate) counts: bool,
 }
 
+/// A statement's rows, and how many rows the database says it read for them.
+pub(crate) type Read<T> = Result<(Vec<T>, Option<u64>), String>;
+
 /// The statements [`compute`] runs, so the pipeline is the same against D1
 /// and against SQLite in tests.
 #[allow(async_fn_in_trait)]
 pub(crate) trait StatsDb {
-    /// [`roots_indexed_sql`] when `indexed`, else [`roots_walk_sql`].
+    /// [`roots_indexed_sql`] when `indexed`, else [`roots_walk_sql`]: at most
+    /// [`ROOTS_READ_MAX`] rows, those before the message of second and id `before`.
     async fn roots(
         &self,
         channel: &str,
         now: u64,
-        limit: usize,
+        before: &(u64, String),
         indexed: bool,
-    ) -> Result<Vec<RootRow>, String>;
-    /// [`stats_sql`].
-    async fn stats(
-        &self,
-        channel: &str,
-        now: u64,
-        ids: &[String],
-        with_counts: bool,
-    ) -> Result<Vec<StatsRow>, String>;
+    ) -> Read<RootRow>;
+    /// [`activity_sql`].
+    async fn activity(&self, ch: &str, now: u64, ids: &[String], reach: Reach)
+        -> Read<ActivityRow>;
+    /// [`live_counts_sql`].
+    async fn live_counts(&self, ch: &str, now: u64, ids: &[String], reach: Reach) -> Read<LiveRow>;
     /// [`COUNTS_SQL`].
-    async fn counts(
+    async fn counts(&self, channel: &str, now: u64, ids: &[String]) -> Read<CountRow>;
+    /// [`seed_sql`]; `last`: an id the walk does not settle is stored as not
+    /// countable. Answers with the rows read.
+    async fn seed(
         &self,
         channel: &str,
-        now: u64,
         ids: &[String],
-    ) -> Result<Vec<CountRow>, String>;
-    /// [`seed_sql`]. The answer in hand does not need it, so a failure is only
-    /// logged: the next answer finds the ids uncounted and tries again.
-    async fn seed(&self, channel: &str, ids: &[String]);
+        reach: Reach,
+        last: bool,
+    ) -> Result<Option<u64>, String>;
     /// [`EXISTS_SQL`]: whether the section exists.
     async fn exists(&self, channel: &str) -> Result<bool, String>;
+}
+
+/// The rows one answer has read.
+#[derive(Debug, Default)]
+pub(crate) struct Meter {
+    pub(crate) rows: u64,
+}
+
+impl Meter {
+    /// Charge a statement: what the database says it read, or without that the most
+    /// it can read.
+    fn charge(&mut self, read: Option<u64>, most: u64) {
+        self.rows = self.rows.saturating_add(read.unwrap_or(most));
+    }
+
+    /// The rows of an answered statement, charged.
+    fn take<T>(&mut self, read: Read<T>, most: u64) -> Result<Vec<T>, String> {
+        let (rows, n) = read?;
+        self.charge(n, most);
+        Ok(rows)
+    }
+
+    /// Whether the answer may ask for more.
+    fn open(&self) -> bool {
+        self.rows < ANSWER_ROWS_BUDGET
+    }
 }
 
 /// One listed topic.
@@ -569,7 +773,7 @@ pub(crate) struct TopicStat {
     /// Author of that newest activity; `None` when it is unknown or a
     /// sealed envelope (whose outer author is the migrator, not the poster).
     pub(crate) last_pubkey: Option<String>,
-    /// Replies, exact; `None` past [`COUNT_VISIT_CAP`] or the budget.
+    /// Replies, exact; `None` past [`COUNT_VISIT_CAP`] or [`ANSWER_ROWS_BUDGET`].
     pub(crate) replies: Option<u64>,
     /// A sealed root's original id.
     pub(crate) original: Option<String>,
@@ -684,13 +888,13 @@ fn parse_last(s: &str) -> Option<Newest> {
     Some((ts, pk, sealed))
 }
 
-/// What one id's walks found.
-struct Found {
-    /// The activity walk ran out of rows without a reply.
-    exhausted: bool,
-    last: Option<Newest>,
-    /// Replies, stored or counted live; `None` when neither gave a figure.
-    replies: Option<u64>,
+/// What is known of one id's newest reply.
+enum Newer {
+    /// Nothing: its walk came to no end, or it was never asked.
+    Unknown,
+    /// It has none.
+    None,
+    Reply(Newest),
 }
 
 /// The answer for a request refused a computation slot (all
@@ -712,47 +916,73 @@ pub(crate) fn index_missing(err: &str) -> bool {
     err.contains("no such index") || err.contains("no query solution")
 }
 
+/// Before the newest message there can be, as a second and an id.
+const NEWEST: (u64, String) = (1 << 53, String::new());
+
 /// Compute the answer for `channel` at `now`; `None` when the section does
 /// not exist. `with`: the optional schema to try first (the caller remembers
 /// what was missing). Returns the answer and what was found missing.
 ///
-/// Statements per uncached answer: one roots statement (a second, the
-/// fallback walk, only when the index is missing), one [`COUNTS_SQL`], one
-/// [`stats_sql`] per [`STATS_BATCH`] ids, and [`EXISTS_SQL`] only when no root
-/// was found. A section of 300 topics costs 5. A batch holding a topic whose
-/// stored count does not answer costs one more, which counts it live, and one
-/// to store the counts of topics seen for the first time.
-///
-/// Rows visited: this channel's roots (index path) or at most
-/// [`ROOTS_VISIT_CAP`] topic-marked rows (walk); per id a few for the stored
-/// count and at most [`ACTIVITY_WALK_ROWS`] activity rows. Only an id counted
-/// live visits up to [`COUNT_VISIT_CAP`] more, until [`COUNT_BUDGET`] such rows
-/// have been visited; twice that when its count is stored too.
+/// First the roots and the reply counts the database keeps; then a first look at
+/// every topic: its last activity, and its count where none is kept, which is stored
+/// at once. The topics the first look does not settle get a second, a few at a
+/// time. Before each statement [`Meter::open`] is asked, so that the whole reads at
+/// most [`ANSWER_ROWS_CEILING`] rows; what is not found by then is unknown.
 pub(crate) async fn compute<D: StatsDb>(
     db: &D,
     channel: &str,
     now: u64,
     with: Parts,
 ) -> Result<(Option<SectionAnswer>, Parts), String> {
+    compute_metered(db, channel, now, with, &mut Meter::default()).await
+}
+
+/// [`compute`], charging `meter`.
+pub(crate) async fn compute_metered<D: StatsDb>(
+    db: &D,
+    channel: &str,
+    now: u64,
+    with: Parts,
+    meter: &mut Meter,
+) -> Result<(Option<SectionAnswer>, Parts), String> {
     let mut missing = Parts::default();
-    let rows = if with.index {
-        match db.roots(channel, now, MAX_TOPICS + 1, true).await {
-            Ok(rows) => rows,
-            Err(e) if index_missing(&e) => {
-                missing.index = true;
-                db.roots(channel, now, MAX_TOPICS + 1, false).await?
-            }
-            Err(e) => return Err(e),
+    let mut marked: Vec<RootRow> = Vec::new();
+    let mut before = NEWEST;
+    let mut indexed = with.index;
+    // Not all were looked at, or one could not be told.
+    let mut cut = loop {
+        let mut read = db.roots(channel, now, &before, indexed).await;
+        if indexed && matches!(&read, Err(e) if index_missing(e)) {
+            missing.index = true;
+            indexed = false;
+            read = db.roots(channel, now, &before, indexed).await;
         }
-    } else {
-        db.roots(channel, now, MAX_TOPICS + 1, false).await?
+        let rows = meter.take(read, ROOTS_ROWS)?;
+        let walked = rows.iter().filter_map(|r| r.walked);
+        let walk_capped = walked.max_by(f64::total_cmp).unwrap_or(0.0) as usize >= ROOTS_VISIT_CAP;
+        let page: Vec<RootRow> = rows.into_iter().filter(|r| r.id.is_some()).collect();
+        let more = page.len() >= ROOTS_READ_MAX;
+        if let Some(RootRow {
+            id: Some(id),
+            created_at: Some(at),
+            ..
+        }) = page.last()
+        {
+            before = (*at as u64, id.clone());
+        }
+        marked.extend(page.into_iter().filter(|r| r.root != Some(0.0)));
+        if !more {
+            break more || walk_capped;
+        }
+        let found = marked.iter().filter(|r| r.root.is_some()).count();
+        if found > MAX_TOPICS || meter.rows >= LISTING_ROWS_BUDGET {
+            break true;
+        }
     };
-    let walk_capped = rows
-        .iter()
-        .filter_map(|r| r.walked)
-        .any(|w| w as usize >= ROOTS_VISIT_CAP);
-    let mut roots: Vec<Root> = rows
+    cut |= marked.iter().any(|r| r.root.is_none());
+    let mut roots: Vec<Root> = marked
         .into_iter()
+        .filter(|r| r.root == Some(1.0))
         .filter_map(|r| {
             Some(Root {
                 id: r.id?,
@@ -762,104 +992,118 @@ pub(crate) async fn compute<D: StatsDb>(
             })
         })
         .collect();
-    let truncated = roots.len() > MAX_TOPICS || walk_capped;
+    let truncated = roots.len() > MAX_TOPICS || cut;
     roots.truncate(MAX_TOPICS);
-    if roots.is_empty() && !walk_capped && !db.exists(channel).await? {
+    if roots.is_empty() && !cut && !db.exists(channel).await? {
         return Ok((None, missing));
     }
     let mut topics = plan_topics(roots);
+    let all: Vec<String> = topics.iter().flat_map(|t| t.keys.clone()).collect();
 
-    // The stored counts: `known` holds those that answer for `now`, `unseen`
-    // the ids never counted.
-    let mut known: HashMap<String, Option<u64>> = HashMap::new();
-    let mut unseen: HashSet<String> = HashSet::new();
-    if with.counts && !topics.is_empty() {
-        let all: Vec<String> = topics.iter().flat_map(|t| t.keys.clone()).collect();
+    // The kept counts. `replies`: what is settled, `None` when it cannot be counted;
+    // `unseen`: never counted; `live`: the kept figure does not answer for `now`.
+    let mut replies: HashMap<String, Option<u64>> = HashMap::new();
+    let mut unseen: Vec<String> = Vec::new();
+    let mut live: Vec<String> = Vec::new();
+    if with.counts && !all.is_empty() {
         match db.counts(channel, now, &all).await {
-            Ok(rows) => {
-                for r in rows {
-                    if r.counted == 0.0 {
-                        unseen.insert(r.v);
-                    } else if r.replies.is_none() || r.live == 0.0 {
-                        // Too many to count stays so: a live count would only
-                        // walk to its cap again.
-                        known.insert(r.v, r.replies.map(|n| n.max(0.0) as u64));
-                    }
+            Err(e) if crate::topic_counts::table_missing(&e) => {
+                missing.counts = true;
+                live = all.clone();
+            }
+            read => {
+                for r in meter.take(read, COUNTS_ROWS)? {
+                    sort_count(r, &mut replies, &mut live, &mut unseen);
                 }
             }
-            Err(e) if crate::topic_counts::table_missing(&e) => missing.counts = true,
-            Err(e) => return Err(e),
         }
+    } else {
+        live = all.clone();
     }
 
-    // Activity for every id; live counts, for the ids without a stored one,
-    // until the budget is spent.
-    let mut found: HashMap<String, Found> = HashMap::new();
-    let mut spent: u64 = 0;
-    let mut start = 0;
-    while start < topics.len() {
-        let mut end = start;
-        let mut ids: Vec<String> = Vec::new();
-        while end < topics.len() && ids.len() + topics[end].keys.len() <= STATS_BATCH {
-            ids.extend(topics[end].keys.iter().cloned());
-            end += 1;
-        }
-        let (live, plain): (Vec<String>, Vec<String>) = ids
-            .into_iter()
-            .partition(|id| spent < COUNT_BUDGET && !known.contains_key(id));
-        for (ids, with_counts) in [(&plain, false), (&live, true)] {
-            if ids.is_empty() {
-                continue;
-            }
-            for row in db.stats(channel, now, ids, with_counts).await? {
-                let visited = row.visited.unwrap_or(0.0).max(0.0) as u64;
-                spent += visited;
-                let counted = row
-                    .n
-                    .filter(|_| with_counts && visited < COUNT_VISIT_CAP)
-                    .map(|n| n.max(0.0) as u64);
-                found.insert(
-                    row.v.clone(),
-                    Found {
-                        exhausted: row.walked.unwrap_or(0.0) as i64 >= ACTIVITY_WALK_ROWS,
-                        last: row.last.as_deref().and_then(parse_last),
-                        replies: known.get(&row.v).copied().unwrap_or(counted),
-                    },
-                );
-            }
-        }
-        let first: Vec<String> = live.into_iter().filter(|id| unseen.contains(id)).collect();
-        if !first.is_empty() {
-            db.seed(channel, &first).await;
-        }
-        start = end;
+    // The first look: activity, then counts.
+    let mut newer: HashMap<String, Newer> = HashMap::new();
+    let mut again: Vec<String> = Vec::new();
+    for ids in all.chunks(STATS_BATCH) {
+        look(
+            db,
+            channel,
+            now,
+            ids,
+            NEAR_ACTIVITY,
+            meter,
+            &mut newer,
+            &mut again,
+        )
+        .await?;
     }
+    store_counts(db, channel, &unseen, NEAR_COUNT, STATS_BATCH, meter).await;
+    let mut uncounted = recount(db, channel, now, unseen, meter, &mut replies, &mut live).await?;
+    count_live(
+        db,
+        channel,
+        now,
+        &live,
+        NEAR_COUNT,
+        STATS_BATCH,
+        meter,
+        &mut replies,
+    )
+    .await?;
+
+    // The second, for what the first left open.
+    for ids in again.chunks(DEEP_ACTIVITY_BATCH) {
+        look(
+            db,
+            channel,
+            now,
+            ids,
+            DEEP_ACTIVITY,
+            meter,
+            &mut newer,
+            &mut Vec::new(),
+        )
+        .await?;
+    }
+    if !uncounted.is_empty() && meter.open() {
+        store_counts(db, channel, &uncounted, DEEP_COUNT, DEEP_COUNT_BATCH, meter).await;
+        let mut late = Vec::new();
+        uncounted = recount(db, channel, now, uncounted, meter, &mut replies, &mut late).await?;
+        live.extend(late);
+        // Counts could not be stored: count without.
+        live.append(&mut uncounted);
+    }
+    live.retain(|id| !replies.contains_key(id));
+    count_live(
+        db,
+        channel,
+        now,
+        &live,
+        DEEP_COUNT,
+        DEEP_COUNT_BATCH,
+        meter,
+        &mut replies,
+    )
+    .await?;
+
     for t in &mut topics {
+        t.replies = t
+            .keys
+            .iter()
+            .try_fold(0, |sum, k| Some(sum + replies.get(k).copied().flatten()?));
         let mut newest: Option<Newest> = None;
         let mut unknown = false;
-        let mut replies: Option<u64> = Some(0);
         for k in &t.keys {
-            match found.get(k) {
-                Some(f) => {
-                    match &f.last {
-                        Some(l) => {
-                            if newest.as_ref().is_none_or(|n| l.0 > n.0) {
-                                newest = Some(l.clone());
-                            }
-                        }
-                        // Walked its limit without a reply: the newest reply
-                        // may be further back; the last activity is unknown.
-                        None => unknown |= f.exhausted,
+            match newer.remove(k).unwrap_or(Newer::Unknown) {
+                Newer::Unknown => unknown = true,
+                Newer::None => {}
+                Newer::Reply(l) => {
+                    if newest.as_ref().is_none_or(|n| l.0 > n.0) {
+                        newest = Some(l);
                     }
-                    replies = replies.zip(f.replies).map(|(a, b)| a + b);
-                }
-                None => {
-                    unknown = true;
-                    replies = None;
                 }
             }
         }
-        t.replies = replies;
         if unknown {
             continue;
         }
@@ -885,6 +1129,126 @@ pub(crate) async fn compute<D: StatsDb>(
         }),
         missing,
     ))
+}
+
+/// Put an id where its kept count says it belongs. One that cannot be counted stays
+/// so: a live count would only come to its cap again.
+fn sort_count(
+    r: CountRow,
+    replies: &mut HashMap<String, Option<u64>>,
+    live: &mut Vec<String>,
+    unseen: &mut Vec<String>,
+) {
+    if r.counted == 0.0 {
+        unseen.push(r.v);
+    } else if r.replies.is_none() || r.live == 0.0 {
+        replies.insert(r.v, r.replies.map(|n| n.max(0.0) as u64));
+    } else {
+        live.push(r.v);
+    }
+}
+
+/// One look at the last activity of `ids`. What it does not settle goes to `again`.
+#[allow(clippy::too_many_arguments)]
+async fn look<D: StatsDb>(
+    db: &D,
+    channel: &str,
+    now: u64,
+    ids: &[String],
+    reach: Reach,
+    meter: &mut Meter,
+    newer: &mut HashMap<String, Newer>,
+    again: &mut Vec<String>,
+) -> Result<(), String> {
+    if !meter.open() {
+        return Ok(());
+    }
+    let most = ids.len() as u64 * activity_rows(reach);
+    let read = db.activity(channel, now, ids, reach).await;
+    for row in meter.take(read, most)? {
+        let found = match row.last.as_deref() {
+            Some(last) => parse_last(last).map_or(Newer::Unknown, Newer::Reply),
+            None if row.walked.unwrap_or(0.0).max(0.0) as u64 >= reach.counted => {
+                again.push(row.v.clone());
+                Newer::Unknown
+            }
+            None => Newer::None,
+        };
+        newer.insert(row.v, found);
+    }
+    Ok(())
+}
+
+/// Count and store `ids`. A failure is only logged: the ids are found uncounted, and
+/// the next answer tries again.
+async fn store_counts<D: StatsDb>(
+    db: &D,
+    channel: &str,
+    ids: &[String],
+    reach: Reach,
+    batch: usize,
+    meter: &mut Meter,
+) {
+    for ids in ids.chunks(batch) {
+        if !meter.open() {
+            return;
+        }
+        let most = ids.len() as u64 * count_rows(reach);
+        match db.seed(channel, ids, reach, reach == DEEP_COUNT).await {
+            Ok(read) => meter.charge(read, most),
+            Err(e) => {
+                meter.charge(None, most);
+                worker::console_error!("SECTION-STATS: reply counts not stored: {e}");
+                return;
+            }
+        }
+    }
+}
+
+/// Read the kept counts of `ids` again; those still without one are returned.
+async fn recount<D: StatsDb>(
+    db: &D,
+    channel: &str,
+    now: u64,
+    ids: Vec<String>,
+    meter: &mut Meter,
+    replies: &mut HashMap<String, Option<u64>>,
+    live: &mut Vec<String>,
+) -> Result<Vec<String>, String> {
+    let mut left = Vec::new();
+    if !ids.is_empty() {
+        for r in meter.take(db.counts(channel, now, &ids).await, COUNTS_ROWS)? {
+            sort_count(r, replies, live, &mut left);
+        }
+    }
+    Ok(left)
+}
+
+/// Count the replies to `ids` from the messages. An id not settled is left out.
+#[allow(clippy::too_many_arguments)]
+async fn count_live<D: StatsDb>(
+    db: &D,
+    channel: &str,
+    now: u64,
+    ids: &[String],
+    reach: Reach,
+    batch: usize,
+    meter: &mut Meter,
+    replies: &mut HashMap<String, Option<u64>>,
+) -> Result<(), String> {
+    for ids in ids.chunks(batch) {
+        if !meter.open() {
+            break;
+        }
+        let most = ids.len() as u64 * count_rows(reach);
+        let read = db.live_counts(channel, now, ids, reach).await;
+        for row in meter.take(read, most)? {
+            if let Some(n) = row.n {
+                replies.insert(row.v, Some(n.max(0.0) as u64));
+            }
+        }
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -920,16 +1284,35 @@ mod d1 {
             &self,
             sql: &str,
             params: &[JsValue],
-        ) -> Result<Vec<T>, String> {
-            self.0
+        ) -> Read<T> {
+            let answer = self
+                .0
                 .prepare(sql)
                 .bind(params)
                 .map_err(|e| e.to_string())?
                 .all()
                 .await
-                .map_err(|e| e.to_string())?
-                .results()
-                .map_err(|e| e.to_string())
+                .map_err(|e| e.to_string())?;
+            let read = super::super::storage::rows_read(&answer);
+            Ok((answer.results().map_err(|e| e.to_string())?, read))
+        }
+
+        async fn walk<T: serde::de::DeserializeOwned>(
+            &self,
+            sql: &str,
+            channel: &str,
+            now: u64,
+            ids: &[String],
+            reach: Reach,
+        ) -> Read<T> {
+            let params = [
+                JsValue::from_str(channel),
+                JsValue::from_f64(now as f64),
+                ids_json(ids),
+                JsValue::from_f64(reach.counted as f64),
+                JsValue::from_f64(reach.rows as f64),
+            ];
+            self.all(sql, &params).await
         }
     }
 
@@ -942,72 +1325,74 @@ mod d1 {
             &self,
             channel: &str,
             now: u64,
-            limit: usize,
+            before: &(u64, String),
             indexed: bool,
-        ) -> Result<Vec<RootRow>, String> {
+        ) -> Read<RootRow> {
             let mut params = vec![
                 JsValue::from_str(channel),
                 JsValue::from_f64(now as f64),
-                JsValue::from_f64(limit as f64),
+                JsValue::from_f64(ROOTS_READ_MAX as f64),
             ];
+            if !indexed {
+                params.push(JsValue::from_f64(ROOTS_VISIT_CAP as f64));
+            }
+            params.push(JsValue::from_f64(before.0 as f64));
+            params.push(JsValue::from_str(&before.1));
             if indexed {
                 self.all(&roots_indexed_sql(), &params).await
             } else {
-                params.push(JsValue::from_f64(ROOTS_VISIT_CAP as f64));
                 self.all(&roots_walk_sql(), &params).await
             }
         }
 
-        async fn stats(
+        async fn activity(
             &self,
-            channel: &str,
+            ch: &str,
             now: u64,
             ids: &[String],
-            with_counts: bool,
-        ) -> Result<Vec<StatsRow>, String> {
-            self.all(
-                &stats_sql(with_counts),
-                &[
-                    JsValue::from_str(channel),
-                    JsValue::from_f64(now as f64),
-                    ids_json(ids),
-                    JsValue::from_f64(ACTIVITY_WALK_ROWS as f64),
-                    JsValue::from_f64(COUNT_VISIT_CAP as f64),
-                ],
-            )
-            .await
+            reach: Reach,
+        ) -> Read<ActivityRow> {
+            self.walk(&activity_sql(), ch, now, ids, reach).await
         }
 
-        async fn counts(
+        async fn live_counts(
             &self,
-            channel: &str,
+            ch: &str,
             now: u64,
             ids: &[String],
-        ) -> Result<Vec<CountRow>, String> {
-            self.all(
-                COUNTS_SQL,
-                &[
-                    JsValue::from_str(channel),
-                    JsValue::from_f64(now as f64),
-                    ids_json(ids),
-                ],
-            )
-            .await
+            reach: Reach,
+        ) -> Read<LiveRow> {
+            self.walk(&live_counts_sql(), ch, now, ids, reach).await
         }
 
-        async fn seed(&self, channel: &str, ids: &[String]) {
-            let bound = self.0.prepare(seed_sql()).bind(&[
+        async fn counts(&self, channel: &str, now: u64, ids: &[String]) -> Read<CountRow> {
+            let params = [
+                JsValue::from_str(channel),
+                JsValue::from_f64(now as f64),
+                ids_json(ids),
+            ];
+            self.all(COUNTS_SQL, &params).await
+        }
+
+        async fn seed(
+            &self,
+            channel: &str,
+            ids: &[String],
+            reach: Reach,
+            last: bool,
+        ) -> Result<Option<u64>, String> {
+            let params = [
                 JsValue::from_str(channel),
                 ids_json(ids),
-                JsValue::from_f64(COUNT_VISIT_CAP as f64),
-            ]);
-            let ran = match bound {
-                Ok(stmt) => stmt.run().await.map(|_| ()),
-                Err(e) => Err(e),
-            };
-            if let Err(e) = ran {
-                worker::console_error!("SECTION-STATS: reply counts not stored: {e}");
-            }
+                JsValue::from_f64(reach.counted as f64),
+                JsValue::from_f64(reach.rows as f64),
+                JsValue::from_f64(f64::from(u8::from(last))),
+            ];
+            let bound = self.0.prepare(seed_sql()).bind(&params);
+            let answer = bound.map_err(|e| e.to_string())?.run().await;
+            Ok(super::super::storage::rows_read(
+                &answer.map_err(|e| e.to_string())?,
+            ))
         }
 
         async fn exists(&self, channel: &str) -> Result<bool, String> {
@@ -1016,7 +1401,8 @@ mod d1 {
                 #[allow(dead_code)]
                 x: f64,
             }
-            let hits: Vec<Hit> = self.all(EXISTS_SQL, &[JsValue::from_str(channel)]).await?;
+            let (hits, _): (Vec<Hit>, _) =
+                self.all(EXISTS_SQL, &[JsValue::from_str(channel)]).await?;
             Ok(!hits.is_empty())
         }
     }
@@ -1028,16 +1414,21 @@ struct NoD1;
 
 #[cfg(not(target_arch = "wasm32"))]
 impl StatsDb for NoD1 {
-    async fn roots(&self, _: &str, _: u64, _: usize, _: bool) -> Result<Vec<RootRow>, String> {
+    async fn roots(&self, _: &str, _: u64, _: &(u64, String), _: bool) -> Read<RootRow> {
         Err("no D1 binding in a native build".into())
     }
-    async fn stats(&self, _: &str, _: u64, _: &[String], _: bool) -> Result<Vec<StatsRow>, String> {
+    async fn activity(&self, _: &str, _: u64, _: &[String], _: Reach) -> Read<ActivityRow> {
         Err("no D1 binding in a native build".into())
     }
-    async fn counts(&self, _: &str, _: u64, _: &[String]) -> Result<Vec<CountRow>, String> {
+    async fn live_counts(&self, _: &str, _: u64, _: &[String], _: Reach) -> Read<LiveRow> {
         Err("no D1 binding in a native build".into())
     }
-    async fn seed(&self, _: &str, _: &[String]) {}
+    async fn counts(&self, _: &str, _: u64, _: &[String]) -> Read<CountRow> {
+        Err("no D1 binding in a native build".into())
+    }
+    async fn seed(&self, _: &str, _: &[String], _: Reach, _: bool) -> Result<Option<u64>, String> {
+        Err("no D1 binding in a native build".into())
+    }
     async fn exists(&self, _: &str) -> Result<bool, String> {
         Err("no D1 binding in a native build".into())
     }
@@ -1079,8 +1470,11 @@ impl super::NostrRelayDO {
         }
 
         let now = crate::auth::js_now_secs();
-        if let Some(payload) = self.section_stats_cache.get(&channel, now) {
-            Self::send_section_stats(ws, id, &payload);
+        if let Some(kept) = self.section_stats_cache.get(&channel, now) {
+            match kept {
+                Ok(payload) => Self::send_section_stats(ws, id, &payload),
+                Err(_) => Self::send_closed(ws, id, REFUSE_BUSY),
+            }
             return;
         }
         let shared: Shared = match self.section_stats_flight.begin(&channel) {
@@ -1104,9 +1498,16 @@ impl super::NostrRelayDO {
                     }
                     Err(e) => Err(e),
                 };
-                if let Ok(Some(payload)) = &result {
-                    self.section_stats_cache
-                        .insert(&channel, payload.clone(), now);
+                // Kept from when the work ended, however long it took; a failure is
+                // kept too, so that it is not asked for again at once.
+                let kept = match &result {
+                    Ok(Some(payload)) => Some(Ok(payload.clone())),
+                    Ok(None) => None,
+                    Err(e) => Some(Err(e.clone())),
+                };
+                if let Some(kept) = kept {
+                    let ended = crate::auth::js_now_secs();
+                    self.section_stats_cache.insert(&channel, kept, ended);
                 }
                 guard.finish(result.clone());
                 result
@@ -1168,4 +1569,4 @@ impl super::NostrRelayDO {
 
 #[cfg(test)]
 #[path = "section_stats_tests.rs"]
-mod tests;
+pub(super) mod tests;

@@ -7,6 +7,17 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 
 ## [Unreleased]
 
+**Changes**
+
+- **The figures of a section are worked out within a fixed amount of work**, `nostr-bbs-relay-worker`. No schema or setting
+  change.
+  - A figure that is not found within it is unknown (`null` in `SECTION-STATS`), never wrong. What was counted is
+    kept, so the next answer goes on from there.
+  - A channel message names at most 32 events. A new one that names more is refused. What is stored stays.
+  - What the clients ask on their own about single topics (a count, the newest message) is answered at a fixed rate for each
+    network address. Beyond it the answer is `CLOSED` with `rate-limited:`, and can be asked again a minute later.
+  - ADR-2038 has the rule in its note of 2026-12-31.
+
 ## [1.0.0-beta.31] — 2026-12-31
 
 **Changes**

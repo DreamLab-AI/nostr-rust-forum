@@ -27,6 +27,7 @@ use super::broadcast::{count_answer, event_treatment, EventTreatment};
 use super::calendar_projection;
 use super::filter::{self, NostrFilter};
 use super::membership::{judged_by_groups, Groups, Memberships};
+use super::message_count::{Stop, CLOSED_TOPIC_ROWS, NEWEST_ROWS, NEWEST_ROWS_MOST};
 use super::nip42::{self, AuthMode};
 use super::panel_binding;
 use super::readable::{Channels, Readable};
@@ -35,7 +36,7 @@ use super::reference_lookup::{
     address_lookup, address_of, has_own_places, resolve, zone_and_venue, Answered, Limit, Person,
     Place, Placement, ReferencePage, Stored, ZoneRule,
 };
-use super::storage::MessageCount;
+use super::storage::{FilterReads, MessageCount};
 use super::NostrRelayDO;
 use super::{kanban_gate, kanban_zone};
 
@@ -76,6 +77,24 @@ pub(crate) fn tags_size(event: &NostrEvent) -> usize {
 /// Whether an event is refused for the stored size of its tags.
 pub(crate) fn tags_too_large(event: &NostrEvent) -> bool {
     tags_size(event) > crate::nip11::MAX_TAGS_SIZE
+}
+
+/// The most events a channel message (kind 42) names, that is its `e` tags. The
+/// forum's own programs write three at most: the section, the topic, and the
+/// post quoted or edited.
+pub(crate) const MAX_EVENTS_NAMED: usize = 32;
+
+/// OK-false text for a channel message with more than [`MAX_EVENTS_NAMED`] `e` tags.
+pub(crate) const NAMES_TOO_MANY: &str = "invalid: a channel message names at most 32 events";
+
+/// Whether a new event is refused for the number of events it names. One that is
+/// stored already is not asked again.
+pub(crate) fn names_too_many(event: &NostrEvent) -> bool {
+    let named = event
+        .tags
+        .iter()
+        .filter(|t| t.first().is_some_and(|name| name == "e"));
+    event.kind == 42 && named.count() > MAX_EVENTS_NAMED
 }
 
 /// Whether a REQ must be refused for the per-session subscription cap. A REQ
@@ -216,6 +235,11 @@ pub(crate) enum Resolver {
     /// A named non-human actor, e.g. `system:whelk-gate`.
     System(String),
 }
+
+/// CLOSED reason for a question about a topic when the address has used up its
+/// [`Allowance`](super::message_count::Allowance).
+const FOLLOW_UPS_SPENT: &str =
+    "rate-limited: too many questions about topics from this network; try again in a minute";
 
 /// CLOSED reason for a COUNT the database could not answer: an `error:`
 /// prefix, never a count that would read as "nothing here".
@@ -1145,6 +1169,10 @@ impl NostrRelayDO {
         // Bound the stored row before anything reads the tags.
         if tags_too_large(&event) {
             Self::send_ok(ws, &event.id, false, TAGS_TOO_LARGE);
+            return;
+        }
+        if names_too_many(&event) {
+            Self::send_ok(ws, &event.id, false, NAMES_TOO_MANY);
             return;
         }
 
@@ -2523,6 +2551,25 @@ impl NostrRelayDO {
             return;
         }
 
+        // What the clients ask on their own about each topic of a section is paid
+        // from the address's allowance.
+        let newest = filter::newest_message_targets(&filters);
+        let tab = match &newest {
+            None => None,
+            Some(topics) => {
+                let tab = self.follow_ups.tab(ip);
+                let set_aside = NEWEST_ROWS * topics.len() as u64;
+                match tab.and_then(|tab| tab.reserve(set_aside).map(|()| tab)) {
+                    Ok(tab) => Some(tab),
+                    Err(_) => {
+                        self.end_sub_id(session_id, sub_id);
+                        Self::send_closed(&ws, sub_id, FOLLOW_UPS_SPENT);
+                        return;
+                    }
+                }
+            }
+        };
+
         // Check subscription limit
         {
             let sessions = self.sessions.borrow();
@@ -2656,7 +2703,8 @@ impl NostrRelayDO {
         // they had no key grants (2026-11-26, D1 overloaded). The
         // subscription stays registered for live events, and the client's
         // REQ watchdog re-sends an unanswered REQ with backoff.
-        let read = self.events_for(&filters, &ctx, &zones, read_set.as_deref());
+        let reads = FilterReads::default();
+        let read = self.events_for(&filters, &ctx, &zones, read_set.as_deref(), &reads);
         let events = match read.await {
             Ok(events) => events,
             Err(e) => {
@@ -2698,6 +2746,19 @@ impl NostrRelayDO {
             }
         }
         Self::send_eose(&ws, sub_id);
+
+        if let (Some(tab), Some(topics)) = (tab, newest) {
+            let reads = reads.into_inner();
+            let mut charge = 0;
+            for (i, topic) in topics.iter().enumerate() {
+                charge += if self.count_open(topic, &zones, &ctx).await {
+                    reads.get(i).copied().flatten().unwrap_or(NEWEST_ROWS_MOST)
+                } else {
+                    CLOSED_TOPIC_ROWS
+                };
+            }
+            tab.settle(NEWEST_ROWS * topics.len() as u64, Some(charge));
+        }
 
         // O1: count this REQ's reads toward TL0→TL1 promotion. Gate on an
         // authenticated session and at least one delivered event; the
@@ -3609,18 +3670,19 @@ impl NostrRelayDO {
         ctx: &ViewerContext,
         zones: &ZoneConfig,
         read_set: Option<&[String]>,
+        read: &FilterReads,
     ) -> std::result::Result<Vec<NostrEvent>, String> {
         // An admin's standing is asked for only when there is a report to show.
         // If they turn out not to read it, the answer is read again without.
         let mut viewer = readable_by(ctx, zones, read_set, self.auth_mode(), ctx.is_admin);
-        let events = self.query_events_checked(filters, &viewer).await?;
+        let events = self.query_events_checked(filters, &viewer, read).await?;
         let of_others =
             |e: &NostrEvent| e.kind == KIND_REPORT_NIP56 && !viewer.own_keys.contains(&e.pubkey);
         if !events.iter().any(of_others) || self.reads_reports(ctx).await {
             return Ok(events);
         }
         viewer.reads_reports = false;
-        self.query_events_checked(filters, &viewer).await
+        self.query_events_checked(filters, &viewer, read).await
     }
 
     /// Whether the viewer reads what members report: an admin, and one whom
@@ -4507,30 +4569,48 @@ impl NostrRelayDO {
             }
         }
 
+        let reads = FilterReads::default();
+        let mut tab = None;
         if let Some((value, since, until)) = filter::channel_count_target(&filters) {
+            let Ok(begun) = self.follow_ups.tab(ip) else {
+                Self::send_closed(ws, sub_id, FOLLOW_UPS_SPENT);
+                return;
+            };
+            let refusal = |stop: Stop| {
+                match stop {
+                    Stop::Spent => return FOLLOW_UPS_SPENT,
+                    Stop::Failed(e) => console_error!("COUNT {sub_id}: {e}"),
+                }
+                COUNT_BUSY_REASON
+            };
             // Whether the channel asked about, or the one the topic is filed in, is
             // open to the viewer comes before any counting: a first count of all
             // there is takes longer the more there is, and can end in "busy".
             let open = self.count_open(&value, &zones, &ctx).await;
+            if !open {
+                begun.close();
+            }
             let cached = match self
-                .count_channel_messages_cached(&value, open, since, until)
+                .count_channel_messages_cached(&begun, &value, open, since, until)
                 .await
             {
                 Ok(c) => c,
-                Err(e) => {
+                Err(stop) => {
                     // No count rather than a wrong one, and no heavier
                     // generic retry while D1 is struggling.
-                    console_error!("COUNT {sub_id}: {e}");
-                    Self::send_closed(ws, sub_id, COUNT_BUSY_REASON);
+                    Self::send_closed(ws, sub_id, refusal(stop));
                     return;
                 }
             };
             if let MessageCount::Spread = cached {
                 let mode = self.auth_mode();
                 let viewer = readable_by(&ctx, &zones, read_set.as_deref(), mode, false);
-                match self.count_readable(&value, since, until, &viewer).await {
-                    Some((n, cut)) => Self::send(ws, &count_answer(sub_id, n, cut)),
-                    None => Self::send_closed(ws, sub_id, COUNT_BUSY_REASON),
+                match self
+                    .count_readable(&begun, &value, since, until, &viewer)
+                    .await
+                {
+                    Ok((n, cut)) => Self::send(ws, &count_answer(sub_id, n, cut)),
+                    Err(stop) => Self::send_closed(ws, sub_id, refusal(stop)),
                 }
                 return;
             }
@@ -4556,10 +4636,15 @@ impl NostrRelayDO {
                 Self::send_count(ws, sub_id, count);
                 return;
             }
+            tab = Some(begun);
         }
 
-        let read = self.events_for(&filters, &ctx, &zones, read_set.as_deref());
-        let events = match read.await {
+        let read = self.events_for(&filters, &ctx, &zones, read_set.as_deref(), &reads);
+        let read = read.await;
+        if let Some(tab) = tab {
+            tab.settle(0, reads.take().pop().flatten().or(Some(NEWEST_ROWS_MOST)));
+        }
+        let events = match read {
             Ok(events) => events,
             Err(e) => {
                 console_error!("COUNT {sub_id}: stored read failed: {e}");
@@ -10868,6 +10953,25 @@ mod size_limit_tests {
         };
         assert!(!tags_too_large(&ev(String::new(), p_tags(200))));
         assert!(tags_too_large(&ev(String::new(), p_tags(MAX_TAG_COUNT))));
+    }
+
+    #[test]
+    fn a_channel_message_names_at_most_so_many_events() {
+        let names = |n: usize| {
+            let mut tags = vec![vec!["e".to_string(), "1".repeat(64)]; n];
+            tags.extend(vec![vec!["p".to_string(), "2".repeat(64)]; 40]);
+            ev(String::new(), tags)
+        };
+        assert!(!names_too_many(&names(3)), "what the clients write");
+        assert!(!names_too_many(&names(MAX_EVENTS_NAMED)));
+        assert!(names_too_many(&names(MAX_EVENTS_NAMED + 1)));
+        // Short ones count too, and other kinds are not concerned.
+        let short = vec![vec!["e".to_string()]; MAX_EVENTS_NAMED + 1];
+        assert!(names_too_many(&ev(String::new(), short)));
+        let mut deletion = names(MAX_EVENTS_NAMED + 1);
+        deletion.kind = 5;
+        assert!(!names_too_many(&deletion));
+        assert!(NAMES_TOO_MANY.contains(&MAX_EVENTS_NAMED.to_string()));
     }
 
     #[test]

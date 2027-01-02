@@ -7,6 +7,7 @@ use rusqlite::{types::Value, Connection};
 use serde_json::json;
 
 use super::super::filter::{self, build_filter_query, build_readable_count, NostrFilter, SqlParam};
+use super::super::message_count::{end_of, start_of};
 use super::super::nip42::{protected_read_permitted_with_keys, AuthMode, PROTECTED_READ_KINDS};
 use super::super::nip_handlers::{
     channel_read_decision_for, gift_wrap_readable_by, gift_wrap_readable_by_any, readable_by,
@@ -374,7 +375,8 @@ fn an_answer_is_that_of_a_store_without_what_the_viewer_may_not_read() {
                 let f: NostrFilter = serde_json::from_value(f).unwrap();
                 let expected = ids(&without, &build_filter_query(&f, 500, None)).len();
                 let viewer = viewer.readable();
-                let q = build_readable_count(&channel, Some(since), None, 5000, &viewer);
+                let all = (start_of(since), end_of(1 << 53));
+                let q = build_readable_count(&channel, &all.0, &all.1, 5000, &viewer);
                 assert_eq!(first_n(&full, &q), expected, "{channel}");
                 counted += expected;
             }

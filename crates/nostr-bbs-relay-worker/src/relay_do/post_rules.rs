@@ -53,15 +53,6 @@ pub(super) fn is_edit(alias: &str) -> String {
     )
 }
 
-/// Whether the event carries any `sealed` tag (well formed or not).
-#[cfg_attr(
-    not(any(test, target_arch = "wasm32")),
-    allow(dead_code, reason = "SQL is run through D1 only")
-)]
-pub(super) fn has_sealed(alias: &str) -> String {
-    has_tag(alias, "sealed")
-}
-
 /// Whether the event carries any tag named `name`.
 #[cfg_attr(
     not(any(test, target_arch = "wasm32")),
@@ -99,14 +90,14 @@ pub(super) fn expired(alias: &str, now_ph: &str) -> String {
     )
 }
 
-/// The sealed-tags column of a root row `ev` (a JSON array of its `sealed`
+/// The sealed tags of a root row `ev` (a JSON array of its `sealed`
 /// tags), for [`sealed_inner`] to read.
-pub(super) const SEALED_COLUMN: &str =
+pub(super) const SEALED_TAGS: &str =
     "(SELECT json_group_array(json(js.value)) FROM json_each(ev.tags) js \
-     WHERE json_type(js.value) = 'array' AND json_extract(js.value, '$[0]') = 'sealed') AS sealed";
+     WHERE json_type(js.value) = 'array' AND json_extract(js.value, '$[0]') = 'sealed')";
 
 /// The id of the original a sealed envelope wraps (ADR-2017), from the JSON
-/// array a [`SEALED_COLUMN`] column holds.
+/// array [`SEALED_TAGS`] gives.
 ///
 /// Decided by `nostr_bbs_sealed_original::parse_sealed`, the one definition of
 /// a well-formed `sealed` tag, so the relay names the same original the

@@ -2094,6 +2094,72 @@ fn a_count_over_many_channels_is_of_what_its_reader_may_read() {
     });
 }
 
+/// A channel message names at most 32 events. And what the clients ask on their own
+/// about single topics is answered at a fixed rate: beyond it they are told so, and
+/// everything else is answered as before. (The script starts the relay anew after
+/// this.)
+#[test]
+#[ignore = "needs a local relay: scripts/tests/relay-handlers-local-relay.sh"]
+fn a_message_names_few_events_and_follow_ups_have_a_rate() {
+    let url = local_relay();
+    let [writer, member] =
+        ["WRITER", "MEMBER"].map(|who| Identity::from_env(&format!("RELAY_{who}_SK")).unwrap());
+    let channel = "d".repeat(64);
+    on_one_thread(async {
+        let mut writing = RelaySession::connect(&url, &writer).await.unwrap();
+        let named: Vec<String> = (0..32).map(|n| format!("{n:064x}")).collect();
+        for (kind, more, taken) in [(42, 31, true), (42, 32, false), (1, 32, true)] {
+            let mut tags: Vec<Vec<&str>> = vec![vec!["e", &channel, "", "root"]];
+            tags.extend(named[..more].iter().map(|id| vec!["e", id.as_str()]));
+            let tags: Vec<&[&str]> = tags.iter().map(Vec::as_slice).collect();
+            let post = signed(&writer, kind, now_secs(), &tags, "names others");
+            let ok = writing.publish(&post, &writer).await.unwrap();
+            if taken {
+                accepted(&ok);
+            } else {
+                refused(&ok, "invalid: a channel message names at most 32 events");
+            }
+        }
+
+        let mut asking = RelaySession::connect(&url, &member).await.unwrap();
+        // Any other question to this relay in the last minute used some of the rate.
+        let mut answered = 0;
+        let closed = loop {
+            let filter = json!({ "kinds": [42], "#e": [format!("{answered:064x}")] });
+            let count = json!(["COUNT", "count", filter]);
+            asking.send(count).await.unwrap();
+            let frame = loop {
+                let frame = asking.recv().await.unwrap().unwrap();
+                if frame[1] == "count" {
+                    break frame;
+                }
+            };
+            if frame[0] == "CLOSED" {
+                break frame;
+            }
+            answered += 1;
+            assert!(answered < 1_000, "no end to it");
+        };
+        let why = closed[2].as_str().unwrap();
+        assert!(why.starts_with("rate-limited: "), "{why}");
+        assert!(answered >= 40, "{answered}");
+        // The newest message of topics, as the clients ask for it, on any connection.
+        let one = |id: &str| json!({ "kinds": [42], "#e": [id], "limit": 1 });
+        let ask = json!(["REQ", "newest", one(&channel), one(&named[0])]);
+        writing.send(ask).await.unwrap();
+        let frame = loop {
+            let frame = writing.recv().await.unwrap().unwrap();
+            if frame[1] == "newest" {
+                break frame;
+            }
+        };
+        assert_eq!(json!(frame), json!(["CLOSED", "newest", why]));
+        // The messages themselves are read as before.
+        let page = json!({ "kinds": [42], "#e": [channel], "limit": 50 });
+        assert!(!writing.query(page).await.unwrap().is_empty());
+    });
+}
+
 /// The script has registered an inbox key for the reader. A private message to it
 /// is found and counted for its owner, and for nobody else.
 #[test]
