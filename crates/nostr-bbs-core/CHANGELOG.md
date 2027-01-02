@@ -6,6 +6,9 @@ All notable changes to `nostr-bbs-core` are recorded here. Format follows
 
 ## [Unreleased]
 
+- **Removed (breaking): `groups::create_group_metadata`.** It was deprecated. Use `groups::build_group_metadata`, which
+  builds kind 39000 with a `d` tag as NIP-29 asks; `about` and `picture` are optional there. No other public item changes.
+
 ## [1.0.0-beta.31] — 2026-12-31
 
 - **A new card version carries over the tags of the one it replaces.** `KanbanCard` and `CardInput` have a new field `tags`

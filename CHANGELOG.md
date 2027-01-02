@@ -7,6 +7,10 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 
 ## [Unreleased]
 
+- **Removed: `nostr_bbs_core::groups::create_group_metadata`**, `nostr-bbs-core` (breaking for a caller; nothing in this
+  repository called it). Use `build_group_metadata`, which addresses the group with a `d` tag as NIP-29 asks.
+- **CI checks that `nostr-bbs-core` links no AGPL crate by default** (ADR-2030, decision 8).
+
 ## [1.0.0-beta.31] — 2026-12-31
 
 **Changes**

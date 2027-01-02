@@ -91,3 +91,16 @@ Adoption requires: a relay integration test that a non-member's kind 9 to a `clo
 `implementation_status` moves from `none` to `partial`: the first item of decision 8 is built. The relay does not
 advertise NIP-29 (`nip11.rs`, `SUPPORTED_NIPS`, test `nip_29_is_not_advertised`), so the first sentence of the Context is
 no longer true. The engine crate does not exist, and the record stays `proposed` and `inactive`.
+
+## Status re-check, 2027-01-02
+
+Decision 8 (phase 0) is complete.
+
+- `create_group_metadata` is deleted from `nostr-bbs-core`. It had no caller. The one builder of kind 39000 is
+  `build_group_metadata`, which carries `d`; `relay_signed_records_carry_d_and_no_h` covers the three relay-signed kinds.
+  The deletion is a breaking change of a published crate and is in that crate's changelog.
+- CI runs `scripts/ci/core-licence.sh` in the `cargo-deny` job. It fails when the default dependencies of `nostr-bbs-core`,
+  on any target, hold a crate under the AGPL or one that names no licence. The optional `did` feature pulls an AGPL crate,
+  as `Cargo.toml` says; the script uses it as its control and stops if it does not find it.
+
+`implementation_status` stays `partial`: the engine crate does not exist. The record stays `proposed` and `inactive`.
