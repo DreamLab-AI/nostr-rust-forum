@@ -193,7 +193,19 @@ fn a_sanctioned_admin_changes_no_pod() {
         let own = format!("{base}/pods/{}/.provision", admin.pubkey());
         let body = json!({ "n": refusal });
         let answer = http.post_signed(&admin, &own, &body).await.unwrap();
-        assert!(![401, 403, 503].contains(&answer.status), "{}", answer.body);
+        // The script puts files there before there is a pod, and the run without a
+        // refusal makes it. None is made from what is left while a restriction holds.
+        let (status, error) = (answer.status, &answer.body["error"]);
+        let busy = refusal.starts_with("error: ");
+        if busy {
+            assert_eq!((status, error), (503, &json!(refusal)));
+        } else if refusal.is_empty() || listed {
+            assert!(![401, 403, 503].contains(&status), "{}", answer.body);
+        } else {
+            let later = "blocked: a new pod can be made when the restriction ends";
+            assert_eq!((status, error), (403, &json!(later)));
+            assert_eq!(answer.body["reason"], "pod_not_remade");
+        }
     });
 }
 
