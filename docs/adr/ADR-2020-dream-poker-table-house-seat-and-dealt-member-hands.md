@@ -9,12 +9,14 @@ supersedes: []
 superseded_by: []
 verified_commit: d673708
 owner: jjohare
-review_trigger: a DREAM house seat running against the production relay with one recorded hand (the activation step; sidestr is parked by the owner); a chain with value behind the table; a second operator running a house seat; mental poker or a hitch channel replacing the house as dealer; any proposal to add a forum event kind for hands or settlements; the daily cap or buy-ins moving above what the treasury's plain sats can settle
+review_trigger: (retired 2 January 2027) a DREAM house seat running against the production relay with one recorded hand (the activation step; sidestr is parked by the owner); a chain with value behind the table; a second operator running a house seat; mental poker or a hitch channel replacing the house as dealer; any proposal to add a forum event kind for hands or settlements; the daily cap or buy-ins moving above what the treasury's plain sats can settle
 repo: nostr-rust-forum
 domain: BASELINE-architecture.md
 ---
 
 # ADR-2020 — Play poker for DREAM against a house seat that holds its own key, and between members with the house dealing; settle each hand with one chain transfer
+
+> Owner decision, 2 January 2027: the activation trigger in `review_trigger` (a house seat on the production relay with one recorded hand) is retired. The decision stands.
 
 ## Context
 

@@ -2,20 +2,22 @@
 id: ADR-2052
 title: Attachments in encrypted zones are age files whose key travels inside the encrypted message
 date: 2026-12-22
-decision_status: proposed
+decision_status: accepted
 implementation_status: complete
-activation_status: inactive
+activation_status: staged
 supersedes: []
 superseded_by: []
 verified_commit: 0956cb99 (branch feat/encrypted-attachments-2026-12-22, built on main 050d8179)
 owner: jjohare
 review_trigger: the owner ratifying or reversing this record; a change to how zone messages are encrypted (ADR-2016, ADR-2028); the pod worker being given a way to refuse unencrypted files in an encrypted zone; an age format v2
 repo: nostr-rust-forum
-evidence_class: source+test
-acceptance_boundary: Established at 66c4e0a2 by native unit and integration tests, clippy -D warnings and a wasm32 workspace check - the age round trip, that the stored bytes and the published event hold neither the file nor its key, refusal with another file key or the zone key, refusal of changed, cut and substituted bytes, the type check after decrypting, the size classes and expiry in the pod worker rules, refusal without the zone key, refusal of a link in an unencrypted publish, and native memory use for 40 MiB. Not established - any browser run (upload, playback, saving, iPhone Safari, memory in wasm), and behaviour against deployed R2 and D1.
+evidence_class: source+test+deployment
+acceptance_boundary: Established at 66c4e0a2 by native unit and integration tests, clippy -D warnings and a wasm32 workspace check - the age round trip, that the stored bytes and the published event hold neither the file nor its key, refusal with another file key or the zone key, refusal of changed, cut and substituted bytes, the type check after decrypting, the size classes and expiry in the pod worker rules, refusal without the zone key, refusal of a link in an unencrypted publish, and native memory use for 40 MiB. Not established - any browser run (upload, playback, saving, iPhone Safari, memory in wasm), and behaviour against deployed R2 and D1. Both web clients built from 5351e7d9, v1.0.0-beta.31, were deployed on 31 December 2026 (dreamlab-ai-website run 52952374621); no upload and opening of an encrypted attachment by a member is recorded here, so activation is staged.
 ---
 
 # ADR-2052 — Attachments in encrypted zones are age files whose key travels inside the encrypted message
+
+> Owner decision, 2 January 2027: accepted as built.
 
 ## Context
 

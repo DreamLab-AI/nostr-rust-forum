@@ -17,6 +17,8 @@ acceptance_boundary:
 
 # ADR-2035 — A kanban agent column dispatches its cards to a registered agent, and the agent's result returns as a governed case
 
+> Owner decision, 2 January 2027: Stratum decision D33 is named as the responder for the return path, in simulation first. The record stays proposed.
+
 > **Note 2026-12-21.** The return path below is assigned to a responder in the agent runtime, and a review trigger waits for a runtime
 > setting. That runtime is retired and no responder exists. Of this design only the intent's `actor` tag and the relay's
 > approval-column gate (warn by default) are built; there is no agent column, registry picker or return path.

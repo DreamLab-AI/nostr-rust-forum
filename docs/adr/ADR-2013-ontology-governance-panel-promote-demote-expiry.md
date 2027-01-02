@@ -18,6 +18,8 @@ acceptance_boundary: scripts/e2e-ontology-promotion.sh at 64589c7 passes 30/30 i
 
 # ADR-2013 — The ontology-governance panel activates Promote, adds Demote, and expires proposals rather than re-surfacing them forever
 
+> Owner decision, 2 January 2027: accepted in principle. Activation stays staged until `scripts/e2e-ontology-promotion.sh` is brought up to date with the current agent runtime and the panel is published on the production relay.
+
 ## Context
 
 `DecisionOutcome::Promote { pattern_id }` has existed since the broker aggregate was written and has never had a producer or a consumer: the 31403 projection published only `{action, reasoning}`, so nothing wrote a `pattern_id` and nothing read one (`docs/prd/prd-gap-close-forum.md:77`). VisionFlow `PRD-sovereign-corpus` §3.3 gives it its first real consumer — a human-signed corpus promotion — and that consumer addresses its subject by OKF `resource` IRI, not by a pattern id. The same PRD requires the inverse (`Demote`), requires schema-level proposals to be floored at tier `High` (§2 Q7), and requires a 14-day `stale_after` on every `PatchProposal` after which the proposal is no longer safe to apply because the corpus has moved on beneath it. [ADR-2011](ADR-2011-operator-task-properties-set-the-escalation-boundary.md) already supplies the tiering machinery and an `expired` side receipt that nothing yet writes; [ADR-2010](ADR-2010-durable-governance-outcome-receipts.md) supplies the ladder.

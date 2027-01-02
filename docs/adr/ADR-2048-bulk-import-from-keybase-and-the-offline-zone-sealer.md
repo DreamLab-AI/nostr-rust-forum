@@ -17,6 +17,8 @@ acceptance_boundary: Source on main shows the crate, its binary and Keybase adap
 
 # ADR-2048 — Bulk import from Keybase runs offline and seals encrypted zones before upload
 
+> Owner decision, 2 January 2027: accepted in principle. Activation stays staged until the owner has confirmed that the production move used this pipeline.
+
 **Recorded after the fact on 20 December 2026.** The pipeline was built and reviewed between 23 and 27 November 2026
 under `docs/bulk-import/` without a decision record. This record states what was built so the owner can ratify,
 amend or reverse it.

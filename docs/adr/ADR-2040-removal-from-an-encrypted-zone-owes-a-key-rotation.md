@@ -2,8 +2,8 @@
 id: ADR-2040
 title: Removal from an encrypted zone owes a key rotation; the relay registers epochs and an admin browser discharges the debt
 date: 2026-11-30
-decision_status: proposed
-implementation_status: partial
+decision_status: accepted
+implementation_status: complete
 activation_status: inactive
 supersedes: []
 superseded_by: []
@@ -11,11 +11,13 @@ verified_commit: "28d7454 (the base this change was verified on)"
 owner: jjohare
 review_trigger: ZONE_GROUPS_ENABLED being turned on (ADR-2028); a zone with more than 1,000 key holders; a deployment whose admins all sign with NIP-07; any decision to adopt MLS for zones; a second path that removes read access without passing through the debt writer
 repo: nostr-rust-forum
-evidence_class:
-acceptance_boundary:
+evidence_class: source+test
+acceptance_boundary: Unit tests cover the SQL on SQLite, the pure decisions on the relay and client sides, and the configuration projection. It is switched off by default and the DreamLab deployment does not switch it on, so activation is inactive. Not established - a run against a live D1 database or in a browser.
 ---
 
 # ADR-2040 — Removal from an encrypted zone owes a key rotation
+
+> Owner decision, 2 January 2027: accepted without the lost-device clause of decision 3, which is withdrawn; its text is kept. A device revoke therefore owes no rotation.
 
 ## Context
 
@@ -46,7 +48,7 @@ acceptance_boundary:
    only widened access. Nothing writes `whitelist.expires_at`, so no sweep covers it.
 
 3. **Paths that do not owe.** Adding cohorts, trust-level changes, suspend and silence (write gates only), and
-   device revoke unless the owner marks the device lost.
+   device revoke unless the owner marks the device lost. *(Withdrawn 2 January 2027: "unless the owner marks the device lost".)*
 
 4. **The relay registers epochs.** A rotation starts with an admin NIP-98 claim on the zone. The relay assigns
    the epoch number, records it with the new epoch public key, and never reissues a number: an abandoned claim
