@@ -1,7 +1,9 @@
 //! NIP-29: Relay-based Groups — group event constructors.
 //!
 //! NIP-29 defines relay-based groups where the relay manages membership and
-//! access control. All group events carry an `["h", "<group-id>"]` tag.
+//! access control. An event a member or an admin sends carries an
+//! `["h", "<group-id>"]` tag. The relay's own group records, kinds 39000 to
+//! 39002, are addressable by `["d", "<group-id>"]` and carry no `h`.
 //!
 //! Event kinds:
 //! - 9: Group chat message
@@ -130,27 +132,6 @@ pub fn create_group_message(
     validate_group_id(group_id)?;
     let tags = vec![vec!["h".to_string(), group_id.to_string()]];
     build_and_sign(privkey, KIND_GROUP_MESSAGE, tags, content.to_string())
-}
-
-/// Create group metadata (kind 39000).
-///
-/// Tags: `["h", group_id]`, `["name", name]`, `["about", about]`, `["picture", picture]`.
-#[deprecated(note = "no caller; ADR-2029 room dialect is a-scoped, not h-scoped")]
-pub fn create_group_metadata(
-    privkey: &[u8; 32],
-    group_id: &str,
-    name: &str,
-    about: &str,
-    picture: &str,
-) -> Result<NostrEvent, GroupError> {
-    validate_group_id(group_id)?;
-    let tags = vec![
-        vec!["h".to_string(), group_id.to_string()],
-        vec!["name".to_string(), name.to_string()],
-        vec!["about".to_string(), about.to_string()],
-        vec!["picture".to_string(), picture.to_string()],
-    ];
-    build_and_sign(privkey, KIND_GROUP_METADATA, tags, String::new())
 }
 
 /// Create an add-user event (kind 9000).
@@ -364,43 +345,6 @@ mod tests {
     fn group_message_signature_valid() {
         let event = create_group_message(&test_key(), "test-group", "test").unwrap();
         assert!(verify_event(&event));
-    }
-
-    // -- Group metadata (kind 39000) ------------------------------------------
-
-    #[test]
-    fn group_metadata_has_correct_tags() {
-        let event = create_group_metadata(
-            &test_key(),
-            "dev",
-            "Developers",
-            "A group for devs",
-            "https://example.com/pic.png",
-        )
-        .unwrap();
-
-        assert_eq!(event.kind, 39000);
-        assert_eq!(event.tags[0], vec!["h", "dev"]);
-        assert_eq!(event.tags[1], vec!["name", "Developers"]);
-        assert_eq!(event.tags[2], vec!["about", "A group for devs"]);
-        assert_eq!(
-            event.tags[3],
-            vec!["picture", "https://example.com/pic.png"]
-        );
-        assert_eq!(event.content, "");
-        assert!(verify_event(&event));
-    }
-
-    #[test]
-    fn group_metadata_empty_group_rejected() {
-        let result = create_group_metadata(&test_key(), "", "n", "a", "p");
-        assert!(matches!(result, Err(GroupError::EmptyGroupId)));
-    }
-
-    #[test]
-    fn group_metadata_pubkey_matches() {
-        let event = create_group_metadata(&test_key(), "g", "n", "a", "p").unwrap();
-        assert_eq!(event.pubkey, test_pubkey_hex());
     }
 
     // -- Add user (kind 9000) -------------------------------------------------
@@ -712,6 +656,25 @@ mod tests {
         assert_eq!(meta.pubkey, admins.pubkey);
         assert_eq!(admins.pubkey, members.pubkey);
         assert_eq!(meta.pubkey, test_pubkey_hex());
+    }
+
+    /// NIP-29: the relay's records are addressed by `d`. `h` belongs to what
+    /// members and admins send.
+    #[test]
+    fn relay_signed_records_carry_d_and_no_h() {
+        let (key, pk) = (test_key(), "aa".repeat(32));
+        let built = [
+            build_group_metadata(&key, "g", "G", Some("a"), Some("p")).unwrap(),
+            build_group_admins(&key, "g", &[pk.as_str()]).unwrap(),
+            build_group_members(&key, "g", &[pk.as_str()]).unwrap(),
+        ];
+        for (event, kind) in built.iter().zip(39000..) {
+            assert_eq!(event.kind, kind);
+            assert_eq!(event.tags[0], vec!["d", "g"]);
+            assert!(event.tags.iter().all(|t| t[0] != "h"));
+        }
+        let sent = create_group_message(&key, "g", "hello").unwrap();
+        assert_eq!(sent.tags[0], vec!["h", "g"]);
     }
 
     #[test]

@@ -481,6 +481,10 @@ jobs:
       - name: cargo deny check
         run: cargo deny check
 
+      # One crate, its default features: deny.toml allows AGPL for the workspace.
+      - name: No AGPL crate under nostr-bbs-core
+        run: bash scripts/ci/core-licence.sh
+
   # ---------------------------------------------------------------------------
   # Drift gates (TODO-unified ER-5b) — both scripts were in no workflow.
   #
