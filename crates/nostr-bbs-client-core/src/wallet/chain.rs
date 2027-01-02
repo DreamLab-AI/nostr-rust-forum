@@ -1626,7 +1626,7 @@ mod tests {
 
         /// A tip is what output 0 pays the post's author (ADR-2015, decision
         /// 5). The same record on a payment to anybody else adds nothing to
-        /// what that author was tipped, and neither does one without DREAM.
+        /// what that author was tipped.
         #[test]
         fn a_tip_counts_only_when_it_pays_the_post_s_author() {
             let s = dream5_snap();
