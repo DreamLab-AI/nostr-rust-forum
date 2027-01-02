@@ -324,12 +324,7 @@ fn a_sanctioned_member_changes_nothing_public() {
         }
         let path = format!("/media/zones/films/{run}.png");
         let answer = ask(&held, "PUT", &path, "image/png", &text).await;
-        if refusal == "blocked: account suspended" {
-            // The zone has its own answer for them.
-            assert_eq!((answer.0, &answer.1["error"]), (403, &json!("Forbidden")));
-        } else {
-            judged(answer, &held, &path);
-        }
+        judged(answer, &held, &path);
 
         // Rules: one that opens something, and the end of one that closes it.
         for by in [&held, &helper] {

@@ -18,8 +18,9 @@ pub enum Block {
     Banned,
     /// Muted until this time, Unix seconds.
     MutedUntil(i64),
-    /// It could not be looked up. Whoever asks refuses, and says that it can be
-    /// tried again: "no ban" must never be inferred from an error.
+    /// It could not be looked up: the database is not bound, or the query failed.
+    /// Whoever asks refuses, and says that it can be tried again: "no ban" must never
+    /// be inferred from an error.
     Unknown,
 }
 

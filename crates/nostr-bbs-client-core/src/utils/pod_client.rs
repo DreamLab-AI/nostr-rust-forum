@@ -145,7 +145,32 @@ pub async fn provision_pod_signer(
     let resp: web_sys::Response = resp_val.unchecked_into();
     match resp.status() {
         201 | 409 => Ok(()),
-        s => Err(format!("pod provisioning failed: HTTP {s}")),
+        s => {
+            let body = body_text(&resp).await;
+            Err(standing_message(&body).map_or_else(
+                || format!("pod provisioning failed: HTTP {s}"),
+                str::to_string,
+            ))
+        }
+    }
+}
+
+/// The text of an answer, empty when it cannot be read.
+async fn body_text(resp: &web_sys::Response) -> String {
+    let Ok(text) = resp.text() else {
+        return String::new();
+    };
+    let text = JsFuture::from(text).await.ok();
+    text.and_then(|text| text.as_string()).unwrap_or_default()
+}
+
+/// Why a picture was not stored. One that starts with `HTTP 403` or `HTTP 404` has
+/// the pod made and the picture sent again ([`upload_to_target_signer`]).
+fn put_error_message(status: u16, body: &str) -> String {
+    match standing_message(body) {
+        Some(message) => message.to_string(),
+        None if body.is_empty() => format!("HTTP {status}"),
+        None => format!("HTTP {status}: {body}"),
     }
 }
 
@@ -216,18 +241,7 @@ async fn put_blob_signer(
     let resp: web_sys::Response = resp_val.unchecked_into();
 
     if !resp.ok() {
-        let status = resp.status();
-        if let Ok(tp) = resp.text() {
-            if let Ok(t) = JsFuture::from(tp).await {
-                if let Some(s) = t.as_string() {
-                    if let Some(message) = standing_message(&s) {
-                        return Err(message.to_string());
-                    }
-                    return Err(format!("HTTP {}: {}", status, s));
-                }
-            }
-        }
-        return Err(format!("HTTP {}", status));
+        return Err(put_error_message(resp.status(), &body_text(&resp).await));
     }
 
     // Parse response for the final URL
@@ -395,6 +409,9 @@ fn standing_message(body: &str) -> Option<&'static str> {
     match refusal_reason(body)?.as_str() {
         "account_sanctioned" => {
             Some("Your account is restricted, so you cannot change what is public in your storage.")
+        }
+        "pod_not_remade" => {
+            Some("Your account is restricted. A new pod can be made when the restriction ends.")
         }
         "pod_restricted" => Some("What is public in this storage cannot be changed now."),
         "standing_unavailable" => Some("Storage is busy. Try again in a moment."),
@@ -1119,22 +1136,27 @@ mod object_name_tests {
     /// No message starts with a status, which would have the pod made again.
     #[test]
     fn a_restricted_account_is_told_so() {
-        use super::{sealed_upload_error_message, standing_message, upload_error_message};
+        use super::{
+            put_error_message, sealed_upload_error_message, standing_message, upload_error_message,
+        };
         use crate::utils::attachment::kind_for_filename;
         let video = kind_for_filename("a.mp4").unwrap();
         for (status, reason, text) in [
             (403, "account_sanctioned", "Your account is restricted"),
             (403, "pod_restricted", "cannot be changed now"),
+            (403, "pod_not_remade", "when the restriction ends"),
             (503, "standing_unavailable", "Try again"),
         ] {
             let body = format!(r#"{{"error":"blocked","reason":"{reason}"}}"#);
             let said = standing_message(&body).unwrap();
             assert!(said.contains(text) && !said.starts_with("HTTP"), "{said}");
+            assert_eq!(put_error_message(status, &body), said);
             assert_eq!(upload_error_message(status, &body, video), said);
             assert_eq!(sealed_upload_error_message(status, &body, None), said);
         }
         for other in ["", "Forbidden", r#"{"reason":"too_large"}"#] {
             assert_eq!(standing_message(other), None);
+            assert!(put_error_message(403, other).starts_with("HTTP 403"));
         }
     }
 

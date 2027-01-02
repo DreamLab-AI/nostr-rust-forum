@@ -556,7 +556,7 @@ pub async fn find_effective_acl(
 }
 
 /// [`find_effective_acl`] as it would be if nothing were stored at `gone`.
-pub async fn find_acl_without(
+async fn find_acl_without(
     bucket: &worker::Bucket,
     kv: &worker::kv::KvStore,
     owner_pubkey: &str,
@@ -622,6 +622,37 @@ pub async fn find_acl_without(
             false,
         )),
     }
+}
+
+/// What the rule of `protected`, a file or a folder, decides, as places to look the
+/// rule up for: `protected` itself, and for a folder something in it. The two can
+/// have different rules further up: a file in `/a/` has the flat `/a.acl`, and the
+/// folder itself has not.
+fn decided_by_rule_of(protected: &str) -> Vec<String> {
+    let mut places = vec![protected.to_string()];
+    if protected.ends_with('/') {
+        // Nothing can be stored under this name, so it has no rule of its own.
+        places.push(format!("{protected}."));
+    }
+    places
+}
+
+/// Whether anything that the rule at `acl_path`, the one of `protected`, decides is
+/// public once that rule is gone. A rule further up that cannot be read may be public.
+pub async fn opens_without(
+    bucket: &worker::Bucket,
+    kv: &worker::kv::KvStore,
+    owner_pubkey: &str,
+    acl_path: &str,
+    protected: &str,
+) -> bool {
+    for place in decided_by_rule_of(protected) {
+        let next = find_acl_without(bucket, kv, owner_pubkey, &place, Some(acl_path)).await;
+        if next.is_none_or(|next| opens_within(&next, protected)) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Parse an R2 sidecar's bytes into an [`AclDocument`], stamping the

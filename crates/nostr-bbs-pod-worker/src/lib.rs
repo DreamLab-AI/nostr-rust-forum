@@ -1358,6 +1358,10 @@ async fn fetch_inner(
         if provision::pod_exists(&bucket, name).await {
             return json_error(&env, "Pod already provisioned", 409);
         }
+        if let Err(refused) = name_for_a_new_pod(&env, &bucket, &layout_db, name, name, None).await
+        {
+            return refused;
+        }
 
         let pod_base = public_pod_base_url(&env, &request_origin(&url));
         let pod_layout = provision::provision_pod(
@@ -1636,15 +1640,17 @@ async fn fetch_inner(
                     .map(String::from)
             });
 
-        // The name goes on the card, which everyone may read. A pod is made for a
-        // member under a sanction too, since it holds what is private, but without.
-        let display_name = match display_name {
-            Some(name) => match public_change_refusal(&env, Some(&req_pk), &owner_pubkey).await {
-                None => Some(name),
-                Some(no) if no.status() == 503 => return public_change_refused(&env, no),
-                Some(_) => None,
-            },
-            None => None,
+        let named = name_for_a_new_pod(
+            &env,
+            &bucket,
+            &quota_db,
+            &req_pk,
+            &owner_pubkey,
+            display_name,
+        );
+        let display_name = match named.await {
+            Ok(name) => name,
+            Err(refused) => return refused,
         };
 
         let pod_base = public_pod_base_url(&env, &nip98_origin);
@@ -1855,7 +1861,18 @@ async fn fetch_inner(
                 attachment = accepted
             }
             Err(no) => {
-                return json_error_with_reason(&env, &no.message, no.status, no.reason.as_deref())
+                // Whoever is under a sanction is told so when they upload. It is their
+                // own only: it says nothing of the zone, nor of the pod's owner.
+                let upload = method == Method::Put && no.status == 403 && no.reason.is_none();
+                if let Some(by) = requester_pubkey.as_deref().filter(|_| upload) {
+                    match public_change_refusal(&env, Some(by), by).await {
+                        Some(own) if own.status() == 403 => {
+                            return public_change_refused(&env, own)
+                        }
+                        _ => {}
+                    }
+                }
+                return json_error_with_reason(&env, &no.message, no.status, no.reason.as_deref());
             }
         }
     }
@@ -1875,19 +1892,10 @@ async fn fetch_inner(
     // ACL CRUD: paths ending with .acl
     // -----------------------------------------------------------------------
     if is_acl_path(&resource_path) {
-        // An owner's own change to an ACL sidecar ensures the row first too.
-        // (Authorisation of a non-owner is decided inside the handler, so only
-        // the owner, who always passes, is recorded here.)
-        if changes_pod(&method) && requester_pubkey.as_deref() == Some(owner_pubkey.as_str()) {
-            if let Some(resp) =
-                ensure_row_before_change(&env, &bucket, &quota_db, &owner_pubkey).await?
-            {
-                return Ok(resp);
-            }
-        }
         return handle_acl_request(
             &env,
             &bucket,
+            &quota_db,
             &kv,
             &owner_pubkey,
             &resource_path,
@@ -3069,17 +3077,50 @@ async fn mint_ticket(
 /// - Over a stored rule that cannot be read ([`acl::owner_may_repair`]), as long as it
 ///   is that very one. The owner may delete it too.
 /// - At the root of a pod that has no rule there ([`acl::owner_may_start_over`]), as
-///   long as there is none.
+///   long as there is none. What is left of a pod that was taken away, or was never
+///   finished, is not a pod: provisioning would put open rules beside the owner's. So
+///   there it is refused while a sanction is in force (ADR-2059).
 ///
-/// Storage that does not answer allows neither.
+/// Storage that does not answer allows neither. `Err`: the sanction, or that it could
+/// not be looked up.
 async fn repair_condition(
+    env: &Env,
     bucket: &Bucket,
     kv: &kv::KvStore,
     owner_pubkey: &str,
     requester_pubkey: Option<&str>,
     acl_path: &str,
     protected: &str,
-) -> Option<Conditional> {
+) -> std::result::Result<Option<Conditional>, public_change::Refused> {
+    let found = repair_found(
+        bucket,
+        kv,
+        owner_pubkey,
+        requester_pubkey,
+        acl_path,
+        protected,
+    );
+    let (condition, over_a_rule) = match found.await {
+        Some(found) => found,
+        None => return Ok(None),
+    };
+    if !over_a_rule && !provision::pod_exists(bucket, owner_pubkey).await {
+        if let Some(no) = public_change_refusal(env, requester_pubkey, owner_pubkey).await {
+            return Err(no);
+        }
+    }
+    Ok(Some(condition))
+}
+
+/// [`repair_condition`] but for the sanctions, and whether it is over a stored rule.
+async fn repair_found(
+    bucket: &Bucket,
+    kv: &kv::KvStore,
+    owner_pubkey: &str,
+    requester_pubkey: Option<&str>,
+    acl_path: &str,
+    protected: &str,
+) -> Option<(Conditional, bool)> {
     // Nobody else learns anything, nor costs a read.
     if requester_pubkey != Some(owner_pubkey) {
         return None;
@@ -3088,9 +3129,12 @@ async fn repair_condition(
     if let Some(object) = bucket.get(&r2_key).execute().await.ok()? {
         let stored = object.body()?.bytes().await.ok()?;
         return acl::owner_may_repair(owner_pubkey, requester_pubkey, acl_path, protected, &stored)
-            .then(|| Conditional {
-                etag_matches: Some(object.etag()),
-                ..Default::default()
+            .then(|| {
+                let condition = Conditional {
+                    etag_matches: Some(object.etag()),
+                    ..Default::default()
+                };
+                (condition, true)
             });
     }
     if acl_path != acl::ROOT_ACL {
@@ -3100,7 +3144,7 @@ async fn repair_condition(
     // A key with nothing stored has no pod yet: provisioning writes its rule.
     let has_pod = !provision::nothing_stored(bucket, owner_pubkey).await.ok()?;
     acl::owner_may_start_over(owner_pubkey, requester_pubkey, old.as_deref(), has_pod)
-        .then(create_only_condition)
+        .then(|| (create_only_condition(), false))
 }
 
 /// Handle GET/PUT/DELETE on `.acl` sidecar resources.
@@ -3112,6 +3156,7 @@ async fn repair_condition(
 async fn handle_acl_request(
     env: &Env,
     bucket: &Bucket,
+    db: &D1Database,
     kv: &kv::KvStore,
     owner_pubkey: &str,
     acl_path: &str,
@@ -3218,15 +3263,19 @@ async fn handle_acl_request(
             let repaired = if has_control {
                 None
             } else {
-                repair_condition(
+                let found = repair_condition(
+                    env,
                     bucket,
                     kv,
                     owner_pubkey,
                     requester_pubkey,
                     acl_path,
                     parent_path,
-                )
-                .await
+                );
+                match found.await {
+                    Ok(condition) => condition,
+                    Err(no) => return public_change_refused(env, no),
+                }
             };
             if !has_control && repaired.is_none() {
                 return if requester_pubkey.is_some() {
@@ -3342,6 +3391,10 @@ async fn handle_acl_request(
                 }
             }
 
+            // Allowed, whoever it is: the row goes first, as for a file.
+            if let Some(resp) = ensure_row_before_change(env, bucket, db, owner_pubkey).await? {
+                return Ok(resp);
+            }
             let put = bucket.put(&r2_key, data).http_metadata(HttpMetadata {
                 content_type: Some("application/ld+json".into()),
                 ..Default::default()
@@ -3372,18 +3425,22 @@ async fn handle_acl_request(
             // R2 deletes without a condition. Whatever a request has put there since
             // an unreadable rule was found leaves the owner in control of it, so the
             // owner may delete that too.
-            if !has_control
-                && repair_condition(
+            let allowed = has_control || {
+                let found = repair_condition(
+                    env,
                     bucket,
                     kv,
                     owner_pubkey,
                     requester_pubkey,
                     acl_path,
                     parent_path,
-                )
-                .await
-                .is_none()
-            {
+                );
+                match found.await {
+                    Ok(condition) => condition.is_some(),
+                    Err(no) => return public_change_refused(env, no),
+                }
+            };
+            if !allowed {
                 return if requester_pubkey.is_some() {
                     json_error(env, "acl:Control required to delete ACL", 403)
                 } else {
@@ -3396,16 +3453,16 @@ async fn handle_acl_request(
                 return json_error(env, "ACL document not found", 404);
             }
 
-            // Without it, the rule further up decides. One that cannot be read now
-            // may be public.
-            let next =
-                acl::find_acl_without(bucket, kv, owner_pubkey, parent_path, Some(acl_path)).await;
-            if next.is_none_or(|next| acl::opens_within(&next, parent_path)) {
+            // Without it, the rules further up decide.
+            if acl::opens_without(bucket, kv, owner_pubkey, acl_path, parent_path).await {
                 if let Some(no) = public_change_refusal(env, requester_pubkey, owner_pubkey).await {
                     return public_change_refused(env, no);
                 }
             }
 
+            if let Some(resp) = ensure_row_before_change(env, bucket, db, owner_pubkey).await? {
+                return Ok(resp);
+            }
             bucket.delete(&r2_key).await?;
 
             let resp_body = serde_json::json!({ "status": "deleted" });
@@ -3569,6 +3626,34 @@ async fn public_change_refusal(
     owner: &str,
 ) -> Option<public_change::Refused> {
     public_change::refusal(&public_change::Relay(env), requester, owner).await
+}
+
+/// The name for the card of the pod that `requester` asks for, or why no pod is made.
+///
+/// A new pod has folders that everyone may read. While a sanction is in force it is
+/// made only for a key that never had one, so that nothing private becomes public by
+/// it, and without the name, which goes on the public card (ADR-2059).
+async fn name_for_a_new_pod(
+    env: &Env,
+    bucket: &Bucket,
+    db: &D1Database,
+    requester: &str,
+    owner: &str,
+    name: Option<String>,
+) -> std::result::Result<Option<String>, Result<Response>> {
+    let first = match provision::never_had_a_pod(bucket, db, owner).await {
+        Ok(first) => first,
+        Err(e) => return Err(layout_unavailable(env, &e)),
+    };
+    if first && name.is_none() {
+        return Ok(None);
+    }
+    match public_change_refusal(env, Some(requester), owner).await {
+        None => Ok(name),
+        Some(no) if no.status() == 503 => Err(public_change_refused(env, no)),
+        Some(_) if first => Ok(None),
+        Some(_) => Err(public_change_refused(env, public_change::NO_NEW_POD)),
+    }
 }
 
 /// The response to a change refused by it.

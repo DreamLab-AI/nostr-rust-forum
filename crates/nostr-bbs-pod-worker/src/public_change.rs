@@ -30,6 +30,13 @@ const RELAY_DB: &str = "RELAY_DB";
 /// Said to somebody else about a pod whose owner is under a sanction: not which.
 pub const POD_RESTRICTED: &str = "blocked: what is public in this storage cannot be changed now";
 
+/// Said when a pod is asked for that is not made while a sanction is in force: the
+/// key had one, or something is stored for it.
+pub const NO_NEW_POD: Refused = Refused {
+    message: "blocked: a new pod can be made when the restriction ends",
+    reason: "pod_not_remade",
+};
+
 /// Why a change is refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Refused {

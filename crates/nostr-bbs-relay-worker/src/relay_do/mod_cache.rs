@@ -167,6 +167,19 @@ mod tests {
     }
 
     #[test]
+    fn an_unban_in_the_same_second_lifts_the_ban() {
+        let rows = [row("ban", None, NOW - 50), row("unban", None, NOW - 50)];
+        assert_eq!(resolve_block(&rows, NOW), Block::None);
+    }
+
+    #[test]
+    fn a_mute_is_over_at_its_end() {
+        let mute = [row("mute", Some(NOW), NOW - 50)];
+        assert_eq!(resolve_block(&mute, NOW), Block::None);
+        assert_eq!(resolve_block(&mute, NOW - 1), Block::MutedUntil(NOW));
+    }
+
+    #[test]
     fn unban_older_than_ban_does_not_lift() {
         // Re-ban after an unban: newest ban wins.
         let rows = [row("unban", None, NOW - 100), row("ban", None, NOW - 50)];

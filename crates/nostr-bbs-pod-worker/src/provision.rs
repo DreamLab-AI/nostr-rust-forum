@@ -152,7 +152,9 @@ fn acl_object(base: &str, rel: &str, acl: &serde_json::Value) -> PodObject {
     }
 }
 
-/// Every object of a pod, in write order. The card comes after everything its
+/// Every object of a pod, in write order. The rules that open something come first:
+/// what is stored in the pod while it is made is then judged by them, not by the
+/// owner's rule at the root alone. The card comes after everything its
 /// WebID document links to, and the root marker (what `pod_exists` checks) is
 /// NOT in this list: it is written last by [`provision_with`].
 pub(crate) fn pod_objects(
@@ -293,7 +295,16 @@ pub(crate) fn pod_objects(
             content_type: Layout::Legacy.card_content_type(),
         },
     });
+    // The sort is stable.
+    out.sort_by_key(|object| !opens(object));
     out
+}
+
+/// Whether `object` is an access rule by which anything is public.
+fn opens(object: &PodObject) -> bool {
+    object.key.ends_with(".acl")
+        && crate::acl::parse_acl_with_cap(&object.body)
+            .is_none_or(|rule| crate::acl::makes_public(&rule))
 }
 
 /// Settle a key's layout: the one rule, shared by provisioning and by the
@@ -485,6 +496,21 @@ pub(crate) async fn nothing_stored(bucket: &Bucket, owner_pubkey: &str) -> Resul
     let prefix = format!("pods/{owner_pubkey}/");
     let page = bucket.list().prefix(prefix).limit(1).execute().await?;
     Ok(page.objects().is_empty())
+}
+
+/// Whether the key never had a pod here: nothing is stored for it and it has no
+/// `quota_usage` row.
+///
+/// The row is made by [`settle_layout_cf`] before every authorised write, and before
+/// a pod is taken away, which keeps it. So a write that is still under way, judged by
+/// the rules of a pod that is gone by now, has left a row.
+pub(crate) async fn never_had_a_pod(
+    bucket: &Bucket,
+    db: &D1Database,
+    owner_pubkey: &str,
+) -> Result<bool> {
+    let row = crate::layout::read_stored_layout(db, owner_pubkey).await?;
+    Ok(row.is_none() && nothing_stored(bucket, owner_pubkey).await?)
 }
 
 /// Check if a pod exists (has a root container).
@@ -980,6 +1006,27 @@ mod tests {
             Ok(Layout::JsonLd)
         );
         assert!(layout_of_row(None).is_err());
+    }
+
+    /// A file stored while the pod is made finds every rule that opens something.
+    #[test]
+    fn the_rules_that_open_come_before_all_else() {
+        for layout in [Layout::JsonLd, Layout::Legacy] {
+            let objects = pod_objects(layout, PK, "did:nostr:x", BASE, None);
+            let open: Vec<&str> = objects
+                .iter()
+                .take_while(|object| opens(object))
+                .map(|object| object.key.split_once(PK).unwrap().1)
+                .collect();
+            let rules = [
+                "/public/.acl",
+                "/media/public/.acl",
+                "/profile/.acl",
+                "/settings/publicTypeIndex.jsonld.acl",
+            ];
+            assert_eq!(open, rules);
+            assert!(!objects[open.len()..].iter().any(opens));
+        }
     }
 
     #[test]
