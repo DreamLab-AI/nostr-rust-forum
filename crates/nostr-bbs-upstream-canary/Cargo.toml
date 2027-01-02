@@ -46,3 +46,7 @@ js-sys = { workspace = true }
 
 [dev-dependencies]
 serde = { workspace = true }
+
+# The same tests run natively and, for wasm32, in a browser.
+[target.'cfg(target_arch = "wasm32")'.dev-dependencies]
+wasm-bindgen-test = { workspace = true }

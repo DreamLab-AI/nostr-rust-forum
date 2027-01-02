@@ -270,6 +270,7 @@ jobs:
   # Browser storage tests — stored zone keys against a real IndexedDB
   #
   # What a storage transaction leaves behind cannot be tested on the host.
+  # The upstream canary (ADR-2002) runs here too: the same tool and browser.
   # Reports only: not in the list of required jobs below.
   # ---------------------------------------------------------------------------
   browser-storage:
@@ -298,7 +299,9 @@ jobs:
       - name: Build the tests
         env:
           CARGO_PROFILE_DEV_DEBUG: "0"
-        run: cargo test --locked --no-run -p nostr-bbs-client-core --target wasm32-unknown-unknown --test zone_key_storage --test zone_key_storage_held --test app_key_storage
+        run: |
+          cargo test --locked --no-run -p nostr-bbs-client-core --target wasm32-unknown-unknown --test zone_key_storage --test zone_key_storage_held --test app_key_storage
+          cargo test --locked --no-run -p nostr-bbs-upstream-canary --target wasm32-unknown-unknown --test published_vectors
 
       # They take seconds; one that waits for ever must not hold the job.
       - name: Test in Chrome
@@ -309,6 +312,7 @@ jobs:
         run: |
           export CHROMEDRIVER="$CHROMEWEBDRIVER/chromedriver"
           cargo test --locked -p nostr-bbs-client-core --target wasm32-unknown-unknown --test zone_key_storage --test zone_key_storage_held --test app_key_storage
+          cargo test --locked -p nostr-bbs-upstream-canary --target wasm32-unknown-unknown --test published_vectors
 
   # ---------------------------------------------------------------------------
   # Pod handler — the built pod worker in a local workerd, with D1 and R2 in

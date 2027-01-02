@@ -7,6 +7,9 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 
 ## [Unreleased]
 
+- **The upstream `nostr` crate is tested against published vectors in a browser**, `nostr-bbs-upstream-canary`. The same tests
+  run natively. ADR-2002 records the verdict. Nothing that ships changes.
+
 ## [1.0.0-beta.31] — 2026-12-31
 
 **Changes**

@@ -1,29 +1,21 @@
-//! F26 — Upstream `nostr` crate validation canary (per ADR-076 D5).
+//! The canary for the upstream `nostr` crate (ADR-2002).
 //!
-//! Before the forum can absorb the hand-rolled `nostr-core` modules into the
-//! upstream `nostr` crate (rust-nostr.org), we need empirical evidence that
-//! `nostr` (without `nostr-sdk`) compiles and runs correctly on the forum's
-//! specific WASM/Cloudflare Workers build matrix:
+//! The forum takes cryptography from upstream only where it has been run, not
+//! merely compiled, on the target the forum ships: `wasm32-unknown-unknown`.
+//! This crate does that running. Nothing links it.
 //!
-//! - target: `wasm32-unknown-unknown`
-//! - toolchain: Rust 1.84.0+ (per Sprint v9 STREAM-C)
-//! - features: `nip04`, `nip19`, `nip44`, `nip59`, `nip98`
-//!   (all default-features = false; `std` only)
+//! - `cargo test -p nostr-bbs-upstream-canary` runs the tests natively.
+//! - The same tests built for wasm32 run in Chrome, in the CI job
+//!   `browser storage tests`.
 //!
-//! This crate is **not** linked into the forum binary. It exists so that
-//! `cargo check --target wasm32-unknown-unknown -p nostr-upstream-canary`
-//! and `cargo test -p nostr-upstream-canary` (native) tell us:
+//! `tests/published_vectors.rs` holds the tests: NIP-44, BIP-340 and NIP-19
+//! against published vectors, and NIP-04, NIP-59 and NIP-98, which have none
+//! that can be used. The functions here are the first smokes, kept so that a
+//! binary can call them.
 //!
-//! - **PASS** → ADR-076 D5 acceptance criteria met → proceed to per-module
-//!   absorption (D6); record outcome as **Shape A** (full absorption).
-//! - **FAIL** → some upstream feature does not satisfy the build matrix →
-//!   record outcome as **Shape C** (patch-in-place fallback) and document
-//!   which feature flag failed for an upstream PR.
-//!
-//! The test functions reuse the paulmillr/nip44 reference vectors vendored
-//! at `docs/specs/fixtures/nip44-v2.json` (VisionClaw monorepo) so a
-//! successful PASS doubles as a regression guard for C1 (the conv-key bug
-//! the hand-roll shipped).
+//! A pass is **Shape A**: a module of `nostr-bbs-core` may be replaced by
+//! upstream. A failure is **Shape C**: the module stays. The verdict, with the
+//! versions it was reached on, is recorded in ADR-2002.
 
 #![allow(dead_code)]
 
