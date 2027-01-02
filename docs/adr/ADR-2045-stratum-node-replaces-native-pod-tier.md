@@ -18,6 +18,8 @@ acceptance_boundary: Source on main shows decisions 1 to 6 built (removal of the
 
 # ADR-2045 — Private member storage on a Stratum node replaces the native pod tier
 
+> Owner decision, 2 January 2027: accepted in principle. Activation stays staged until one member has completed a join on a live node and the run is recorded here.
+
 ## Context
 
 ADR-093 (archive) added a self-hosted pod tier: a bare solid-pod-rs server behind a Cloudflare Tunnel,

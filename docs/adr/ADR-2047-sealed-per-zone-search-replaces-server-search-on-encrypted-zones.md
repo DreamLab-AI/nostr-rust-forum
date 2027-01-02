@@ -3,7 +3,7 @@ id: ADR-2047
 title: Sealed per-zone search on the member's device replaces server search on encrypted zones
 date: 2026-12-20
 decision_status: accepted
-implementation_status: partial
+implementation_status: complete
 activation_status: staged
 supersedes: []
 superseded_by: []
@@ -11,11 +11,13 @@ verified_commit: "3537801d (worktree HEAD on fix/estate-audit-2026-12-20, three 
 owner: jjohare
 review_trigger: Phase 3 of the sealed-search design (a cohort check that lets the search worker serve unencrypted private zones to members); the first deployment that sets SEARCH_PUBLISHERS and runs the nightly update; a change to the manifest format or the per-epoch search key derivation; a proposal to give the search worker any key or plaintext of an encrypted zone
 repo: nostr-rust-forum
-evidence_class: source
-acceptance_boundary: Source on main shows the public search endpoints closed to admins, the per-zone mode and its validation, the sealed index objects served from the pod worker, the manifest verification and key derivation in the client, and a search worker that has no network code. It does not establish that any deployment has set SEARCH_PUBLISHERS, built or published an index, run the nightly update or purged the old server index, and no test was run for this record. activation_status is staged on that basis. implementation_status is partial because server mode for unencrypted private zones has no cohort check yet, so it answers admins only. The owner accepted the decision on 2026-12-20.
+evidence_class: source+deployment
+acceptance_boundary: Source on main shows the public search endpoints closed to admins, the per-zone mode and its validation, the sealed index objects served from the pod worker, the manifest verification and key derivation in the client, and a search worker that has no network code. It does not establish that any deployment has built or published an index, run the nightly update or purged the old server index, and no test was run for this record. activation_status is staged on that basis. The owner accepted the decision on 2026-12-20. Both web clients built from 5351e7d9, v1.0.0-beta.31, were deployed on 31 December 2026 (dreamlab-ai-website run 52952374621), with SEARCH_PUBLISHERS set.
 ---
 
 # ADR-2047 — Sealed per-zone search on the member's device replaces server search on encrypted zones
+
+> Owner decision, 2 January 2027: narrowed. Phase 3 (server mode for unencrypted private zones, with a cohort check) is withdrawn, so the remaining scope is built.
 
 > **Note 2026-12-21.** The stale rerank configuration named under Consequences is removed from the search worker's
 > `wrangler.toml`. The admin rule is now one table (`Route::admin_only` in `search-worker/src/lib.rs`), under test: every
@@ -73,7 +75,7 @@ ADR-2016 exists to prevent. The search worker is also the only place that held a
 - The search worker still carries stale configuration: `crates/nostr-bbs-search-worker/wrangler.toml` sets
   `JEV_SEARCH_RERANK` and System One variables that nothing reads, because the rerank code is deleted. Cleaning them is
   outside this record.
-- Server mode for unencrypted private zones (Phase 3 of the design) is not built: the code comment at
+- *(Phase 3 withdrawn 2 January 2027.)* Server mode for unencrypted private zones (Phase 3 of the design) is not built: the code comment at
   `search-worker/src/lib.rs:404-407` says "Until then: admins".
 - Alternatives not taken: keeping a server index behind NIP-98 plus cohort checks for encrypted zones (the server
   would hold plaintext); embedding queries at the server (query text leaves the device).

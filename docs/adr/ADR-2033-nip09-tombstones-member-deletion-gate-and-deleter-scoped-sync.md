@@ -4,7 +4,7 @@ title: The relay keeps NIP-09 tombstones and gates members' kind-5s; clients syn
 date: 2026-11-22
 decision_status: accepted
 implementation_status: complete
-activation_status: staged
+activation_status: live
 supersedes: []
 superseded_by: []
 verified_commit: 3c48e26
@@ -13,8 +13,8 @@ owner: jjohare
 review_trigger: the first moderator removal of a migrated post observed on a live deployment; an admin un-tombstone route or a record of original authors of migrated posts (sealed_authors) being built; any change to MAX_TIMESTAMP_DRIFT or to the relay's kind-5 handling; the first browser or live-relay run of the incremental sync
 repo: nostr-rust-forum
 domain: BASELINE-architecture.md
-evidence_class: source+ci
-acceptance_boundary: Established at 3c48e26 - the code paths below exist and are wired as described (read by line), and the CI run for that commit concluded success (its test job is `cargo test --workspace --all-targets --all-features`, `.github/workflows/ci.yml:113`; no cargo test or build was run for this record). Not established - behaviour against real Cloudflare D1 (a 2,000-target gate lookup binds one JSON parameter of about 134 KB), any WebSocket-level test of the gate wiring, any browser run of the client sync, and whether the deployed DreamLab workers and client run this commit. The PR threads record that the live test follows the repin.
+evidence_class: source+ci+deployment
+acceptance_boundary: Established at 3c48e26 - the code paths below exist and are wired as described (read by line), and the CI run for that commit concluded success (its test job is `cargo test --workspace --all-targets --all-features`, `.github/workflows/ci.yml:113`; no cargo test or build was run for this record). Not established - behaviour against real Cloudflare D1 (a 2,000-target gate lookup binds one JSON parameter of about 134 KB), any WebSocket-level test of the gate wiring, and any browser run of the client sync. The relay worker deployed on 31 December 2026 (dreamlab-ai-website run 52952395486) was built from 5351e7d9, v1.0.0-beta.31, which contains this, and both web clients built from 5351e7d9, v1.0.0-beta.31, were deployed on 31 December 2026 (dreamlab-ai-website run 52952374621).
 ---
 
 # ADR-2033 — The relay keeps NIP-09 tombstones and gates members' kind-5s; clients sync deletions incrementally and scope each tombstone to its deleter
