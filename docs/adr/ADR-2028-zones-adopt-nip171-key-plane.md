@@ -15,6 +15,8 @@ repo: nostr-rust-forum
 
 # ADR-2028 — Zones adopt the NIP-171 key plane and ticket format; board transport stays signed kind 42; one owner per zone
 
+> Owner decision, 2 January 2027: parked. The record stays proposed and nothing further is built until it is taken up again.
+
 ## Context
 
 `docs/interop/zone-redesign-and-lossy-reset-2026-10-20.md` compared our ADR-2016 zones with the
