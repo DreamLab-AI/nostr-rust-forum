@@ -4,7 +4,7 @@ title: Pin an existing section to a zone from zone config
 date: 2026-11-28
 decision_status: accepted
 implementation_status: complete
-activation_status: staged
+activation_status: live
 supersedes: []
 superseded_by: []
 verified_commit: branch feat/zone-channel-pin (WP1 a2773ae and 8892963, WP2 642445e, WP3 d354a6d, WP4 ef7ce23, WP5 505fda9, review fixes in the commits after 966522a), built on main 416534e
@@ -13,8 +13,8 @@ owner: jjohare
 review_trigger: the first deployment that configures a pin; any new reader of channel_zones or of the relay's channel→zone memo; any new place a client derives a channel's zone from the kind-40 section tag rather than ChannelMeta::section
 repo: nostr-rust-forum
 domain: BASELINE-architecture.md
-evidence_class: source+test
-acceptance_boundary: Established by unit and integration tests on the branch (relay pin resolution including D1 errors and double pins, read and write decisions for a pinned channel by viewer class, the foreign-zk refusal, profile stats and triage overlays; config validation and byte-identical ZONE_CONFIG projections from fixtures captured before the change; client effective section, cache healing on pin removal and from pre-change caches, key choice, the empty-cohort membership rule, bind refusal; search-build skip and exclusion), plus cargo fmt, clippy -D warnings, the wasm32 workspace check, the workspace test suite, rustdoc -D warnings and the ADR checks. Not established - behaviour against a deployed relay, D1 or Durable Object (including whether a redeploy evicts DO memory, which the design no longer depends on), in a browser, in the BBS, or with an old client build; those are rollout checks.
+evidence_class: source+test+deployment
+acceptance_boundary: Established by unit and integration tests on the branch (relay pin resolution including D1 errors and double pins, read and write decisions for a pinned channel by viewer class, the foreign-zk refusal, profile stats and triage overlays; config validation and byte-identical ZONE_CONFIG projections from fixtures captured before the change; client effective section, cache healing on pin removal and from pre-change caches, key choice, the empty-cohort membership rule, bind refusal; search-build skip and exclusion), plus cargo fmt, clippy -D warnings, the wasm32 workspace check, the workspace test suite, rustdoc -D warnings and the ADR checks. Not established - behaviour against a deployed relay, D1 or Durable Object (including whether a redeploy evicts DO memory, which the design no longer depends on), in a browser, in the BBS, or with an old client build; those are rollout checks. The relay worker deployed on 31 December 2026 (dreamlab-ai-website run 52952395486) was built from 5351e7d9, v1.0.0-beta.31 with one section pinned to a zone in its configuration, and both web clients built from 5351e7d9, v1.0.0-beta.31, were deployed on 31 December 2026 (dreamlab-ai-website run 52952374621) with the same pin; the rollout checks are not recorded here.
 ---
 
 # ADR-2037 — Pin an existing section to a zone from zone config

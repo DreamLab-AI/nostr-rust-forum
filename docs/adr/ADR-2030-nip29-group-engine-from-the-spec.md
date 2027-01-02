@@ -15,6 +15,8 @@ repo: nostr-rust-forum
 
 # ADR-2030 — Serve NIP-29 groups from a relay-signed engine written from the spec in an AGPL crate, with zone cohorts as the one membership authority
 
+> Owner decision, 2 January 2027: parked after phase 0 (decision 8). The record stays proposed and the engine is not built until it is taken up again.
+
 > **Note 2026-12-21.** Decision 11 orders activation after ADR-2162, a record of the agent runtime. That runtime is retired and nothing in this
 > repository names a successor, so that step cannot be met as written. The order must be decided again before this record is
 > accepted. See also "Status re-check" at the end.

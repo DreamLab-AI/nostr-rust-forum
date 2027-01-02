@@ -2,9 +2,9 @@
 id: ADR-2012
 title: The pod-worker D1 ledger becomes a derived view over the sidestr chain, and solid-pod-rs moves in lockstep with the host
 date: 2026-09-21
-decision_status: proposed
+decision_status: accepted
 implementation_status: partial
-activation_status: inactive
+activation_status: live
 supersedes: []
 superseded_by: []
 verified_commit: e43fbbc5420671ecb157591c3a49f259bcd14317
@@ -12,9 +12,13 @@ owner: jjohare
 review_trigger: the three-ledger equality test first passing; any change to `derive_deposit_address` or its known-answer vectors; any new route that credits a `/pay/` balance; the solid-pod-rs post-port version publishing to crates.io; any proposal to add a forum-owned event kind for value or settlement
 repo: nostr-rust-forum
 domain: BASELINE-architecture.md
+evidence_class: source+test+deployment
+acceptance_boundary: Tests in crates/nostr-bbs-pod-worker (pay_ledger/tests.rs, tests/pay_credit_guard.rs) cover decision 6 and the journal. The pod worker deployed on 30 December 2026 (dreamlab-ai-website run 52738431007) was built from e3957886, which contains them. Not established - a deposit credited on the deployed worker.
 ---
 
 # ADR-2012 — The pod-worker D1 ledger becomes a derived view over the sidestr chain, and solid-pod-rs moves in lockstep with the host
+
+> Owner decision, 2 January 2027: accepted, narrowed to decision 6 and its credit journal. The chain-derived view is withdrawn: the clauses marked below are no longer part of the decision, and their text is kept. Decisions 3, 4 and 5 are unchanged; decision 4 is not built, so implementation is partial.
 
 ## Context
 
@@ -45,7 +49,7 @@ script it paid, keyed without its chain and with the txid's case preserved.
 
 ## Decision
 
-1. **The D1 ledger is demoted to a derived, height-stamped view.** `read_balance` and the
+1. *(Withdrawn 2 January 2027, except the amendment of 2026-10-02 below.)* **The D1 ledger is demoted to a derived, height-stamped view.** `read_balance` and the
    trait's `read_ledger` fold UTXOs read through the `sidestr-node` HTTP surface rather than
    reporting a stored number. The D1 tables become a bounded cache whose staleness bound is an
    error, not a slightly old figure. The adapter and its 28 tests survive; its authority does
@@ -58,7 +62,7 @@ script it paid, keyed without its chain and with the txid's case preserved.
    refuses a row with neither. A balance moves only in the D1 batch that writes its row,
    reading account and amount back from it (`:168`), so the view can later be checked
    row by row against the chain. Existing rows and balances are untouched.
-2. **`credit_atomic` and `debit_atomic` stop being settlement.** After the cutover the only
+2. *(Withdrawn 2 January 2027, except the amendment of 2026-10-02 below.)* **`credit_atomic` and `debit_atomic` stop being settlement.** After the cutover the only
    credit in the estate is a peg-in claim and the only debit is a chain spend
    (agentbox ADR-2099 D3). The two functions either move behind the view as cache maintenance
    or are removed with `WebLedger::credit` / `debit` upstream (solid-pod-rs ADR-2008 D5). No

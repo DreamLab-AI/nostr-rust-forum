@@ -4,7 +4,7 @@ title: A deep-linked page reports "not found" only after an authenticated answer
 date: 2026-11-22
 decision_status: accepted
 implementation_status: complete
-activation_status: staged
+activation_status: live
 supersedes: []
 superseded_by: []
 verified_commit: 4a73a7a (zone-key wait from fd31193 and the 2026-11-23 note, read 2026-11-23; tests not run for the note); 3c48e26 (Context, Decision and Verification text)
@@ -13,8 +13,8 @@ owner: jjohare
 review_trigger: a change to the zone-key grant sync or its stall window and cap (zone_crypto/grant_backlog.rs); a change to the relay's AUTH or subscription-cap handling
 repo: nostr-rust-forum
 domain: BASELINE-architecture.md
-evidence_class: source+ci+runtime
-acceptance_boundary: Established at 3c48e26 - the receipt logic and the page decisions exist as described (read by line) and the CI run for that commit concluded success. Not established - any browser run; the thread of PR 91 records that none had been made. implementation_status is partial because the operator observed on 2026-11-22 that in an encrypted zone a cold link can still show "Topic Not Found" for about 12 to 29 seconds before correcting itself; this ADR's rule does not yet cover the wait for zone keys. Added 2026-11-23 - kit PR #98 (fd31193) added the zone-key wait, and the operator's live run of 2026-11-22 on the deployed build at fd31193 (a cold device opening an encrypted-zone topic link) showed "Fetching your keys for this zone…" from 9.2 s and the topic at 28.4 s with no "Topic Not Found"; that is the first browser run (operator-reported, not repeated by the recorder) and, with CI run 45068503736 for fd31193 concluding success, the reason implementation_status is now complete. The concurrency limits KF-22 and KF-24 stay open and are not part of the rule.
+evidence_class: source+ci+runtime+deployment
+acceptance_boundary: Established at 3c48e26 - the receipt logic and the page decisions exist as described (read by line) and the CI run for that commit concluded success. Not established - any browser run; the thread of PR 91 records that none had been made. implementation_status is partial because the operator observed on 2026-11-22 that in an encrypted zone a cold link can still show "Topic Not Found" for about 12 to 29 seconds before correcting itself; this ADR's rule does not yet cover the wait for zone keys. Added 2026-11-23 - kit PR #98 (fd31193) added the zone-key wait, and the operator's live run of 2026-11-22 on the deployed build at fd31193 (a cold device opening an encrypted-zone topic link) showed "Fetching your keys for this zone…" from 9.2 s and the topic at 28.4 s with no "Topic Not Found"; that is the first browser run (operator-reported, not repeated by the recorder) and, with CI run 45068503736 for fd31193 concluding success, the reason implementation_status is now complete. The concurrency limits KF-22 and KF-24 stay open and are not part of the rule. Both web clients built from 5351e7d9, v1.0.0-beta.31, were deployed on 31 December 2026 (dreamlab-ai-website run 52952374621).
 ---
 
 # ADR-2034 — A deep-linked page reports "not found" only after an authenticated answer from the relay

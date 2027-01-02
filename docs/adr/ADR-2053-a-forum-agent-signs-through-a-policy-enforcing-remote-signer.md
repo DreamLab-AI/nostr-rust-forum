@@ -2,7 +2,7 @@
 id: ADR-2053
 title: A forum agent signs through a policy-enforcing remote signer
 date: 2026-12-22
-decision_status: proposed
+decision_status: accepted
 implementation_status: complete
 activation_status: inactive
 supersedes: []
@@ -16,6 +16,8 @@ acceptance_boundary: The crate and its tests, run with generated keys against re
 ---
 
 # ADR-2053 — A forum agent signs through a policy-enforcing remote signer
+
+> Owner decision, 2 January 2027: accepted as built. It is not deployed.
 
 ## Context
 
