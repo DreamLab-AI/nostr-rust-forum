@@ -135,7 +135,7 @@ fn nip44_the_longest_messages() {
     assert_eq!(long.len(), 3);
     for c in long {
         let key = ConversationKey::from_slice(&bytes(c, "conversation_key")).unwrap();
-        let mut seal = |plain: &str| {
+        let seal = |plain: &str| {
             v2::encrypt_to_bytes_with_rng(&mut Nonce(bytes(c, "nonce")), &key, plain.as_bytes())
         };
         let plain = text(c, "pattern").repeat(c["repeat"].as_u64().unwrap() as usize);
