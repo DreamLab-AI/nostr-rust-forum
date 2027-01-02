@@ -668,20 +668,14 @@ impl WalletStore {
         (total, last)
     }
 
-    /// The asset tipped on a post on this chain, the mirror's count plus this
-    /// browser's pending tips.
-    pub fn tip_total(&self, event_id: &str) -> TipTotal {
-        let mut t = self
+    /// What a post's author was tipped for it on this chain: the mirror's
+    /// count plus this browser's pending tips to that author.
+    pub fn tip_total(&self, event_id: &str, author_pubkey: &str) -> TipTotal {
+        let on_chain = self
             .snapshot()
-            .and_then(|s| s.tips.get(event_id).copied())
+            .map(|s| s.tips_on(event_id, author_pubkey))
             .unwrap_or_default();
-        for p in self.pending.get().iter() {
-            if p.tip_event.as_deref() == Some(event_id) {
-                t.asset += p.asset;
-                t.count += 1;
-            }
-        }
-        t
+        with_pending_tips(on_chain, &self.pending.get(), event_id, author_pubkey)
     }
 
     /// Unlock spending for this session with a pasted nsec (or hex): the
@@ -1093,6 +1087,28 @@ fn incoming_units(all: u64, free: u64, sent: u64) -> u64 {
     all.saturating_sub(free).saturating_sub(sent)
 }
 
+/// `total` with the tips among `pending` that pay the author of `event_id`.
+fn with_pending_tips(
+    mut total: TipTotal,
+    pending: &[Pending],
+    event_id: &str,
+    author_pubkey: &str,
+) -> TipTotal {
+    let Some(author) = chain::script_of(author_pubkey).map(|s| s.to_hex_string()) else {
+        return total;
+    };
+    for p in pending {
+        let on_post = p.tip_event.as_deref();
+        if on_post.is_some_and(|e| e.eq_ignore_ascii_case(event_id))
+            && p.to.eq_ignore_ascii_case(&author)
+        {
+            total.asset += p.asset;
+            total.count += 1;
+        }
+    }
+    total
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -1106,6 +1122,38 @@ mod tests {
     }
 
     use super::*;
+
+    /// A tip not mined yet counts by the same rule as one that is.
+    #[test]
+    fn a_pending_tip_counts_only_when_it_pays_the_post_s_author() {
+        let (author, other, post) = ("ab".repeat(32), "cd".repeat(32), "ef".repeat(32));
+        let sent = |to: &str, tip_event: Option<&String>| Pending {
+            txid: "00".repeat(32),
+            kind: PendingKind::Tip,
+            to: chain::script_of(to).unwrap().to_hex_string(),
+            asset: 5,
+            sats: 0,
+            fee: 0,
+            spent: vec![],
+            tip_event: tip_event.cloned(),
+            hand_root: None,
+            at: 0,
+        };
+        let on_chain = TipTotal { asset: 7, count: 1 };
+        let total = |p: &[Pending]| with_pending_tips(on_chain, p, &post, &author);
+        let two = TipTotal {
+            asset: 12,
+            count: 2,
+        };
+        assert_eq!(total(&[sent(&author, Some(&post))]), two);
+        assert_eq!(total(&[sent(&other, Some(&post))]), on_chain);
+        assert_eq!(total(&[sent(&author, Some(&other))]), on_chain);
+        assert_eq!(total(&[sent(&author, None)]), on_chain);
+        assert_eq!(
+            with_pending_tips(on_chain, &[sent(&author, Some(&post))], &post, "no key"),
+            on_chain
+        );
+    }
 
     #[test]
     fn pending_lists_are_kept_per_chain() {

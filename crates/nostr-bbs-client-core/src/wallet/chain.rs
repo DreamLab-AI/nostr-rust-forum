@@ -361,7 +361,7 @@ pub struct TxSummary {
     pub coinbase: bool,
 }
 
-/// Tips on one post.
+/// What one script was tipped on one post.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TipTotal {
     /// Units of the chain's asset tipped.
@@ -380,8 +380,26 @@ pub struct Snapshot {
     pub asset: Option<Txid>,
     /// Every transaction, oldest first.
     pub txs: Vec<TxSummary>,
-    /// The asset tipped per post, by event id.
-    pub tips: HashMap<String, TipTotal>,
+    /// What each script was tipped, by post ([`Snapshot::tips_on`]).
+    tips: Tips,
+}
+
+/// Tips by post (event id) and the script paid, both lower-case hex.
+type Tips = HashMap<(String, String), TipTotal>;
+
+impl Snapshot {
+    /// What the author of a post was tipped for it. A tip is a transfer to the
+    /// author's own script (ADR-2015, decision 5), so what a transaction that
+    /// names the post pays to anybody else is not counted.
+    pub fn tips_on(&self, event_id: &str, author_pubkey: &str) -> TipTotal {
+        script_of(author_pubkey)
+            .and_then(|s| {
+                self.tips
+                    .get(&(event_id.to_ascii_lowercase(), s.to_hex_string()))
+            })
+            .copied()
+            .unwrap_or_default()
+    }
 }
 
 impl std::fmt::Debug for Snapshot {
@@ -483,7 +501,7 @@ struct ReplayOf<F: HeaderFamily> {
     state: Option<StateOf<F>>,
     assets: AssetView,
     txs: Vec<TxSummary>,
-    tips: HashMap<String, TipTotal>,
+    tips: Tips,
 }
 
 fn invalid(e: impl std::fmt::Display) -> String {
@@ -669,12 +687,13 @@ impl<F: HeaderFamily> ReplayOf<F> {
             let hand_from = records
                 .iter()
                 .find_map(|(_, t)| nostr_bbs_poker::group::parse_from_memo(t).map(str::to_string));
-            // a tip counts what output 0 carries of the asset, when the rule held
-            if let (Some(ev), None) = (&tip_event, &broken) {
-                let n = outs.first().map(|l| l.asset).unwrap_or(0);
-                if n > 0 {
-                    let t = self.tips.entry(ev.clone()).or_default();
-                    t.asset += n;
+            // a tip counts what output 0 carries of the asset, when the rule
+            // held, for the script that output pays
+            if let (Some(ev), None, Some(paid)) = (&tip_event, &broken, outs.first()) {
+                if paid.asset > 0 {
+                    let key = (ev.clone(), paid.script.clone());
+                    let t = self.tips.entry(key).or_default();
+                    t.asset += paid.asset;
                     t.count += 1;
                 }
             }
@@ -1534,6 +1553,16 @@ mod tests {
             coins: &[Coin],
             amount: u64,
         ) -> sidestr_wallet::Result<sidestr_wallet::asset::Transfer> {
+            dream_transfer_to(s, ext, coins, &them(), amount, &[])
+        }
+        fn dream_transfer_to(
+            s: &Snapshot,
+            ext: &ExternalSigner,
+            coins: &[Coin],
+            to: &ScriptBuf,
+            amount: u64,
+            memos: &[String],
+        ) -> sidestr_wallet::Result<sidestr_wallet::asset::Transfer> {
             build_transfer(
                 &TransferRequest {
                     chain: s.state.document(),
@@ -1541,14 +1570,30 @@ mod tests {
                     view: &s.assets,
                     tip_height: s.height(),
                     asset: dream5(),
-                    to: &them().to_hex_string(),
+                    to: &to.to_hex_string(),
                     amount,
-                    memos: &[],
+                    memos,
                     fee: None,
                 },
                 ext,
                 &sidestr_wallet::Permissive,
             )
+        }
+
+        /// The fixture with one more block read on top of it, holding `tx`:
+        /// what a replay reads before it applies a block.
+        fn read_on_top(tx: Transaction) -> Snapshot {
+            let dat = include_bytes!("testdata/dream-blocks.dat").to_vec();
+            let mut replay = Replay::new(&DREAM_TBTC5, Some(dream5()), dat, None).unwrap();
+            while replay.step().unwrap() {}
+            let ReplayFamily::Stock(mut replay) = replay.0 else {
+                panic!("sidestr:dream has stock headers");
+            };
+            let (height, at) = replay.blocks.last().cloned().unwrap();
+            let mut block = bitcoin::Block::decode(&replay.dat[at]).unwrap();
+            block.txdata = vec![tx];
+            replay.read(height + 1, &block);
+            replay.finish(ChainState::Stock).unwrap()
         }
 
         /// A DREAM transfer on `sidestr:dream`, built as the wallet builds
@@ -1577,6 +1622,56 @@ mod tests {
             assert_eq!(all.asset_change, 0);
             let out = dream_carried_out(&s, &all.spend.tx).expect("the rule holds");
             assert_eq!((out[0], out.iter().sum::<u64>()), (SUPPLY, SUPPLY));
+        }
+
+        /// A tip is what output 0 pays the post's author (ADR-2015, decision
+        /// 5). The same record on a payment to anybody else adds nothing to
+        /// what that author was tipped.
+        #[test]
+        fn a_tip_counts_only_when_it_pays_the_post_s_author() {
+            let s = dream5_snap();
+            let (ext, coins, _) = holder(&s);
+            let author = pubkey_of_script(&them()).unwrap();
+            let post = "ab".repeat(32);
+            let memo = [format!("{TIP_PREFIX}{post}")];
+            let pay = |to: &ScriptBuf, amount, memos: &[String]| {
+                let t = dream_transfer_to(&s, &ext, &coins, to, amount, memos).unwrap();
+                assert_eq!(dream_carried_out(&s, &t.spend.tx).unwrap()[0], amount);
+                read_on_top(t.spend.tx)
+            };
+            let none = TipTotal::default();
+
+            let paid = pay(&them(), 250, &memo);
+            assert_eq!(paid.txs.last().unwrap().tip_event.as_deref(), Some(&*post));
+            assert_eq!(
+                paid.tips_on(&post, &author),
+                TipTotal {
+                    asset: 250,
+                    count: 1
+                }
+            );
+            assert_eq!(
+                paid.tips_on(&post.to_uppercase(), &author.to_uppercase())
+                    .count,
+                1,
+                "ids and keys are read in either case"
+            );
+            assert_eq!(
+                paid.tips_on(&"cd".repeat(32), &author),
+                none,
+                "another post"
+            );
+            assert_eq!(paid.tips_on(&post, "not a key"), none);
+
+            // the same record, the payment going back to who sent it
+            let elsewhere = pay(&ext.script(), 250, &memo);
+            assert_eq!(
+                elsewhere.txs.last().unwrap().tip_event.as_deref(),
+                Some(&*post)
+            );
+            assert_eq!(elsewhere.tips_on(&post, &author), none);
+            // to the author, without the record
+            assert_eq!(pay(&them(), 250, &[]).tips_on(&post, &author), none);
         }
 
         /// One unit more than exists is refused, in the words the wallet

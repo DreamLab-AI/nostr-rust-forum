@@ -13,8 +13,8 @@
 //! A tip is an ordinary transfer of the chosen asset to the author's npub,
 //! on that asset's chain, carrying a `tip:nostr:<event id>` record beside the
 //! tally; the tally names the asset, so the chain says what was tipped, and
-//! each chain's replay counts its own asset only. The post's total is shown
-//! per asset ("12 DREAM · 500 BLAKES7"), never summed across chains.
+//! each chain's replay counts its own asset only. Only what pays the post's
+//! author counts. The total is shown per asset ("12 DREAM · 500 BLAKES7"), never summed across chains.
 //!
 //! The control sits at the far right of a post's reply row, away from the
 //! emoji reactions ([`crate::components::reaction_bar`]); the caller places it.
@@ -190,7 +190,7 @@ pub(crate) fn TipControl(
         stores.with_value(|l| {
             l.iter()
                 .enumerate()
-                .map(|(i, w)| (i, w.tip_total(&eid.get_value())))
+                .map(|(i, w)| (i, w.tip_total(&eid.get_value(), &author.get_value())))
                 .collect::<Vec<_>>()
         })
     });
