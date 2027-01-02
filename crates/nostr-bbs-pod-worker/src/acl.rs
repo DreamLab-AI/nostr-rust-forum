@@ -46,8 +46,32 @@ pub use solid_pod_rs::wac::{
 /// existed, an `acl:Control` holder could store a Turtle ACL, and refusing it
 /// here would lock that subtree (owner included) until an operator repaired
 /// it. Tightening evaluation is a follow-up once R2 holds no non-JSON sidecar.
+/// What is stored in place of a rule of [`crate::provision::OPENING_RULES`] that was
+/// taken away. Everything that reads rules takes it for no rule. A version that does not
+/// know it has a rule here that cannot be read: nobody is let in, and the owner can
+/// replace or delete it ([`owner_may_repair`]).
+pub(crate) const RULE_TAKEN_AWAY: &[u8] = b"This access rule was taken away.\n";
+
+/// The rule stored at `key`, with its etag.
+pub(crate) async fn stored_rule(
+    bucket: &worker::Bucket,
+    key: &str,
+) -> worker::Result<Option<(String, Vec<u8>)>> {
+    let Some(object) = bucket.get(key).execute().await? else {
+        return Ok(None);
+    };
+    let body = object
+        .body()
+        .ok_or_else(|| worker::Error::RustError("R2 object has no body".into()))?;
+    let bytes = body.bytes().await?;
+    Ok((bytes != RULE_TAKEN_AWAY).then(|| (object.etag(), bytes)))
+}
+
 fn classify_kit_policy(path: &str, read: PolicyRead<'_>, inherited: bool) -> PolicyStep {
     if let PolicyRead::Present { body, .. } = &read {
+        if *body == RULE_TAKEN_AWAY {
+            return classify_policy_read(path, PolicyRead::Absent, inherited);
+        }
         if body.len() > MAX_ACL_DOC_BYTES {
             return PolicyStep::Settled(PolicyOutcome::Invalid {
                 policy_path: path.into(),
@@ -1928,6 +1952,22 @@ mod tests {
         let empty_r2: std::collections::HashMap<String, Vec<u8>> = std::collections::HashMap::new();
         let candidates = r2_candidates_for("/foo", &empty_r2);
         assert!(resolve_effective_acl(candidates, None).is_none());
+    }
+
+    /// A rule that was taken away is no rule, and no rule that is taken is mistaken for
+    /// it: the owner's own line alone is longer.
+    #[test]
+    fn a_rule_that_was_taken_away_is_no_rule() {
+        let mark = PolicyRead::Present {
+            body: RULE_TAKEN_AWAY,
+            content_type: "",
+        };
+        assert!(matches!(
+            classify_kit_policy("child.acl", mark, false),
+            PolicyStep::Ascend
+        ));
+        assert!(RULE_TAKEN_AWAY.len() < "did:nostr:".len() + 64);
+        assert!(parse_acl_with_cap(RULE_TAKEN_AWAY).is_none());
     }
 
     #[test]

@@ -18,7 +18,9 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
   - Deleting an access rule is judged by everything it decided, and by the rules that hold for it afterwards.
   - A pod is made for them only when they never had one, nor stored anything; it leaves the name they chose off the public
     card. Whoever takes their pod away while under a sanction gets a new one when the sanction ends.
-  - Everybody's new pod has its open access rules before anything else is stored in it.
+    Of several requests at once one makes it.
+  - Everybody's new pod has its open access rules before anything else is stored in it, and one that its owner deletes is not
+    put back by another request for the same pod.
   - The answer is `403` with the reason `account_sanctioned`, to somebody else `pod_restricted`, and for a pod that is not
     made again `pod_not_remade`. When a sanction cannot be
     looked up it is `503`. The forum tells the member that their account is restricted.

@@ -59,8 +59,9 @@ pub async fn standing(pubkey: &str, env: &Env, relay_db: &str) -> Block {
 /// The ban or mute that `rows`, the actions on one member in any order, leave in
 /// force at `now`, Unix seconds.
 ///
-/// - A ban holds until a later unban, and goes before a mute.
-/// - A mute holds until its end or an unmute that is not earlier.
+/// - A ban holds until an unban that is not earlier: one in the same second lifts it. It
+///   goes before a mute.
+/// - A mute holds until its end, or until an unmute that is not earlier.
 /// - A mute without an end counts as a ban.
 ///
 /// ```
@@ -71,7 +72,8 @@ pub async fn standing(pubkey: &str, env: &Env, relay_db: &str) -> Block {
 ///     created_at,
 /// };
 /// assert_eq!(resolve_block(&[row("ban", 1)], 9), Block::Banned);
-/// assert_eq!(resolve_block(&[row("ban", 1), row("unban", 2)], 9), Block::None);
+/// assert_eq!(resolve_block(&[row("ban", 1), row("unban", 1)], 9), Block::None);
+/// assert_eq!(resolve_block(&[row("ban", 2), row("unban", 1)], 9), Block::Banned);
 /// ```
 pub fn resolve_block(rows: &[ActionRow], now: i64) -> Block {
     // Newest ban / unban / mute / unmute timestamps for this target.
@@ -109,7 +111,7 @@ pub fn resolve_block(rows: &[ActionRow], now: i64) -> Block {
         }
     }
 
-    // Ban in force unless a strictly-later unban cancels it.
+    // Ban in force unless an unban that is not earlier lifts it.
     let ban_active = match (last_ban, last_unban) {
         (Some(b), Some(u)) => b > u,
         (Some(_), None) => true,
@@ -119,7 +121,7 @@ pub fn resolve_block(rows: &[ActionRow], now: i64) -> Block {
         return Block::Banned;
     }
 
-    // Mute in force unless a strictly-later unmute cancels it.
+    // Mute in force unless an unmute that is not earlier lifts it.
     let mute_cancelled = matches!((last_mute, last_unmute), (Some(m), Some(u)) if u >= m);
     if mute_cancelled {
         return Block::None;

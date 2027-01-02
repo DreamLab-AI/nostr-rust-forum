@@ -295,10 +295,26 @@ pub(crate) fn pod_objects(
             content_type: Layout::Legacy.card_content_type(),
         },
     });
-    // The sort is stable.
-    out.sort_by_key(|object| !opens(object));
+    // The rules that open something come first, and then the one at the root, by which
+    // the owner can store anything at all. The sort is stable.
+    let root = format!("{base}{}", crate::acl::ROOT_ACL);
+    out.sort_by_key(|object| match opens(object) {
+        true => 0,
+        false if object.key == root => 1,
+        false => 2,
+    });
     out
 }
+
+/// The access rules of a new pod by which anything is public, in the order they are
+/// written. One that is taken away leaves a mark ([`crate::acl::RULE_TAKEN_AWAY`]), so
+/// that a request that is still making the pod does not put it back.
+pub(crate) const OPENING_RULES: [&str; 4] = [
+    "/public/.acl",
+    "/media/public/.acl",
+    "/profile/.acl",
+    "/settings/publicTypeIndex.jsonld.acl",
+];
 
 /// Whether `object` is an access rule by which anything is public.
 fn opens(object: &PodObject) -> bool {
@@ -420,7 +436,9 @@ impl PodStore for CfStore<'_> {
     }
 
     async fn propose_layout(&self, owner_pubkey: &str, layout: Layout) -> Result<()> {
-        crate::layout::propose_layout(self.db, owner_pubkey, layout, self.default_quota).await
+        crate::layout::propose_layout(self.db, owner_pubkey, layout, self.default_quota)
+            .await
+            .map(|_| ())
     }
 
     async fn put_if_absent(&self, obj: &PodObject) -> Result<bool> {
@@ -498,8 +516,11 @@ pub(crate) async fn nothing_stored(bucket: &Bucket, owner_pubkey: &str) -> Resul
     Ok(page.objects().is_empty())
 }
 
-/// Whether the key never had a pod here: nothing is stored for it and it has no
-/// `quota_usage` row.
+/// Whether the key never had a pod here: nothing is stored for it, and it has no
+/// `quota_usage` row and no rule from before rules were stored in the pod.
+///
+/// Another request may be told the same, so this decides nothing until
+/// [`is_the_first`] has.
 ///
 /// The row is made by [`settle_layout_cf`] before every authorised write, and before
 /// a pod is taken away, which keeps it. So a write that is still under way, judged by
@@ -507,10 +528,27 @@ pub(crate) async fn nothing_stored(bucket: &Bucket, owner_pubkey: &str) -> Resul
 pub(crate) async fn never_had_a_pod(
     bucket: &Bucket,
     db: &D1Database,
+    kv: &kv::KvStore,
     owner_pubkey: &str,
 ) -> Result<bool> {
     let row = crate::layout::read_stored_layout(db, owner_pubkey).await?;
-    Ok(row.is_none() && nothing_stored(bucket, owner_pubkey).await?)
+    Ok(row.is_none()
+        && nothing_stored(bucket, owner_pubkey).await?
+        && kv
+            .get(&crate::acl::old_rule_key(owner_pubkey))
+            .text()
+            .await?
+            .is_none())
+}
+
+/// Makes the row of a key that [`never_had_a_pod`], and says whether this request made
+/// it. Only one ever does, however many ask at once.
+pub(crate) async fn is_the_first(
+    db: &D1Database,
+    owner_pubkey: &str,
+    default_quota: u64,
+) -> Result<bool> {
+    crate::layout::propose_layout(db, owner_pubkey, propose(true), default_quota).await
 }
 
 /// Check if a pod exists (has a root container).
@@ -1018,14 +1056,9 @@ mod tests {
                 .take_while(|object| opens(object))
                 .map(|object| object.key.split_once(PK).unwrap().1)
                 .collect();
-            let rules = [
-                "/public/.acl",
-                "/media/public/.acl",
-                "/profile/.acl",
-                "/settings/publicTypeIndex.jsonld.acl",
-            ];
-            assert_eq!(open, rules);
+            assert_eq!(open, OPENING_RULES);
             assert!(!objects[open.len()..].iter().any(opens));
+            assert_eq!(objects[open.len()].key, key(".acl"));
         }
     }
 

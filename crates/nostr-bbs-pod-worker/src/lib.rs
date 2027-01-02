@@ -1358,7 +1358,8 @@ async fn fetch_inner(
         if provision::pod_exists(&bucket, name).await {
             return json_error(&env, "Pod already provisioned", 409);
         }
-        if let Err(refused) = name_for_a_new_pod(&env, &bucket, &layout_db, name, name, None).await
+        if let Err(refused) =
+            name_for_a_new_pod(&env, &bucket, &layout_db, &kv, name, name, None).await
         {
             return refused;
         }
@@ -1644,6 +1645,7 @@ async fn fetch_inner(
             &env,
             &bucket,
             &quota_db,
+            &kv,
             &req_pk,
             &owner_pubkey,
             display_name,
@@ -3126,12 +3128,11 @@ async fn repair_found(
         return None;
     }
     let r2_key = format!("pods/{owner_pubkey}{acl_path}");
-    if let Some(object) = bucket.get(&r2_key).execute().await.ok()? {
-        let stored = object.body()?.bytes().await.ok()?;
+    if let Some((etag, stored)) = acl::stored_rule(bucket, &r2_key).await.ok()? {
         return acl::owner_may_repair(owner_pubkey, requester_pubkey, acl_path, protected, &stored)
             .then(|| {
                 let condition = Conditional {
-                    etag_matches: Some(object.etag()),
+                    etag_matches: Some(etag),
                     ..Default::default()
                 };
                 (condition, true)
@@ -3213,12 +3214,10 @@ async fn handle_acl_request(
                 };
             }
 
-            let object = match bucket.get(&r2_key).execute().await? {
-                Some(obj) => obj,
-                None => return json_error(env, "No ACL document found", 404),
+            let Some((etag, bytes)) = acl::stored_rule(bucket, &r2_key).await? else {
+                return json_error(env, "No ACL document found", 404);
             };
 
-            let etag = object.etag();
             let cors = cors_headers(env);
 
             if let Some(status) = conditional::check_preconditions(req_headers, &etag) {
@@ -3237,10 +3236,6 @@ async fn handle_acl_request(
                 return Ok(resp);
             }
 
-            let body = object
-                .body()
-                .ok_or_else(|| Error::RustError("R2 object has no body".into()))?;
-            let bytes = body.bytes().await?;
             let resp = Response::from_bytes(bytes)?.with_headers(cors);
             resp.headers()
                 .set("Content-Type", "application/ld+json")
@@ -3449,7 +3444,7 @@ async fn handle_acl_request(
             }
 
             // Check it exists
-            if bucket.get(&r2_key).execute().await?.is_none() {
+            if acl::stored_rule(bucket, &r2_key).await?.is_none() {
                 return json_error(env, "ACL document not found", 404);
             }
 
@@ -3463,7 +3458,12 @@ async fn handle_acl_request(
             if let Some(resp) = ensure_row_before_change(env, bucket, db, owner_pubkey).await? {
                 return Ok(resp);
             }
-            bucket.delete(&r2_key).await?;
+            if provision::OPENING_RULES.contains(&acl_path) {
+                let mark = bucket.put(&r2_key, acl::RULE_TAKEN_AWAY.to_vec());
+                mark.execute().await?;
+            } else {
+                bucket.delete(&r2_key).await?;
+            }
 
             let resp_body = serde_json::json!({ "status": "deleted" });
             json_ok(env, &resp_body, 200)
@@ -3632,26 +3632,29 @@ async fn public_change_refusal(
 ///
 /// A new pod has folders that everyone may read. While a sanction is in force it is
 /// made only for a key that never had one, so that nothing private becomes public by
-/// it, and without the name, which goes on the public card (ADR-2059).
+/// it, and without the name, which goes on the public card (ADR-2059). Of several
+/// requests at once only the one that makes the key's row is for a first pod.
 async fn name_for_a_new_pod(
     env: &Env,
     bucket: &Bucket,
     db: &D1Database,
+    kv: &kv::KvStore,
     requester: &str,
     owner: &str,
     name: Option<String>,
 ) -> std::result::Result<Option<String>, Result<Response>> {
-    let first = match provision::never_had_a_pod(bucket, db, owner).await {
-        Ok(first) => first,
-        Err(e) => return Err(layout_unavailable(env, &e)),
-    };
-    if first && name.is_none() {
+    let unavailable = |e: Error| layout_unavailable(env, &e);
+    let is_first = || provision::is_the_first(db, owner, quota::default_quota(env));
+    let none_yet = provision::never_had_a_pod(bucket, db, kv, owner)
+        .await
+        .map_err(unavailable)?;
+    if none_yet && name.is_none() && is_first().await.map_err(unavailable)? {
         return Ok(None);
     }
     match public_change_refusal(env, Some(requester), owner).await {
         None => Ok(name),
         Some(no) if no.status() == 503 => Err(public_change_refused(env, no)),
-        Some(_) if first => Ok(None),
+        Some(_) if none_yet && is_first().await.map_err(unavailable)? => Ok(None),
         Some(_) => Err(public_change_refused(env, public_change::NO_NEW_POD)),
     }
 }

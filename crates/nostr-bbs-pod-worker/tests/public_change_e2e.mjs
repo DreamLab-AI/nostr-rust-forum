@@ -23,8 +23,8 @@ const admin = person();
 
 // The entry worker-build would write, and three things more, each asked for by a header:
 // `x-hold` holds the worker's put of that key until the object `go` is there (`held` says
-// that it waits), `x-hold-after` the same once it is stored, and `x-no-quota` has every
-// statement on `quota_usage` fail. `x-row` notes, at each put, whether the row was there.
+// that it waits), `x-hold-after` the same once it is stored, `x-hold-list` holds the answer
+// to what is stored in a pod, `x-fail` has the put of that key fail, and `x-no-quota` has every statement on `quota_usage` fail. `x-row` notes, at each put and delete, whether the row was there.
 const shim = `import init, * as worker from "./index.js";
 import wasm from "./index_bg.wasm";
 const ready = init({ module_or_path: wasm });
@@ -42,7 +42,13 @@ export default {
         const found = bucket[name];
         if (typeof found !== "function" || name === "constructor") return found;
         return async (key, ...rest) => {
-          if (name !== "put") return found.call(bucket, key, ...rest);
+          if (name === "list" && req.headers.get("x-hold-list") !== null) {
+            const listed = await found.call(bucket, key, ...rest);
+            await wait();
+            return listed;
+          }
+          if (name !== "put" && name !== "delete") return found.call(bucket, key, ...rest);
+          if (name === "put" && is("x-fail", key)) throw new Error("no storage");
           if (is("x-hold", key)) await wait();
           if (req.headers.get("x-row") !== null) {
             const owner = key.split("/")[1];
@@ -114,11 +120,11 @@ async function ask(who, owner, method, path, body, { type, url = `${ORIGIN}/pods
   const { reason } = text.startsWith("{") ? JSON.parse(text) : {};
   return reason ? `${resp.status} ${reason}` : resp.status;
 }
-const provision = (owner, name) =>
-  ask(owner, owner, "POST", "/.provision", name && JSON.stringify({ display_name: name }));
+const provision = (owner, name, extra) =>
+  ask(owner, owner, "POST", "/.provision", name && JSON.stringify({ display_name: name }), extra);
 /** The other way to ask for one's own pod. */
-const named = (owner) =>
-  ask(owner, owner, "POST", "", JSON.stringify({ name: owner.key }), { url: `${ORIGIN}/.pods`, type: TYPES.json });
+const named = (owner, _, extra) =>
+  ask(owner, owner, "POST", "", JSON.stringify({ name: owner.key }), { url: `${ORIGIN}/.pods`, type: TYPES.json, ...extra });
 const takeAway = (who, owner) => ask(who, owner, "POST", "/.deprovision");
 const seen = (owner, path) => ask(null, owner, "GET", path);
 
@@ -257,6 +263,124 @@ try {
     same(await takeAway(owner, owner), 200);
     same(await stored(owner), 0);
   });
+  // Both requests find that there is no pod. One makes it, and its owner closes a folder
+  // and stores a file there before the other goes on.
+  for (const [what, late, first, name] of [
+    [".provision twice", provision, provision],
+    [".provision twice, with a name", provision, provision, "Chosen"],
+    [".pods, then .provision", provision, named],
+    [".provision, then .pods", named, provision],
+  ])
+    for (const sanction of [true, false])
+      await test(`a closed folder stays closed: ${what}, ${sanction ? "under a sanction" : "in good standing"}`, async () => {
+        const owner = await member();
+        if (sanction) await ban(owner);
+        const files = ["/public/a", "/media/public/a.png", "/profile/pic.png"];
+        const index = "/settings/publicTypeIndex.jsonld";
+        const answer = await held(
+          () => late(owner, name, { "x-hold-list": "1" }),
+          async () => {
+            same(await first(owner, name), 201);
+            same(await seen(owner, index), 200);
+            for (const path of files) {
+              same(await ask(owner, owner, "DELETE", path.replace(/[^/]*$/, ".acl")), 200, path);
+              same(await ask(owner, owner, "PUT", path, "mine"), 201, path);
+              same(await seen(owner, path), 401, path);
+            }
+            same(await ask(owner, owner, "DELETE", `${index}.acl`), 200);
+          },
+        );
+        for (const path of [...files, index]) same(await seen(owner, path), 401, `${path} afterwards`);
+        same(answer, sanction ? NOT_REMADE : 201);
+      });
+  await test("of two requests at once under a sanction one makes the pod, and it is whole", async () => {
+    const owner = await member();
+    await ban(owner);
+    const answers = await Promise.all([provision(owner), provision(owner), named(owner)]);
+    same(answers.filter((answer) => answer === 201).length, 1, String(answers));
+    same(await seen(owner, "/settings/publicTypeIndex.jsonld"), 200);
+    same(await seen(owner, "/profile/card.jsonld"), 200);
+    same(await ask(owner, owner, "PUT", "/private/a", "mine"), 201);
+  });
+  await test("the name is on the card of a member in good standing only", async () => {
+    for (const sanction of [true, false]) {
+      const owner = await member();
+      if (sanction) await ban(owner);
+      same(await provision(owner, "Chosen"), 201);
+      const card = await mf.dispatchFetch(`${ORIGIN}/pods/${owner.key}/profile/card.jsonld`);
+      same(card.status, 200);
+      same((await card.text()).includes("Chosen"), !sanction);
+    }
+  });
+  await test("without an answer about sanctions no named pod is made, and the key stays new", async () => {
+    const owner = await member();
+    await ban(owner);
+    await relay.prepare("ALTER TABLE moderation_actions RENAME TO elsewhere").run();
+    try {
+      same(await provision(owner, "Chosen"), "503 standing_unavailable");
+      same(await named(owner), 201);
+    } finally {
+      await relay.prepare("ALTER TABLE elsewhere RENAME TO moderation_actions").run();
+    }
+    const other = await member();
+    await ban(other);
+    await relay.prepare("ALTER TABLE moderation_actions RENAME TO elsewhere").run();
+    try {
+      same(await provision(other, "Chosen"), "503 standing_unavailable");
+    } finally {
+      await relay.prepare("ALTER TABLE elsewhere RENAME TO moderation_actions").run();
+    }
+    same([await row(other), await stored(other)], [null, 0]);
+    same(await provision(other, "Chosen"), 201);
+  });
+  await test("a first pod whose making stops after the root rule takes private files", async () => {
+    const owner = await member();
+    await ban(owner);
+    const answer = await ask(owner, owner, "POST", "/.provision", undefined, { "x-fail": `${owner.key}/profile/` });
+    same(String(answer).slice(0, 1), "5");
+    same(await provision(owner), NOT_REMADE);
+    same(await ask(owner, owner, "PUT", "/private/a", "mine"), 201);
+    same(await seen(owner, "/private/a"), 401);
+    same(await ask(owner, owner, "PUT", "/profile/pic.png", "mine"), SANCTIONED);
+    await ban(owner, "unban");
+    same(await provision(owner), 201);
+    same(await seen(owner, "/profile/card.jsonld"), 200);
+    same(await seen(owner, "/private/a"), 401);
+  });
+  await test("an opening rule that was taken away is gone for everybody who looks", async () => {
+    const owner = await member();
+    same(await provision(owner), 201);
+    const inside = async () => {
+      const url = `${ORIGIN}/pods/${owner.key}/profile/`;
+      const list = await mf.dispatchFetch(url, { headers: { Authorization: signed(owner, "GET", url) } });
+      return (await list.json())["ldp:contains"].map((member) => member["@id"]);
+    };
+    same((await inside()).includes("/profile/.acl"), true);
+    same(await ask(owner, owner, "DELETE", "/profile/.acl"), 200);
+    for (const method of ["GET", "HEAD", "DELETE"]) same(await ask(owner, owner, method, "/profile/.acl"), 404, method);
+    same((await inside()).includes("/profile/.acl"), false);
+    same((await inside()).includes("/profile/card.jsonld"), true);
+    // The rule further up decides, also once it is another one.
+    same(await seen(owner, "/profile/card.jsonld"), 401);
+    same(await ask(owner, owner, "PUT", "/.acl", rule([owner], true)), 201);
+    same(await seen(owner, "/profile/card.jsonld"), 200);
+    // It can be put back, and a pod made again has its own.
+    same(await ask(owner, owner, "PUT", "/profile/.acl", rule([owner])), 201);
+    same(await ask(owner, owner, "GET", "/profile/.acl"), 200);
+    same(await seen(owner, "/profile/card.jsonld"), 401);
+    same(await ask(owner, owner, "DELETE", "/profile/.acl"), 200);
+    same(await takeAway(owner, owner), 200);
+    same(await stored(owner), 0);
+    same(await provision(owner), 201);
+    same(await seen(owner, "/profile/card.jsonld"), 200);
+  });
+  await test("a key with a rule from before rules were stored in pods had one", async () => {
+    const owner = await member();
+    await (await mf.getKVNamespace("POD_META")).put(`acl:${owner.key}`, rule([owner]));
+    await ban(owner);
+    same(await provision(owner), NOT_REMADE);
+    same(await row(owner), null);
+  });
   for (const by of ["the owner", "an admin"]) {
     await test(`a pod that ${by} took away is made again when the sanction ends`, async () => {
       const owner = await member();
@@ -316,6 +440,9 @@ try {
       [owner, "PUT", "/box/.acl", rule([owner, delegate])],
       [delegate, "PUT", "/box/.acl", rule([owner, delegate])],
       [owner, "PUT", "/media/zones/lobby/a.png", "png"],
+      [owner, "DELETE", "/box/b"],
+      [owner, "DELETE", "/box/.acl"],
+      [owner, "DELETE", "/profile/.acl"],
     ]) {
       const what = `${method} ${path} by ${who === owner ? "the owner" : "somebody let in"}`;
       const send = (extra) => ask(who, owner, method, path, body, { ...extra, type });

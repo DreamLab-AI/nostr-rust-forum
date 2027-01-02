@@ -54,25 +54,27 @@ pub(crate) async fn read_layout(db: &D1Database, pubkey: &str) -> Result<Layout>
 /// Propose a layout for a key that has no row: `jsonld` for a new pod, `NULL`
 /// (Legacy) for a key that already holds objects. The statement is
 /// `INSERT … ON CONFLICT DO NOTHING`, so it never changes an existing row, and
-/// the caller reads the row back and follows whatever it says.
+/// the caller reads the row back and follows whatever it says. `Ok(true)`: this call
+/// made the row, as no other one ever does.
 pub(crate) async fn propose_layout(
     db: &D1Database,
     pubkey: &str,
     layout: Layout,
     default_quota: u64,
-) -> Result<()> {
+) -> Result<bool> {
     let sql = match layout {
         Layout::JsonLd => RECORD_PROFILE_LAYOUT_JSONLD_SQL,
         Layout::Legacy => ENSURE_QUOTA_ROW_SQL,
     };
     let now = (js_sys::Date::now() / 1000.0) as i64;
-    db.prepare(sql)
+    let done = db
+        .prepare(sql)
         .bind(&[js_str(pubkey), js_i64(default_quota as i64), js_i64(now)])
         .map_err(|e| Error::RustError(format!("d1 bind record layout: {e:?}")))?
         .run()
         .await
         .map_err(|e| Error::RustError(format!("d1 run record layout: {e:?}")))?;
-    Ok(())
+    Ok(done.meta()?.and_then(|meta| meta.changes) == Some(1))
 }
 
 #[cfg(test)]

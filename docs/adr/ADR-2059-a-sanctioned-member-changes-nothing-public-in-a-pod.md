@@ -46,11 +46,19 @@ public, and so the repair of one that cannot be read; taking away one's own file
 not put back.
 
 **A new pod** is made for a member under a sanction who never had one, because it holds what is private. That is when nothing is
-stored for the key and it has no `quota_usage` row; every authorised write makes that row first, and taking a pod away keeps it.
+stored for the key and it has no `quota_usage` row (nor a whole-pod rule in KV, where rules used to be); every authorised write
+makes that row first, and taking a pod away keeps it. Of several requests at once, the one that inserts the row makes the pod, and
+the others are answered as for a pod made again.
 Whoever takes their pod away while under a sanction, or has only ever stored a file
 in a zone, gets none until the sanction ends. (Owner decision, 2 January 2027.) The name they chose is left off the public
 card. For everybody, the rules that open a folder are written before anything else, so that what is stored
-meanwhile is judged by them.
+meanwhile is judged by them. The rule at the root is next: once it is there, the owner can store private files even when the making
+of the pod stops. A first pod that stops while a sanction is in force is completed when the sanction ends.
+
+**An opening rule that was taken away stays away.** For everybody, deleting one of the four rules by which a new pod opens something
+(`OPENING_RULES`) leaves a mark in its place. Everything that reads rules takes the mark for no rule; a request that is still making
+the pod finds the place taken, and writes only where nothing is. Putting a rule there replaces the mark, and taking the pod away
+removes it.
 
 **A rule that cannot be read** can be replaced by its owner with one under which nothing is public, and deleted where nothing
 becomes public by that. Where a pod's root rule is missing, its owner can put a private one there as before.
