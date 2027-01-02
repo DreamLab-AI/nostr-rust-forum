@@ -2,9 +2,9 @@
 id: ADR-2054
 title: DREAM moves to sidestr:dream beside testnet5, pinned as a third chain with no faucet
 date: 2026-12-26
-decision_status: proposed
+decision_status: accepted
 implementation_status: complete
-activation_status: inactive
+activation_status: live
 supersedes: []
 superseded_by: []
 verified_commit: "76a9be97dcbfdfe3fa632a1a24cf00bd6c635b41"
@@ -12,11 +12,13 @@ owner: jjohare
 review_trigger: a deployment naming `sidestr:dream` in `SIDESTR_CHAINS` (the activation step, and the first run of the chain in a browser); the public explorer at sidestr.com/explorer showing a chain beside `tbtc5` (then `DREAM_TBTC5.explorer` becomes true); the browser signing extension shown to sign, or to refuse, a `sidestr:dream` transfer; a faucet or a house seat being run for `sidestr:dream`; the `sidestr:dreamlab` pin being removed once no deployment can roll back to it; a fourth chain; a chain with value (a mainnet parent)
 repo: nostr-rust-forum
 domain: BASELINE-architecture.md
-evidence_class: source+test
-acceptance_boundary: Native tests in the kit, run on the commit that adds this record (its parent is verified_commit) - the sealed document held by its pin, a snapshot of the chain's block file replayed through the wallet's own replay path, the profile and faucet rules, and a transfer signed and verified under the new chain's document. It does not establish that any deployment offers the chain, that a browser has loaded it from the mirror, that the mirror serves these bytes today, or that the browser signing extension signs for it. Rust 1.89, which CI also checks, was not available where this was verified.
+evidence_class: source+test+deployment
+acceptance_boundary: Native tests in the kit, run on the commit that adds this record (its parent is verified_commit) - the sealed document held by its pin, a snapshot of the chain's block file replayed through the wallet's own replay path, the profile and faucet rules, and a transfer signed and verified under the new chain's document. It does not establish that a browser has loaded it from the mirror, that the mirror serves these bytes today, or that the browser signing extension signs for it. Rust 1.89, which CI also checks, was not available where this was verified. Both web clients built from 5351e7d9, v1.0.0-beta.31, were deployed on 31 December 2026 (dreamlab-ai-website run 52952374621), with sidestr:dream among the chains they offer.
 ---
 
 # ADR-2054 — DREAM moves to sidestr:dream beside testnet5, pinned as a third chain with no faucet
+
+> Owner decision, 2 January 2027: accepted as built.
 
 Amends [ADR-2015](ADR-2015-member-wallets-on-sidestr-dreamlab-and-dream-tips.md) Decisions 1 and 6 and
 [ADR-2021](ADR-2021-two-pinned-sidestr-chains-dreamlab-and-dreamlab-txbt4.md) Decisions 1 and 4 (related, not
