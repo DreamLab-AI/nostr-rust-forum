@@ -15,8 +15,10 @@
 //! itself.
 
 use crate::components::copy_key::KeyGlyph;
+use crate::relay::stored::{or_say_slow, stored_events, Latest, Stored, Wait};
 use crate::relay::{Filter, RelayConnection};
-use crate::utils::sealed_search::{preparing_notice, readiness, IndexState, Readiness};
+use crate::utils::lookup::LOOKUP_DEADLINE_MS;
+use crate::utils::sealed_search::{preparing_notice, readiness, Found, IndexState, Readiness};
 use crate::utils::web_storage::Area;
 use gloo::events::EventListener;
 use leptos::prelude::*;
@@ -53,10 +55,8 @@ fn ellipsise(text: &str, max_chars: usize) -> String {
 /// Cmd/Ctrl+K shortcut toggles.
 #[derive(Clone, Copy)]
 pub struct SearchOpen(pub RwSignal<bool>);
-use std::rc::Rc;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
-use wasm_bindgen_futures::JsFuture;
 
 /// How many semantic hits to ask the worker for.
 ///
@@ -490,7 +490,10 @@ pub(crate) fn GlobalSearch() -> impl IntoView {
     // used to be swallowed silently while the list rendered nothing).
     let search_error: RwSignal<Option<String>> = RwSignal::new(None);
     let sel = RwSignal::new(0usize);
-    let search_gen = StoredValue::new(0u64);
+    // Only the newest search runs and writes the panel; an earlier one, with
+    // its request to the relay, ends when it starts.
+    let latest = StoredValue::new_local(Latest::default());
+    let wait = RwSignal::new(Wait::None);
     let input_ref = NodeRef::<leptos::html::Input>::new();
     let me = crate::auth::use_auth().pubkey();
     let recents = RwSignal::new(Vec::new());
@@ -546,7 +549,8 @@ pub(crate) fn GlobalSearch() -> impl IntoView {
                 50,
             );
         } else {
-            search_gen.update_value(|g| *g += 1);
+            latest.with_value(Latest::stop);
+            wait.set(Wait::None);
             query.set(String::new());
             results.set(Vec::new());
             sel.set(0);
@@ -597,10 +601,8 @@ pub(crate) fn GlobalSearch() -> impl IntoView {
     let do_search = move || {
         let q = search_text(&query.get_untracked());
         let t = tab.get_untracked();
-        // Only the newest search writes the panel: a slower earlier one (say,
-        // from before the encrypted index was ready) must not overwrite it.
-        search_gen.update_value(|g| *g += 1);
-        let generation = search_gen.get_value();
+        latest.with_value(Latest::stop);
+        wait.set(Wait::None);
         if q.trim().is_empty() {
             results.set(Vec::new());
             loading.set(false);
@@ -621,73 +623,76 @@ pub(crate) fn GlobalSearch() -> impl IntoView {
         searched.set(true);
         loading.set(true);
         let relay = relay_handle.with_value(|r| r.clone());
+        let member = auth.is_authenticated().get_untracked();
+        let runs = latest.get_value();
         wasm_bindgen_futures::spawn_local(async move {
-            let mut out = local;
-            let mut errors: Vec<String> = Vec::new();
-
-            if t == Tab::All || t == Tab::Messages {
-                // Collect raw API results as (event_id, score, content?, label?).
-                // The search API responds with `{results:[{id,score},...]}` —
-                // event bodies are NOT included, so hits must be hydrated
-                // id→event via the relay below (QA HIGH bug #4: blank rows).
-
-                // Text search goes to the RELAY (NIP-50 `search` on kind-42),
-                // not to the vector worker. The worker's index is fed only by
-                // the posting client's `/ingest` call, which is admin-gated —
-                // so for every non-admin member their own posts were never
-                // indexed and "search" could not find them ("I did a post
-                // called Glastonbury. Searched for it and couldn't find it").
-                // The relay already holds every post and matches `content`
-                // as a case-insensitive substring, for members and admins
-                // alike, so it is the authoritative text path. The vector
-                // worker stays as the *semantic* layer on top.
-                let relay_hits = relay_text_search(&relay, &q).await;
-                let mut seen: std::collections::HashSet<String> =
-                    relay_hits.iter().map(|ev| ev.id.clone()).collect();
-                for ev in &relay_hits {
-                    out.push(Hit::Message {
-                        event_id: ev.id.clone(),
-                        content: ev.content.clone(),
-                        author: ev.pubkey.clone(),
-                        channel_id: channel_id_of(ev).unwrap_or_else(|| ev.id.clone()),
-                    });
-                }
-
-                // Sealed per-zone search over the encrypted zones this member
-                // holds keys for: verified, decrypted events only.
-                if let Some(store) = zone_store {
-                    match crate::utils::sealed_search::search(&relay, &store, &q, SEMANTIC_K).await
-                    {
-                        Ok(hits) => {
-                            for h in hits.into_iter().filter(|h| relevant(h.score)) {
-                                if !seen.insert(h.event.id.clone()) {
-                                    continue;
-                                }
-                                out.push(Hit::SemanticMessage {
-                                    event_id: h.event.id.clone(),
-                                    id: channel_id_of(&h.event)
-                                        .unwrap_or_else(|| h.event.id.clone()),
-                                    content: h.event.content.clone(),
-                                    label: h.event.pubkey.clone(),
-                                    score: h.score,
-                                });
-                            }
+            let search = async move {
+                // The search API responds with ids only, and the relay is the
+                // text path: it holds every post and matches `content` as a
+                // case-insensitive substring, for members and admins alike.
+                // The encrypted zones this member holds keys for are searched
+                // on this device; the relay hands over the posts found.
+                let text = relay_text_search(&relay, &q, member);
+                let encrypted = async {
+                    match zone_store {
+                        Some(store) => {
+                            crate::utils::sealed_search::search(&relay, &store, &q, SEMANTIC_K)
+                                .await
+                                .map(Some)
                         }
-                        Err(e) => errors.push(format!("Encrypted-zone search failed: {e}")),
+                        None => Ok(None),
+                    }
+                };
+                let both = futures_util::future::join(text, encrypted);
+                let (text, encrypted) = or_say_slow(both, || {
+                    results.set(local.clone());
+                    loading.set(false);
+                    wait.set(Wait::Slow);
+                })
+                .await;
+
+                let mut out = local;
+                let mut complete = text.complete;
+                let mut seen: std::collections::HashSet<String> =
+                    text.events.iter().map(|ev| ev.id.clone()).collect();
+                out.extend(text.events.iter().map(|ev| Hit::Message {
+                    event_id: ev.id.clone(),
+                    content: ev.content.clone(),
+                    author: ev.pubkey.clone(),
+                    channel_id: channel_id_of(ev).unwrap_or_else(|| ev.id.clone()),
+                }));
+                match encrypted {
+                    Ok(found) => {
+                        let found = found.unwrap_or_else(Found::nothing);
+                        complete &= found.complete;
+                        for h in found.hits.into_iter().filter(|h| relevant(h.score)) {
+                            if !seen.insert(h.event.id.clone()) {
+                                continue;
+                            }
+                            out.push(Hit::SemanticMessage {
+                                event_id: h.event.id.clone(),
+                                id: channel_id_of(&h.event).unwrap_or_else(|| h.event.id.clone()),
+                                content: h.event.content.clone(),
+                                label: h.event.pubkey.clone(),
+                                score: h.score,
+                            });
+                        }
+                    }
+                    Err(e) => {
+                        let msg = format!("Encrypted-zone search failed: {e}");
+                        web_sys::console::warn_1(&format!("[search] {msg}").into());
+                        search_error.set(Some(msg));
                     }
                 }
-            }
-
-            if search_gen.try_get_value() != Some(generation) {
-                return;
-            }
-            if !errors.is_empty() {
-                let msg = errors.join(" \u{2014} ");
-                web_sys::console::warn_1(&format!("[search] {msg}").into());
-                search_error.set(Some(msg));
-            }
-            results.set(out);
-            loading.set(false);
+                results.set(out);
+                loading.set(false);
+                wait.set(if complete {
+                    Wait::None
+                } else {
+                    Wait::Unanswered
+                });
+            };
+            runs.run(search).await;
         });
     };
     // Holds the pending debounce `Closure` so re-triggering (every keystroke)
@@ -703,8 +708,14 @@ pub(crate) fn GlobalSearch() -> impl IntoView {
             }
         }
         debounce_closure.set_value(None);
+        latest.with_value(Latest::stop);
     });
     let trigger = move || {
+        // Nothing is known about these words yet, whatever the search before
+        // them still finds.
+        latest.with_value(Latest::stop);
+        wait.set(Wait::None);
+        loading.set(!query.get_untracked().trim().is_empty());
         if let Some(w) = web_sys::window() {
             let p = dh.get_untracked();
             if p != 0 {
@@ -809,6 +820,14 @@ pub(crate) fn GlobalSearch() -> impl IntoView {
         }
     };
 
+    let search_again = move |_| {
+        do_search();
+        // The button goes while it searches: back to the search box.
+        if let Some(el) = input_ref.get_untracked() {
+            let _ = el.focus();
+        }
+    };
+
     // Results open in the app (router), as notification rows do, never by a
     // full document load; Enter takes the same path as a click.
     let nav_result = move |idx: usize| {
@@ -845,11 +864,7 @@ pub(crate) fn GlobalSearch() -> impl IntoView {
         tab.set(t);
         // Drop the previous filter's rows at once (and any search still in
         // flight for it) rather than showing them until the new one lands.
-        search_gen.update_value(|g| *g += 1);
         results.set(Vec::new());
-        if !query.get_untracked().trim().is_empty() {
-            loading.set(true);
-        }
         trigger();
     };
     let toggle_semantic = move |_| {
@@ -898,6 +913,18 @@ pub(crate) fn GlobalSearch() -> impl IntoView {
                                 {move || preparing_notice(extension.get())}
                             </div>
                         </Show>
+                        <Show when=move || wait.get() == Wait::Slow>
+                            <div class="mx-1 mt-2 flex items-center gap-2 bg-amber-500/10 border border-amber-500/30 rounded-lg px-3 py-2 text-xs text-amber-300" role="status" aria-live="polite">
+                                <span class="animate-pulse w-1.5 h-1.5 rounded-full bg-amber-400 flex-shrink-0"></span>
+                                {Wait::Slow.line()}
+                            </div>
+                        </Show>
+                        <Show when=move || wait.get().can_retry()>
+                            <div class="mx-1 mt-2 bg-red-500/10 border border-red-500/30 rounded-lg px-3 py-2 text-xs text-red-300" role="alert">
+                                {Wait::Unanswered.line()}
+                                <button type="button" class="ml-2 underline hover:text-white" on:click=search_again>"Try again"</button>
+                            </div>
+                        </Show>
                         {move || failure.get().map(|why| view! {
                             <div class="mx-1 mt-2 bg-red-500/10 border border-red-500/30 rounded-lg px-3 py-2 text-xs text-red-300" role="alert">
                                 {why}
@@ -934,7 +961,7 @@ pub(crate) fn GlobalSearch() -> impl IntoView {
                                 </div> }
                             }).collect_view() }}</div>
                         </Show>
-                        <Show when=move || shows_no_results(loading.get(), results.get().is_empty(), &query.get(), sealed_notice(sealed.get(), &tab.get(), &query.get()), failure.with(Option::is_some) || search_error.with(Option::is_some))>
+                        <Show when=move || shows_no_results(loading.get(), results.get().is_empty(), &query.get(), sealed_notice(sealed.get(), &tab.get(), &query.get()), failure.with(Option::is_some) || search_error.with(Option::is_some) || wait.get() != Wait::None)>
                             <p class="text-center text-gray-500 text-sm py-8">{move || format!("No results found for '{}'", query.get())}</p>
                         </Show>
                         <Show when=move || !loading.get() && query.get().trim().is_empty()>
@@ -990,50 +1017,27 @@ fn channel_id_of(ev: &nostr_bbs_core::NostrEvent) -> Option<String> {
 /// How many kind-42 events one NIP-50 text query asks the relay for.
 const RELAY_TEXT_LIMIT: u64 = 50;
 
-/// NIP-50 text search over kind-42 messages on the relay.
-///
-/// Waits up to 1.2s for the relay to answer, then unsubscribes. Newest first.
-/// An empty result is indistinguishable from "relay has no NIP-50" — callers
-/// treat it as a reason to consult the vector worker, never as an error.
-async fn relay_text_search(
-    relay: &RelayConnection,
-    query: &str,
-) -> Vec<nostr_bbs_core::NostrEvent> {
+/// NIP-50 text search over kind-42 messages on the relay, newest first. Not
+/// `complete` when the relay did not answer in time: "nothing found" is then
+/// not what it said.
+async fn relay_text_search(relay: &RelayConnection, query: &str, member: bool) -> Stored {
     let q = query.trim();
-    if q.is_empty() {
-        return Vec::new();
-    }
-    let found: RwSignal<Vec<nostr_bbs_core::NostrEvent>> = RwSignal::new(Vec::new());
-    let cb = Rc::new(move |ev: nostr_bbs_core::NostrEvent| {
-        // Zone-encrypted posts (ADR-2016) are never search results: the relay
-        // matched their ciphertext, which is meaningless to the reader.
-        if ev.kind == 42
-            && !ev.content.trim().is_empty()
-            && !crate::zone_crypto::has_zk_tag(&ev.tags)
-        {
-            found.update(|v| v.push(ev));
-        }
+    let filter = Filter {
+        kinds: Some(vec![42]),
+        search: Some(q.to_string()),
+        limit: Some(RELAY_TEXT_LIMIT),
+        ..Default::default()
+    };
+    let mut found = stored_events(relay, vec![filter], member, LOOKUP_DEADLINE_MS).await;
+    // Zone-encrypted posts (ADR-2016) are never search results: the relay
+    // matched their ciphertext, which is meaningless to the reader.
+    found.events.retain(|ev| {
+        ev.kind == 42 && !ev.content.trim().is_empty() && !crate::zone_crypto::has_zk_tag(&ev.tags)
     });
-    let sid = relay.subscribe(
-        vec![Filter {
-            kinds: Some(vec![42]),
-            search: Some(q.to_string()),
-            limit: Some(RELAY_TEXT_LIMIT),
-            ..Default::default()
-        }],
-        cb,
-        None,
-    );
-    let delay = js_sys::Promise::new(&mut |resolve, _| {
-        let _ = web_sys::window()
-            .unwrap()
-            .set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, 1_200);
-    });
-    let _ = JsFuture::from(delay).await;
-    relay.unsubscribe(&sid);
-    let mut events = found.get_untracked();
-    events.sort_by_key(|ev| std::cmp::Reverse(ev.created_at));
-    events
+    found
+        .events
+        .sort_by_key(|ev| std::cmp::Reverse(ev.created_at));
+    found
 }
 
 /// What is searched for, and kept as a recent search, for `typed`: the relay

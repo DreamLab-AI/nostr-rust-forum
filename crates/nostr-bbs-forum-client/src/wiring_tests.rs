@@ -322,6 +322,25 @@ fn counts_wait_for_an_answer_that_covers_the_zone() {
 }
 
 #[test]
+fn nothing_found_is_said_only_when_the_relay_has_answered() {
+    let search = code(include_str!("components/global_search.rs"));
+    let none = between(
+        &search,
+        "<Show when=move || shows_no_results(",
+        "No results found",
+    );
+    assert!(none.contains("|| wait.get() != Wait::None)"));
+    // Not in the pause between the typing and its search either.
+    let typed = between(&search, "let trigger = move || {", "let debounce =");
+    assert!(typed.contains("latest.with_value(Latest::stop);"));
+    assert!(typed.contains("loading.set(!query.get_untracked().trim().is_empty());"));
+    let ended = between(&search, "let mut out = local;", "runs.run(search).await;");
+    assert!(ended.contains("let mut complete = text.complete;"));
+    assert!(ended.contains("complete &= found.complete;"));
+    assert!(ended.contains("wait.set(if complete { Wait::None } else { Wait::Unanswered });"));
+}
+
+#[test]
 fn the_first_message_search_loads_every_index_together() {
     let search = code(include_str!("components/global_search.rs"));
     let run = between(&search, "let do_search = move || {", "let relay =");
@@ -344,7 +363,7 @@ fn a_failed_index_is_shown_with_a_way_to_try_again() {
     assert!(line.contains("on:click=retry_index>\"Try again\""));
     assert!(search.contains("let retry_index = move |_| { retries.update("));
     assert!(
-        search.contains("failure.with(Option::is_some) || search_error.with(Option::is_some))>")
+        search.contains("failure.with(Option::is_some) || search_error.with(Option::is_some) ||")
     );
 }
 

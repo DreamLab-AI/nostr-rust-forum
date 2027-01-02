@@ -7,6 +7,7 @@
 //!    encrypted zones when configured/ready!
 
 use leptos::prelude::*;
+use nostr_bbs_client_core::relay::stored::{Latest, Wait};
 use nostr_bbs_client_core::stores::channels::{distinct_posts, use_channel_store};
 use nostr_bbs_client_core::stores::profile_cache::try_use_profile_cache;
 use nostr_bbs_client_core::stores::zones::{load_zones, section_to_zone};
@@ -14,8 +15,15 @@ use nostr_bbs_client_core::stores::zones::{load_zones, section_to_zone};
 use nostr_bbs_client_core::utils::post_link::channel_of;
 use nostr_bbs_client_core::utils::sealed_search;
 
+#[cfg(target_arch = "wasm32")]
+use nostr_bbs_client_core::{relay::stored::or_say_slow, utils::host};
+
 use crate::router::{use_router, Route};
 use crate::shell::use_search_palette;
+
+/// How long after a keystroke the encrypted zones are searched, milliseconds.
+#[cfg(target_arch = "wasm32")]
+const TYPING_MS: i32 = 250;
 
 #[derive(Clone, PartialEq)]
 struct Hit {
@@ -52,9 +60,8 @@ pub fn SearchOverlay() -> impl IntoView {
 
     // Sealed per-zone search: re-run on query change and on every change in
     // the encrypted index's readiness (each shard that arrives, then ready),
-    // so a query typed while it loads fills in by itself. One search at a
-    // time; a change meanwhile runs once more when it ends, and only the
-    // newest query writes the list.
+    // so a query typed while it loads fills in by itself. Only the newest
+    // query runs and writes the list.
     let readiness = Memo::new(move |_| sealed_search::readiness());
     let auth = nostr_bbs_client_core::auth::use_auth();
     let extension = Memo::new(move |_| auth.get().is_nip07);
@@ -64,11 +71,10 @@ pub fn SearchOverlay() -> impl IntoView {
         readiness,
         hits: sealed_hits,
         searching: searching_sealed,
-        generation: StoredValue::new(0u64),
-        busy: StoredValue::new(false),
-        again: StoredValue::new(false),
+        latest: StoredValue::new_local(Latest::default()),
         asked: StoredValue::new(false),
         failed: RwSignal::new(false),
+        wait: RwSignal::new(Wait::None),
     };
     let zone_store = nostr_bbs_client_core::zone_crypto::store::try_use_zone_key_store();
     let retry = move |_| {
@@ -78,22 +84,34 @@ pub fn SearchOverlay() -> impl IntoView {
             let _ = el.focus();
         }
     };
+    // Counts the presses of "Try again". A search starts in this effect only: a
+    // click handler has no reactive owner to look the relay up from.
+    let pressed = RwSignal::new(0u32);
     Effect::new(move |_| {
         let open = palette.open.get();
         let q = query.get().trim().to_string();
         let _ = readiness.get();
-        run.generation.update_value(|g| *g += 1);
+        pressed.track();
+        run.latest.with_value(Latest::stop);
+        run.searching.set(false);
+        run.wait.set(Wait::None);
         if !open {
             run.asked.set_value(false);
         }
         if !open || q.len() < 2 {
             sealed_hits.set(Vec::new());
-        } else if run.busy.get_value() {
-            run.again.set_value(true);
         } else {
             run.start(q);
         }
     });
+    on_cleanup(move || run.latest.with_value(Latest::stop));
+    let search_again = move |_| {
+        pressed.update(|n| *n += 1);
+        // The button goes while it searches: back to the search box.
+        if let Some(el) = input_ref.get_untracked() {
+            let _ = el.focus();
+        }
+    };
 
     let local_hits = Memo::new(move |_| {
         let q = query.get().trim().to_ascii_lowercase();
@@ -218,14 +236,21 @@ pub fn SearchOverlay() -> impl IntoView {
                             let mut hits = local_hits.get();
                             hits.extend(sealed_hits.get());
                             let state = readiness.get();
-                            let line = state_line(&state, run.failed.get(), extension.get());
+                            let line = state_line(&state, run.failed.get(), extension.get())
+                                .or_else(|| run.wait.get().line().map(str::to_string));
                             let again = state.can_retry().then(|| view! {
                                 <button
                                     type="button"
                                     class="bbs-btn bbs-btn-sm"
                                     on:click=retry
                                 >"[ Try again ]"</button>
-                            });
+                            }.into_any()).or_else(|| run.wait.get().can_retry().then(|| view! {
+                                <button
+                                    type="button"
+                                    class="bbs-btn bbs-btn-sm"
+                                    on:click=search_again
+                                >"[ Try again ]"</button>
+                            }.into_any()));
                             if hits.is_empty() {
                                 let label = empty_label(line, searching_sealed.get());
                                 return view! {
@@ -273,9 +298,7 @@ pub fn SearchOverlay() -> impl IntoView {
     }
 }
 
-/// The palette's sealed-search state: one search at a time, re-run once
-/// when the query or the index's readiness changed meanwhile, and only the
-/// newest query writes `hits`.
+/// The palette's sealed-search state. Only the newest query writes `hits`.
 #[derive(Clone, Copy)]
 #[cfg_attr(
     not(target_arch = "wasm32"),
@@ -290,13 +313,15 @@ struct SealedRun {
     readiness: Memo<sealed_search::Readiness>,
     hits: RwSignal<Vec<Hit>>,
     searching: RwSignal<bool>,
-    generation: StoredValue<u64>,
-    busy: StoredValue<bool>,
-    again: StoredValue<bool>,
+    /// Only the newest search runs; an earlier one, with its request to the
+    /// relay, ends when it starts.
+    latest: StoredValue<Latest, LocalStorage>,
     /// This opening of the palette has asked for the index.
     asked: StoredValue<bool>,
     /// The latest search of the loaded indexes failed.
     failed: RwSignal<bool>,
+    /// How it stands with the relay, which hands over the posts found.
+    wait: RwSignal<Wait>,
 }
 
 /// Load the indexes that are not loaded yet. The stores are handed in: a click
@@ -340,36 +365,31 @@ impl SealedRun {
         if self.takes_up_loading() {
             load_index(zk_opt, nostr_bbs_client_core::auth::use_auth());
         }
-        self.busy.set_value(true);
         self.searching.set(true);
+        self.wait.set(Wait::None);
+        let latest = self.latest.get_value();
         wasm_bindgen_futures::spawn_local(async move {
-            let mut q = q;
-            loop {
-                let generation = self.generation.get_value();
-                let found = sealed_search::search(&relay, &zk, &q, 12).await;
-                let failed = found.is_err();
-                let found = match found {
-                    Ok(hits) => sealed_rows(hits, &szones),
-                    Err(e) => {
-                        web_sys::console::warn_1(&format!("[sealed-search] {e}").into());
-                        Vec::new()
-                    }
-                };
-                if self.generation.try_get_value() == Some(generation) {
-                    self.failed.set(failed);
-                    self.hits.set(found);
-                }
-                if self.again.try_get_value() == Some(true) {
-                    self.again.set_value(false);
-                    q = self.query.get_untracked().trim().to_string();
-                    if self.open.get_untracked() && q.len() >= 2 {
-                        continue;
-                    }
-                }
-                break;
-            }
-            let _ = self.busy.try_set_value(false);
-            let _ = self.searching.try_set(false);
+            let search = async move {
+                // The member may still be typing.
+                host::within(TYPING_MS, std::future::pending::<()>()).await;
+                let found = or_say_slow(sealed_search::search(&relay, &zk, &q, 12), || {
+                    self.wait.set(Wait::Slow);
+                })
+                .await;
+                self.failed.set(found.is_err());
+                let found = found.unwrap_or_else(|e| {
+                    web_sys::console::warn_1(&format!("[sealed-search] {e}").into());
+                    sealed_search::Found::nothing()
+                });
+                self.wait.set(if found.complete {
+                    Wait::None
+                } else {
+                    Wait::Unanswered
+                });
+                self.hits.set(sealed_rows(found.hits, &szones));
+                self.searching.set(false);
+            };
+            latest.run(search).await;
         });
     }
 }
@@ -510,11 +530,10 @@ mod tests {
                 readiness: Memo::new(move |_| state.get()),
                 hits: RwSignal::new(Vec::new()),
                 searching: RwSignal::new(false),
-                generation: StoredValue::new(0),
-                busy: StoredValue::new(false),
-                again: StoredValue::new(false),
+                latest: StoredValue::new_local(Latest::default()),
                 asked: StoredValue::new(false),
                 failed: RwSignal::new(false),
+                wait: RwSignal::new(Wait::None),
             };
             assert!(run.takes_up_loading(), "the first search");
             state.set(Readiness::Unavailable(Unavailable::Failed(

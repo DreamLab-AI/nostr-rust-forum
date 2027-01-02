@@ -25,6 +25,7 @@ pub mod sign_in;
 pub mod sign_in_line;
 #[cfg(test)]
 mod sign_in_tests;
+pub mod stored;
 mod verified;
 use crate::utils::host;
 use receipt::{
