@@ -168,6 +168,7 @@ try {
   for (const sql of [
     "CREATE TABLE whitelist (pubkey TEXT, cohorts TEXT, is_admin INTEGER, suspended_until INTEGER, expires_at INTEGER, silenced INTEGER)",
     "CREATE TABLE device_keys (device_pubkey TEXT PRIMARY KEY, owner_pubkey TEXT, revoked INTEGER)",
+    "CREATE TABLE moderation_actions (action TEXT, target_pubkey TEXT, expires_at INTEGER, created_at INTEGER)",
     ...[owner, member, delegate].map(({ key }) => `INSERT INTO whitelist VALUES ('${key}', '[]', 0, NULL, NULL, 0)`),
     `INSERT INTO whitelist VALUES ('${admin.key}', '[]', 1, NULL, NULL, 0)`,
     `INSERT INTO device_keys VALUES ('${device.key}', '${owner.key}', 0)`,

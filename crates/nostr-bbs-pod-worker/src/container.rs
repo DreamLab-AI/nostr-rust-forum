@@ -44,6 +44,12 @@ pub async fn list_container(
         };
 
         let id = format!("{container_path}{name}");
+        // A rule that was taken away.
+        if obj.size() as usize == crate::acl::RULE_TAKEN_AWAY.len()
+            && crate::provision::OPENING_RULES.contains(&id.as_str())
+        {
+            continue;
+        }
         if !seen.insert(id.clone()) {
             continue; // Already emitted this child
         }

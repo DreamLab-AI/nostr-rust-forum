@@ -46,8 +46,32 @@ pub use solid_pod_rs::wac::{
 /// existed, an `acl:Control` holder could store a Turtle ACL, and refusing it
 /// here would lock that subtree (owner included) until an operator repaired
 /// it. Tightening evaluation is a follow-up once R2 holds no non-JSON sidecar.
+/// What is stored in place of a rule of [`crate::provision::OPENING_RULES`] that was
+/// taken away. Everything that reads rules takes it for no rule. A version that does not
+/// know it has a rule here that cannot be read: nobody is let in, and the owner can
+/// replace or delete it ([`owner_may_repair`]).
+pub(crate) const RULE_TAKEN_AWAY: &[u8] = b"This access rule was taken away.\n";
+
+/// The rule stored at `key`, with its etag.
+pub(crate) async fn stored_rule(
+    bucket: &worker::Bucket,
+    key: &str,
+) -> worker::Result<Option<(String, Vec<u8>)>> {
+    let Some(object) = bucket.get(key).execute().await? else {
+        return Ok(None);
+    };
+    let body = object
+        .body()
+        .ok_or_else(|| worker::Error::RustError("R2 object has no body".into()))?;
+    let bytes = body.bytes().await?;
+    Ok((bytes != RULE_TAKEN_AWAY).then(|| (object.etag(), bytes)))
+}
+
 fn classify_kit_policy(path: &str, read: PolicyRead<'_>, inherited: bool) -> PolicyStep {
     if let PolicyRead::Present { body, .. } = &read {
+        if *body == RULE_TAKEN_AWAY {
+            return classify_policy_read(path, PolicyRead::Absent, inherited);
+        }
         if body.len() > MAX_ACL_DOC_BYTES {
             return PolicyStep::Settled(PolicyOutcome::Invalid {
                 policy_path: path.into(),
@@ -168,6 +192,59 @@ pub fn may_list(
         rule.agent_class = None;
     }
     evaluate_access(named.as_ref(), agent, path, AccessMode::Read)
+}
+
+/// `acl` for an agent it does not name: what is left is for everyone or for every
+/// signed-in agent. Groups are not looked up, so a rule for one lets nobody in.
+fn for_strangers(acl: &AclDocument) -> AclDocument {
+    let mut acl = acl.clone();
+    for rule in acl.graph.iter_mut().flatten() {
+        rule.agent = None;
+    }
+    acl
+}
+
+/// Somebody signed in, whom [`for_strangers`] leaves unnamed.
+const STRANGER: Option<&str> = Some("did:nostr:stranger");
+
+/// Whether what is at `path`, which `acl` decides, is public: everyone may read
+/// it, or every signed-in agent.
+pub fn is_public(acl: Option<&AclDocument>, path: &str) -> bool {
+    acl.is_some_and(|acl| {
+        evaluate_access(Some(&for_strangers(acl)), STRANGER, path, AccessMode::Read)
+    })
+}
+
+/// Whether `acl` has a rule by which anything is public, wherever it applies.
+pub fn makes_public(acl: &AclDocument) -> bool {
+    let everywhere = || Some(IdOrIds::Single(IdRef { id: "/".into() }));
+    let mut acl = for_strangers(acl);
+    for rule in acl.graph.iter_mut().flatten() {
+        rule.access_to = everywhere();
+        rule.default = everywhere();
+    }
+    evaluate_access(Some(&acl), STRANGER, "/", AccessMode::Read)
+}
+
+/// Whether `acl` makes `place`, a file or a folder, or anything in it public.
+pub fn opens_within(acl: &AclDocument, place: &str) -> bool {
+    let place = place.trim_end_matches('/');
+    let inside = |path: &str| path == place || path.starts_with(&format!("{place}/"));
+    let rules = acl.graph.iter().flatten();
+    // A rule may name something further down, or be written relative to where it is.
+    let named = rules
+        .flat_map(|rule| [&rule.access_to, &rule.default])
+        .flat_map(|targets| match targets {
+            None => Vec::new(),
+            Some(IdOrIds::Single(one)) => vec![one.id.clone()],
+            Some(IdOrIds::Multiple(all)) => all.iter().map(|one| one.id.clone()).collect(),
+        })
+        .filter(|path| !path.starts_with('/') || inside(path))
+        .flat_map(|path| [format!("{}/x", path.trim_end_matches('/')), path]);
+    let here = ["/", "/x", "/x/x"].map(|below| format!("{place}{below}"));
+    here.into_iter()
+        .chain(named)
+        .any(|path| is_public(Some(acl), &path))
 }
 
 // ---------------------------------------------------------------------------
@@ -499,11 +576,25 @@ pub async fn find_effective_acl(
     owner_pubkey: &str,
     resource_path: &str,
 ) -> Option<AclDocument> {
+    find_acl_without(bucket, kv, owner_pubkey, resource_path, None).await
+}
+
+/// [`find_effective_acl`] as it would be if nothing were stored at `gone`.
+async fn find_acl_without(
+    bucket: &worker::Bucket,
+    kv: &worker::kv::KvStore,
+    owner_pubkey: &str,
+    resource_path: &str,
+    gone: Option<&str>,
+) -> Option<AclDocument> {
     // (1) R2 sidecar walk — AUTHORITATIVE. Own sidecar, then each enclosing
     // container sidecar, most-specific first. The first present policy settles, so
     // a per-container delegation grant at `<container>/.acl` is honoured before
     // any broader (pod-level) ACL can apply.
     for (probe_path, inherited) in acl_probe_sequence(resource_path) {
+        if gone == Some(probe_path.as_str()) {
+            continue;
+        }
         let acl_key = format!("pods/{owner_pubkey}{probe_path}");
         let step = match bucket.get(&acl_key).execute().await {
             Ok(None) => classify_kit_policy(&acl_key, PolicyRead::Absent, inherited),
@@ -555,6 +646,37 @@ pub async fn find_effective_acl(
             false,
         )),
     }
+}
+
+/// What the rule of `protected`, a file or a folder, decides, as places to look the
+/// rule up for: `protected` itself, and for a folder something in it. The two can
+/// have different rules further up: a file in `/a/` has the flat `/a.acl`, and the
+/// folder itself has not.
+fn decided_by_rule_of(protected: &str) -> Vec<String> {
+    let mut places = vec![protected.to_string()];
+    if protected.ends_with('/') {
+        // Nothing can be stored under this name, so it has no rule of its own.
+        places.push(format!("{protected}."));
+    }
+    places
+}
+
+/// Whether anything that the rule at `acl_path`, the one of `protected`, decides is
+/// public once that rule is gone. A rule further up that cannot be read may be public.
+pub async fn opens_without(
+    bucket: &worker::Bucket,
+    kv: &worker::kv::KvStore,
+    owner_pubkey: &str,
+    acl_path: &str,
+    protected: &str,
+) -> bool {
+    for place in decided_by_rule_of(protected) {
+        let next = find_acl_without(bucket, kv, owner_pubkey, &place, Some(acl_path)).await;
+        if next.is_none_or(|next| opens_within(&next, protected)) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Parse an R2 sidecar's bytes into an [`AclDocument`], stamping the
@@ -1830,6 +1952,22 @@ mod tests {
         let empty_r2: std::collections::HashMap<String, Vec<u8>> = std::collections::HashMap::new();
         let candidates = r2_candidates_for("/foo", &empty_r2);
         assert!(resolve_effective_acl(candidates, None).is_none());
+    }
+
+    /// A rule that was taken away is no rule, and no rule that is taken is mistaken for
+    /// it: the owner's own line alone is longer.
+    #[test]
+    fn a_rule_that_was_taken_away_is_no_rule() {
+        let mark = PolicyRead::Present {
+            body: RULE_TAKEN_AWAY,
+            content_type: "",
+        };
+        assert!(matches!(
+            classify_kit_policy("child.acl", mark, false),
+            PolicyStep::Ascend
+        ));
+        assert!(RULE_TAKEN_AWAY.len() < "did:nostr:".len() + 64);
+        assert!(parse_acl_with_cap(RULE_TAKEN_AWAY).is_none());
     }
 
     #[test]

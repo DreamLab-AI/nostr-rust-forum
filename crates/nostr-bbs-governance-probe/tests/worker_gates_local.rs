@@ -39,7 +39,7 @@ async fn unsigned(url: &str) -> u16 {
 #[test]
 #[ignore = "run by scripts/tests/worker-gates-local.sh"]
 fn print_the_keys() {
-    for name in ["ADMIN", "OWNER", "OTHER", "READER"] {
+    for name in ["ADMIN", "OWNER", "OTHER", "READER", "HELD", "NAMED"] {
         let id = Identity::from_env(&format!("GATES_{name}_SK")).unwrap();
         println!("{name}_PK={}", id.pubkey());
     }
@@ -136,7 +136,8 @@ fn a_sanctioned_admin_changes_no_pod() {
                         "{method}: {answered} {said}"
                     );
                 } else {
-                    let near = refusal != "blocked: account suspended" || listed;
+                    // Nobody suspended is let near a zone's files. An upload says why.
+                    let near = refusal != "blocked: account suspended" || listed || method == "PUT";
                     let why = if near { &refusal } else { "Forbidden" };
                     assert_eq!(
                         (answered, &said["error"]),
@@ -192,7 +193,222 @@ fn a_sanctioned_admin_changes_no_pod() {
         let own = format!("{base}/pods/{}/.provision", admin.pubkey());
         let body = json!({ "n": refusal });
         let answer = http.post_signed(&admin, &own, &body).await.unwrap();
-        assert!(![401, 403, 503].contains(&answer.status), "{}", answer.body);
+        // The script puts files there before there is a pod, and the run without a
+        // refusal makes it. None is made from what is left while a restriction holds.
+        let (status, error) = (answer.status, &answer.body["error"]);
+        let busy = refusal.starts_with("error: ");
+        if busy {
+            assert_eq!((status, error), (503, &json!(refusal)));
+        } else if refusal.is_empty() || listed {
+            assert!(![401, 403, 503].contains(&status), "{}", answer.body);
+        } else {
+            let later = "blocked: a new pod can be made when the restriction ends";
+            assert_eq!((status, error), (403, &json!(later)));
+            assert_eq!(answer.body["reason"], "pod_not_remade");
+        }
+    });
+}
+
+/// A member in the state the script has set, refused with `GATES_REFUSAL`, or by
+/// nothing when it is empty, changes nothing public in their pod, and nobody they
+/// let in does it for them. They read, keep what is private and take files away.
+#[test]
+#[ignore = "needs a local pod worker: scripts/tests/worker-gates-local.sh"]
+fn a_sanctioned_member_changes_nothing_public() {
+    const RESTRICTED: &str = "blocked: what is public in this storage cannot be changed now";
+    let base = local("GATES_POD");
+    let refusal = std::env::var("GATES_REFUSAL").unwrap();
+    let run = std::env::var("GATES_RUN").unwrap();
+    let id = |name: &str| Identity::from_env(&format!("GATES_{name}_SK")).unwrap();
+    // A member in good standing and a key nobody knows, both let in by the owner.
+    let (held, helper, fresh) = (id("HELD"), id("OTHER"), id("STRANGER"));
+    let pod = format!("/pods/{}", held.pubkey());
+    let busy = refusal.starts_with("error: ");
+    let status = if busy { 503 } else { 403 };
+    let rules = |open: bool| {
+        let rule = |who: serde_json::Value, modes: &[&str]| {
+            let modes: Vec<_> = modes.iter().map(|m| json!({ "@id": m })).collect();
+            let mut rule = json!({ "@type": "acl:Authorization", "acl:accessTo": { "@id": "./" },
+                "acl:default": { "@id": "./" }, "acl:mode": modes });
+            let who = who.as_object().unwrap().clone();
+            rule.as_object_mut().unwrap().extend(who);
+            rule
+        };
+        let named = |who: &Identity| json!({ "acl:agent": { "@id": format!("did:nostr:{}", who.pubkey()) } });
+        let mut graph = vec![
+            rule(named(&held), &["acl:Read", "acl:Write", "acl:Control"]),
+            rule(named(&helper), &["acl:Read", "acl:Write", "acl:Control"]),
+            rule(named(&fresh), &["acl:Read", "acl:Write"]),
+        ];
+        if open {
+            let everyone = json!({ "acl:agentClass": { "@id": "foaf:Agent" } });
+            graph.push(rule(everyone, &["acl:Read"]));
+        }
+        json!({ "@context": { "acl": "http://www.w3.org/ns/auth/acl#" }, "@graph": graph })
+            .to_string()
+    };
+    on_one_thread(async {
+        let client = reqwest::Client::new();
+        let ask = async |by: &Identity, method: &str, path: &str, kind: &str, body: &str| {
+            let url = format!("{base}{pod}{path}");
+            let sent = (method != "DELETE").then_some(body.as_bytes());
+            let token = by.nip98(&url, method, sent).unwrap();
+            let mut request = client
+                .request(method.parse().unwrap(), &url)
+                .header("Authorization", token);
+            if sent.is_some() {
+                request = request.header("Content-Type", kind).body(body.to_string());
+            }
+            let answer = request.send().await.unwrap();
+            let status = answer.status().as_u16();
+            let said: serde_json::Value = answer.json().await.unwrap_or_default();
+            (status, said)
+        };
+        let done = |(status, said): (u16, serde_json::Value), what: &str| {
+            assert!((200..300).contains(&status), "{what}: {status} {said}");
+        };
+        let judged = |answer: (u16, serde_json::Value), by: &Identity, what: &str| {
+            if refusal.is_empty() {
+                return done(answer, what);
+            }
+            let (why, reason) = match by.pubkey() == held.pubkey() {
+                _ if busy => (refusal.as_str(), "standing_unavailable"),
+                true => (refusal.as_str(), "account_sanctioned"),
+                false => (RESTRICTED, "pod_restricted"),
+            };
+            assert_eq!(answer.0, status, "{what}: {}", answer.1);
+            assert_eq!(answer.1["error"], why, "{what}");
+            assert_eq!(answer.1["reason"], reason, "{what}");
+        };
+        let text = format!("run {run}");
+        if run == "0" {
+            assert!(refusal.is_empty(), "the first run makes the pod");
+            done(
+                ask(&held, "POST", "/.provision", "application/json", "{}").await,
+                "pod",
+            );
+            for (path, open) in [("/public/.acl", true), ("/private/.acl", false)] {
+                done(
+                    ask(&held, "PUT", path, "application/ld+json", &rules(open)).await,
+                    path,
+                );
+            }
+        }
+        // A file for each run to take away, and a private folder in the public one.
+        if refusal.is_empty() {
+            for n in 0..9 {
+                let path = format!("/public/old-{n}.txt");
+                done(ask(&held, "PUT", &path, "text/plain", "old").await, &path);
+            }
+            let path = "/public/closed/.acl";
+            done(
+                ask(&held, "PUT", path, "application/ld+json", &rules(false)).await,
+                path,
+            );
+        }
+
+        for by in [&held, &helper, &fresh] {
+            let who = &by.pubkey()[..8];
+            for (method, path) in [
+                ("PUT", format!("/public/new-{who}-{run}.txt")),
+                ("PUT", "/public/old-8.txt".to_string()),
+                ("POST", format!("/public/posted-{who}-{run}.txt")),
+                ("POST", "/public/".to_string()),
+            ] {
+                let answer = ask(by, method, &path, "text/plain", &text).await;
+                judged(answer, by, &format!("{method} {path} by {who}"));
+            }
+            // Refused before the patch is read.
+            let answer = ask(by, "PATCH", "/public/old-8.txt", "text/plain", "x").await;
+            match refusal.is_empty() {
+                true => assert!(![403, 503].contains(&answer.0), "PATCH: {}", answer.1),
+                false => judged(answer, by, "PATCH"),
+            }
+            // What is private is as ever.
+            let path = format!("/private/note-{who}.txt");
+            done(ask(by, "PUT", &path, "text/plain", &text).await, &path);
+        }
+        for path in [
+            format!("/profile/picture-{run}"),
+            format!("/media/public/{run}.png?for=profile"),
+        ] {
+            let answer = ask(&held, "PUT", &path, "image/png", &text).await;
+            judged(answer, &held, &path);
+        }
+        let path = format!("/media/zones/films/{run}.png");
+        let answer = ask(&held, "PUT", &path, "image/png", &text).await;
+        judged(answer, &held, &path);
+
+        // Rules: one that opens something, and the end of one that closes it.
+        for by in [&held, &helper] {
+            let answer = ask(
+                by,
+                "PUT",
+                "/private/.acl",
+                "application/ld+json",
+                &rules(true),
+            )
+            .await;
+            judged(answer, by, "a rule that opens");
+            let answer = ask(
+                by,
+                "PUT",
+                "/private/.acl",
+                "application/ld+json",
+                &rules(false),
+            )
+            .await;
+            done(answer, "a rule that closes");
+        }
+        let answer = ask(&held, "DELETE", "/public/closed/.acl", "", "").await;
+        judged(answer, &held, "the end of a rule that closes");
+        if refusal.is_empty() {
+            let path = "/public/closed/.acl";
+            let answer = ask(&held, "PUT", path, "application/ld+json", &rules(false)).await;
+            done(answer, "there again for the next run");
+        }
+
+        // They read, take a file away, and do not put it back.
+        let path = format!("/public/old-{run}.txt");
+        let read = client
+            .get(format!("{base}{pod}{path}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(read.status().as_u16(), 200);
+        done(ask(&held, "DELETE", &path, "", "").await, "taking away");
+        let answer = ask(&held, "PUT", &path, "text/plain", "old").await;
+        judged(answer, &held, "putting back");
+    });
+}
+
+/// A pod is made for a member under a ban, as it is for anybody, but the name they
+/// chose is not on the card. The script has banned one of two.
+#[test]
+#[ignore = "needs a local pod worker: scripts/tests/worker-gates-local.sh"]
+fn a_new_pod_names_nobody_under_a_sanction() {
+    let base = local("GATES_POD");
+    on_one_thread(async {
+        let http = Http::new().unwrap();
+        for (who, named) in [("NAMED", false), ("READER", true)] {
+            let id = Identity::from_env(&format!("GATES_{who}_SK")).unwrap();
+            let pod = format!("{base}/pods/{}", id.pubkey());
+            let body = json!({ "display_name": "Chosen Name" });
+            let url = format!("{pod}/.provision");
+            let made = http.post_signed(&id, &url, &body);
+            assert_eq!(made.await.unwrap().status, 201, "{who}");
+            let card = reqwest::get(format!("{pod}/profile/card.jsonld"))
+                .await
+                .unwrap();
+            assert_eq!(card.status().as_u16(), 200, "{who}");
+            let card = card.text().await.unwrap();
+            assert_eq!(card.contains("Chosen Name"), named, "{who}: {card}");
+        }
+        // Taking all of it away stays open to them.
+        let id = Identity::from_env("GATES_NAMED_SK").unwrap();
+        let url = format!("{base}/pods/{}/.deprovision", id.pubkey());
+        let gone = http.post_signed(&id, &url, &json!({})).await.unwrap();
+        assert_eq!(gone.status, 200, "{}", gone.body);
     });
 }
 

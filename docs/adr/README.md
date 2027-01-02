@@ -28,7 +28,7 @@ governing document **in the same change**, and regenerate this index
 
 The [historical closeout map](../adr-history-closeout.md) resolves each frozen record to its current governing surface and remaining acceptance work. [ADR-2010](ADR-2010-durable-governance-outcome-receipts.md) is a proposed governance receipt contract; its presence in this index does not ratify it.
 
-_56 record(s). Regenerate with_ `node scripts/adr-index-gen.js docs/adr`.
+_57 record(s). Regenerate with_ `node scripts/adr-index-gen.js docs/adr`.
 
 | ID | Title | Date | Decision | Impl | Activation | Supersedes | Superseded by | Owner | Repo |
 |----|-------|------|----------|------|------------|------------|---------------|-------|------|
@@ -88,3 +88,4 @@ _56 record(s). Regenerate with_ `node scripts/adr-index-gen.js docs/adr`.
 | [ADR-2056](ADR-2056-an-appeal-could-reach-a-configured-address.md) | An appeal from a banned or muted member could reach a configured address | 2026-12-27 | proposed | none | inactive | — | — | jjohare | nostr-rust-forum |
 | [ADR-2057](ADR-2057-the-database-keeps-each-topic-s-reply-count.md) | The database keeps each topic's reply count | 2026-12-30 | accepted | complete | live | — | — | jjohare | nostr-rust-forum |
 | [ADR-2058](ADR-2058-members-and-configured-services-send-private-messages.md) | Members and the services the operator has configured send private messages to members | 2026-12-30 | accepted | complete | live | — | — | jjohare | nostr-rust-forum |
+| [ADR-2059](ADR-2059-a-sanctioned-member-changes-nothing-public-in-a-pod.md) | While a member is under a sanction, nothing public is added or changed in their pod | 2026-12-30 | accepted | complete | inactive | — | — | jjohare | nostr-rust-forum |

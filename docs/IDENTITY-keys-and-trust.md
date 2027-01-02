@@ -121,6 +121,10 @@ key, and whoever is signed in on the connection, with their owner
 (`crates/nostr-bbs-relay-worker/src/relay_do/sanctions.rs`, `refusal`). A one-time author has no sanction, so for an
 ordinary gift wrap the connection decides.
 
+A sanction covers what is public in a pod as well (ADR-2059). While the pod's owner or whoever signs the request is under one,
+nothing public is added or changed there, by the same rules on device keys and admins
+(`crates/nostr-bbs-pod-worker/src/public_change.rs`, `refusal`). Private storage, reading and taking files away are not affected.
+
 On the **read** side (ADR-2025), every reader verifies the kind-1059's own id and signature
 before either NIP-44 layer is opened, then verifies the seal and binds `rumor.pubkey ==
 seal.pubkey` (`crates/nostr-bbs-core/src/gift_wrap.rs`, `unwrap_gift_kind` and
