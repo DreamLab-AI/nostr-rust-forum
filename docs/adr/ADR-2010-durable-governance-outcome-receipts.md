@@ -2,7 +2,7 @@
 id: ADR-2010
 title: Track governance decisions through durable projection and application receipts
 date: 2026-09-04
-decision_status: proposed
+decision_status: accepted
 implementation_status: partial
 activation_status: staged
 supersedes: []
@@ -16,6 +16,8 @@ lineage: extends the historical governance intent in archived ADR-106; no retros
 ---
 
 # ADR-2010 — Track governance decisions through durable projection and application receipts
+
+> Owner decision, 2 January 2027: accepted in principle. Activation stays staged until one real decision has run end to end, with its receipt at `projection-committed` recorded here.
 
 ## Context
 

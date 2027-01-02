@@ -17,6 +17,8 @@ acceptance_boundary: Established at 4a9b4ff, by reading the cited lines and runn
 
 # ADR-2024 — Escalation panels are bound to agents by the operator, never selected by the request
 
+> Owner decision, 2 January 2027: accepted in principle. The `warn` log is read first and the switch then moves to `enforce`; activation stays staged until that is recorded here.
+
 ## Context
 - ADR-2011 Decision 2 says a declared `risk_tier` carries no authority alone; the escalation boundary comes from operator-held task properties on a panel (31400).
 - The requester chooses which panel a 31402 cites. `resolve_panel_tags` (`nip_handlers.rs:3925-3986`) honours an `a` address naming any author's 31400 (:3940), then a `panel` tag (:3948), then the requester's own latest panel (:3966), which it can republish looser at any time (NIP-33) or delete with a kind-5, which leaves no panel to resolve (`process_deletion` :3602, author-scoped at :3659, with no governance-kind exemption; ADR-2033 tombstones the address).

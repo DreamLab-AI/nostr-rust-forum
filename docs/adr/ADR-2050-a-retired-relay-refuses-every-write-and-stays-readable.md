@@ -17,6 +17,8 @@ acceptance_boundary: Source on main shows the variable, the guard at the top of 
 
 # ADR-2050 — A retired relay refuses every write with a clear reason and stays readable
 
+> Owner decision, 2 January 2027: widened. A retired relay refuses administrative writes over HTTP too. That part is decided and not yet built, so implementation stays partial.
+
 **Recorded after the fact on 20 December 2026.** Pull request #164 (`f7b68642`, 1 December) merged on main without a
 decision record. This record states what was built so the owner can ratify, amend or reverse it.
 
