@@ -4,15 +4,15 @@ title: A sanction holds for gift wraps, by who signs them and who is signed in
 date: 2026-12-27
 decision_status: accepted
 implementation_status: complete
-activation_status: inactive
+activation_status: live
 supersedes: []
 superseded_by: []
 verified_commit: "9ce9daa9"
 owner: jjohare
 review_trigger: a change to the relay's sign-in mode, to who may send a gift wrap, or to how a device key is tied to its owner
 repo: nostr-rust-forum
-evidence_class: source+test
-acceptance_boundary: Unit tests show who is judged and what each sanction refuses, and the local relay script shows it on a local relay. It does not establish that a deployed relay runs this.
+evidence_class: source+test+ci+deployment
+acceptance_boundary: Unit tests show who is judged and what each sanction refuses, and the local relay script shows it on a local relay. The relay worker deployed on 31 December 2026 (dreamlab-ai-website run 52952395486) was built from 5351e7d9, v1.0.0-beta.31, which contains this.
 domain: IDENTITY-keys-and-trust.md
 ---
 

@@ -4,7 +4,7 @@ title: The emoji catalogue is fetched on demand, not compiled into the WASM
 date: 2026-12-04
 decision_status: accepted
 implementation_status: complete
-activation_status: staged
+activation_status: live
 supersedes: []
 superseded_by: []
 verified_commit: "c77546c (the base this change was verified on)"
@@ -12,8 +12,8 @@ owner: jjohare
 review_trigger: raising the Emoji version cap (file name, CATALOGUE_PATH and NOTICE move together); moving the emojibase-data pin; a change to the catalogue format version; a proposal to compile any part of the catalogue into the client; the BBS client gaining a graphical emoji picker
 repo: nostr-rust-forum
 domain: BASELINE-architecture.md
-evidence_class: source+test
-acceptance_boundary: Unit tests establish that the committed catalogue parses, holds only Emoji 15.0 and earlier with no components, contains both quick sets byte for byte, keeps every emoji and skin variant inside the custom-emoji and reaction-rumor caps, and that search ranks shortcode, name, prefix and substring matches as specified; the generator is tested on a fixture. A release build establishes the WASM delta and that the catalogue text is absent from the bundle. A local browser check (built bundle, throwaway key, a local relay) established the lazy fetch, category tabs, skin tone, search, keyboard paths, the composer insert, a reaction published through toggle_reaction, phone width and the failure and retry states. It does not establish behaviour on the deployed site or with members' own emoji fonts; activation_status stays staged until the operator's kit pin includes it.
+evidence_class: source+test+deployment
+acceptance_boundary: Unit tests establish that the committed catalogue parses, holds only Emoji 15.0 and earlier with no components, contains both quick sets byte for byte, keeps every emoji and skin variant inside the custom-emoji and reaction-rumor caps, and that search ranks shortcode, name, prefix and substring matches as specified; the generator is tested on a fixture. A release build establishes the WASM delta and that the catalogue text is absent from the bundle. A local browser check (built bundle, throwaway key, a local relay) established the lazy fetch, category tabs, skin tone, search, keyboard paths, the composer insert, a reaction published through toggle_reaction, phone width and the failure and retry states. It does not establish behaviour on the deployed site or with members' own emoji fonts. Both web clients built from 5351e7d9, v1.0.0-beta.31, were deployed on 31 December 2026 (dreamlab-ai-website run 52952374621).
 ---
 
 # ADR-2044 — The emoji catalogue is fetched on demand, not compiled into the WASM

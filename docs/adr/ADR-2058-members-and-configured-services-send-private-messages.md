@@ -4,7 +4,7 @@ title: Members and the services the operator has configured send private message
 date: 2026-12-30
 decision_status: accepted
 implementation_status: complete
-activation_status: inactive
+activation_status: live
 supersedes: []
 superseded_by: []
 verified_commit: branch fix/private-messages-from-members-2026-12-30, on 76cc9b21
@@ -13,8 +13,8 @@ owner: jjohare
 review_trigger: messages from outsiders are wanted (ADR-2027), the relay gains a connection from another relay, or the relay's sign-in mode changes
 repo: nostr-rust-forum
 domain: IDENTITY-keys-and-trust.md
-evidence_class: source+test
-acceptance_boundary: Unit tests show who is let through and what is refused with the relay's own member lookup, and the local relay script shows it on a local relay in the nip42 sign-in mode. The allowlist mode is covered by unit tests only. It does not establish that a deployed relay runs this.
+evidence_class: source+test+ci+deployment
+acceptance_boundary: Unit tests show who is let through and what is refused with the relay's own member lookup, and the local relay script shows it on a local relay in the nip42 sign-in mode. The allowlist mode is covered by unit tests only. The relay worker deployed on 31 December 2026 (dreamlab-ai-website run 52952395486) was built from 5351e7d9, v1.0.0-beta.31, which contains this.
 ---
 
 # ADR-2058 — Members and the services the operator has configured send private messages to members

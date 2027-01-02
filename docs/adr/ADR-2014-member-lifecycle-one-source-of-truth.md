@@ -2,9 +2,9 @@
 id: ADR-2014
 title: One member lifecycle, one authoritative store, one admin surface
 date: 2026-09-24
-decision_status: proposed
-implementation_status: partial
-activation_status: staged
+decision_status: accepted
+implementation_status: complete
+activation_status: live
 supersedes: []
 superseded_by: []
 verified_commit: 1a26e51
@@ -12,9 +12,13 @@ owner: jjohare
 review_trigger: phase 1 (the relay `members` projection) merging; any new writer to `whitelist`, auth `members` or `username_reservations`; any new admin tab or sub-view that lists people
 repo: nostr-rust-forum
 domain: IDENTITY-keys-and-trust.md
+evidence_class: source+test+deployment
+acceptance_boundary: Phase 1 only - checked-in whitelist DDL, merge on every cohort writer, lower-case keys on write, invite revoke by code, and trust, suspension and silence in the admin list, each with tests. The auth worker deployed on 30 December 2026 (dreamlab-ai-website run 52738431007, kit e3957886) and the relay worker and clients deployed on 31 December 2026 (runs 52952395486 and 52952374621, kit 5351e7d9) contain it. Not established - that the optional fold of stored mixed-case rows has been run.
 ---
 
 # ADR-2014 — One member lifecycle, one authoritative store, one admin surface
+
+> Owner decision, 2 January 2027: accepted, narrowed to phase 1 (with phase 0, already done). Phases 2 to 5, and the parts of D2 to D5 that only they would build, are withdrawn; their text is kept. The rule that a cohort grant merges and a removal names its cohort stands.
 
 ## External review qualification — 2026-11-02
 
@@ -108,6 +112,8 @@ The five cohort derivations are `pages/admin.rs:937`, `admin/user_table.rs:27`,
 
 ### D2. One lifecycle
 
+*(Withdrawn 2 January 2027, except the cohort rule: every grant is a merge, and the only removal is an explicit revoke of a named cohort.)*
+
 A member is one row keyed by lowercase hex pubkey. It has exactly one `state`:
 
 ```
@@ -145,6 +151,8 @@ declined                          active <--------------+
 
 ### D3. One authoritative store
 
+*(Withdrawn 2 January 2027.)*
+
 The relay DB owns membership: a new `members` table in `nostr-bbs-relay` that supersedes
 `whitelist`, with a checked-in migration (the first real DDL for this data). It holds
 `pubkey`, `state`, `kind`, `cohorts`, `is_admin`, the trust columns, `suspended_until`,
@@ -164,6 +172,8 @@ resolution becomes one query in `nostr-bbs-core/src/admin_shared.rs`.
 
 ### D4. One admin surface
 
+*(Withdrawn 2 January 2027.)*
+
 The Members tab is one paginated, server-filtered table: `GET /api/admin/members?state=&cohort=&q=&cursor=`
 returns state, cohorts, handle, real name (joined), trust, suspension and silence. The Pending,
 Access and "awaiting zone access" views become filters (`state=requested`,
@@ -176,6 +186,8 @@ it renders what the server returns. The Section Access view is deleted until a p
 kind 9021 exists.
 
 ### D5. Migration that disturbs no existing member
+
+*(Withdrawn 2 January 2027, except the lower-case rule of step 3, which phase 1 builds.)*
 
 1. Create `members` alongside `whitelist`. Copy every `whitelist` row as `state='active'`,
    carrying cohorts, admin, trust, suspension, silence and notes verbatim; a past `expires_at`
@@ -199,11 +211,11 @@ cut-over, and step 1 is a pure copy.
 | Phase | Scope | Acceptance tests |
 |---|---|---|
 | 0 (done, `56e8c4f` = `b2b30d0` on `main`) | Client reads every whitelist page; one Pending derivation | `admin::membership::tests` (5 tests), including 28 members with 8 beyond page 1 |
-| 1 (partial: DDL and merge done, `1a26e51`) | Checked-in DDL for `whitelist` including `expires_at`; merge-not-replace on the four replacing writers; lowercase pubkeys on write; invite revoke by code; list returns trust, suspension and silence | For each writer, a pure SQL-builder test that a grant never removes an existing cohort. Revoke-by-code test. Admin-list JSON includes the trust fields |
-| 2 | Relay `members` table, migration D5 steps 1–3, `membership.rs` module and transition endpoint with audit | Migration fixture: N whitelist + M reservations (including case collisions and past `expires_at`) gives exactly N active and M' requested, with identical cohorts and admin flags. Every transition writes one `admin_log` row. Invalid transitions (e.g. `removed → active`) are refused |
-| 3 | Dual-write, admission fallback, reconciliation cron | The reconciliation reports zero differences on the fixture. Admission is identical for every fixture pubkey under both stores. Suspension is enforced on a device key whose owner is suspended |
-| 4 | Single Members table with filters and bulk transitions; delete Pending/Access sub-views and client set arithmetic | Bulk approve of 50 requested members leaves 0 in `state=requested` after refetch. A `wasm32` check. An e2e journey: sign up → appears under Requested → approve → can post |
-| 5 | Retire auth `members`, `whitelist` fallback and `username_reservations.status`; one admin resolver | `grep` finds no reader of the retired tables. The admin resolver has one implementation, in `nostr-bbs-core` |
+| 1 (done: DDL and merge in `1a26e51`, the rest by the notes of 21 and 22 December 2026) | Checked-in DDL for `whitelist` including `expires_at`; merge-not-replace on the four replacing writers; lowercase pubkeys on write; invite revoke by code; list returns trust, suspension and silence | For each writer, a pure SQL-builder test that a grant never removes an existing cohort. Revoke-by-code test. Admin-list JSON includes the trust fields |
+| 2 (withdrawn 2 January 2027) | Relay `members` table, migration D5 steps 1–3, `membership.rs` module and transition endpoint with audit | Migration fixture: N whitelist + M reservations (including case collisions and past `expires_at`) gives exactly N active and M' requested, with identical cohorts and admin flags. Every transition writes one `admin_log` row. Invalid transitions (e.g. `removed → active`) are refused |
+| 3 (withdrawn 2 January 2027) | Dual-write, admission fallback, reconciliation cron | The reconciliation reports zero differences on the fixture. Admission is identical for every fixture pubkey under both stores. Suspension is enforced on a device key whose owner is suspended |
+| 4 (withdrawn 2 January 2027) | Single Members table with filters and bulk transitions; delete Pending/Access sub-views and client set arithmetic | Bulk approve of 50 requested members leaves 0 in `state=requested` after refetch. A `wasm32` check. An e2e journey: sign up → appears under Requested → approve → can post |
+| 5 (withdrawn 2 January 2027) | Retire auth `members`, `whitelist` fallback and `username_reservations.status`; one admin resolver | `grep` finds no reader of the retired tables. The admin resolver has one implementation, in `nostr-bbs-core` |
 
 ## Consequences
 
@@ -229,9 +241,9 @@ Follow-on work:
 
 Forbidden after acceptance:
 
-- Any new table or column that records whether a pubkey may use the relay, outside `members`.
+- *(Withdrawn 2 January 2027.)* Any new table or column that records whether a pubkey may use the relay, outside `members`.
 - Any endpoint that replaces a member's cohort set.
-- Any client-side derivation of membership state.
+- *(Withdrawn 2 January 2027.)* Any client-side derivation of membership state.
 
 ## Verification
 

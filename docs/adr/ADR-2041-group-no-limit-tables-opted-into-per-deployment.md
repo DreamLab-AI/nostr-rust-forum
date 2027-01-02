@@ -4,7 +4,7 @@ title: Offer group no-limit hold'em where a deployment opts in, starting at the 
 date: 2026-12-01
 decision_status: accepted
 implementation_status: complete
-activation_status: staged
+activation_status: live
 supersedes: []
 superseded_by: []
 verified_commit: "f7b6864 (the base this change was verified on)"
@@ -12,8 +12,8 @@ owner: jjohare
 review_trigger: a deployment turning on [poker.group] practice (the activation step); any proposal to deal a group hand that settles on a chain; a proposal to let the house bot take a seat at a money table with more than two seats; a vendored-engine update (regenerate both fixture files); the 3D scene gaining more than two seats
 repo: nostr-rust-forum
 domain: BASELINE-architecture.md
-evidence_class: source+test
-acceptance_boundary: The practice table's native tests, the multiway fixtures and a browser run on a local build establish the practice table; the money tables' evidence is ADR-2042's. Live play by a member is not established here.
+evidence_class: source+test+deployment
+acceptance_boundary: The practice table's native tests, the multiway fixtures and a browser run on a local build establish the practice table; the money tables' evidence is ADR-2042's. Live play by a member is not established here. Both web clients built from 5351e7d9, v1.0.0-beta.31, were deployed on 31 December 2026 (dreamlab-ai-website run 52952374621), with [poker.group] practice and money tables switched on.
 ---
 
 # ADR-2041: Offer group no-limit hold'em where a deployment opts in, starting at the practice table
