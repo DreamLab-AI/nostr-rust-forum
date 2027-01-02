@@ -7,6 +7,10 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 
 ## [Unreleased]
 
+- **Removed: the thread window**, `nostr-bbs-client-core` (both clients). A thread is read as numbered pages of 25 posts
+  (ADR-2039), so the setting `window.__ENV__.THREAD_WINDOW` has no use and is no longer read. `HISTORY_WINDOW`, the window
+  of a section's history, is as before. No relay or schema change.
+
 ## [1.0.0-beta.31] — 2026-12-31
 
 **Changes**
