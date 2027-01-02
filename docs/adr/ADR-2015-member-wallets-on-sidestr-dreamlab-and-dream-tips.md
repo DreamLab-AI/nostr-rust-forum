@@ -135,6 +135,5 @@ rows are in `docs/security/known-findings.md`.
   (decision 3). No balance can be invented.
 - KF-85: the fee shown before a transfer is a constant, 250 sats; the fee charged is the transaction's size times the
   chain's `minFeeRate`, plus any change below dust.
-- KF-86: decision 5 defines a tip as a transfer to the author's script. The tip control builds one; the replay counts
-  the first output that is not an OP_RETURN of any transaction that carries the record, whoever it pays, when the assets
-  rule held.
+- KF-86 (fixed in source 2027-01-02): a post's total counts a transfer that carries the post's record only when its first
+  output pays the author's script, as decision 5 defines a tip.

@@ -7,6 +7,10 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 
 ## [Unreleased]
 
+- **A post's tip total counts what its author was paid**, `nostr-bbs-client-core`, shown by the forum client (ADR-2015,
+  decision 5). A transfer that names a post counts when it pays the post's author, and so does a tip still on its way. A
+  member's own wallet history is as before. No relay or schema change.
+
 ## [1.0.0-beta.31] — 2026-12-31
 
 **Changes**
