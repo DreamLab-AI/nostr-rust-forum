@@ -62,12 +62,19 @@ thread_local! {
     static AREAS: std::cell::RefCell<std::collections::HashMap<(Area, String), String>> =
         std::cell::RefCell::default();
     static REFUSED: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+    static LOST: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
 }
 
 /// Refuse every write at `key`, as a full storage does; `None`: none.
 #[cfg(test)]
 pub(crate) fn refuse_writes_at(key: Option<&'static str>) {
     REFUSED.with(|r| r.set(key));
+}
+
+/// Say that a write at `key` was kept, and keep nothing; `None`: none.
+#[cfg(test)]
+pub(crate) fn lose_writes_at(key: Option<&'static str>) {
+    LOST.with(|l| l.set(key));
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -81,6 +88,9 @@ impl Area {
     pub fn set(self, key: &str, value: &str) -> bool {
         if REFUSED.with(std::cell::Cell::get) == Some(key) {
             return false;
+        }
+        if LOST.with(std::cell::Cell::get) == Some(key) {
+            return true;
         }
         AREAS.with(|a| {
             a.borrow_mut()

@@ -63,8 +63,8 @@ pub(crate) fn settle() {
     }
 }
 
-/// The lists `now` and `was` as one. `None` when they are not lists: a text, such
-/// as a draft, or a place in the forum cannot be two.
+/// The lists `now` and `was` as one, and of two times the later. `None` for
+/// anything else: a text, such as a draft, or a place in the forum cannot be two.
 fn join(now: &str, was: &str) -> Option<String> {
     let now: Value = serde_json::from_str(now).ok()?;
     let was: Value = serde_json::from_str(was).ok()?;
@@ -83,6 +83,7 @@ fn join(now: &str, was: &str) -> Option<String> {
         (now @ Value::Array(_), was @ Value::Array(_)) if is_list(&now) && is_list(&was) => {
             joined(now, was)
         }
+        (now @ Value::Number(_), was @ Value::Number(_)) => joined(now, was),
         _ => return None,
     };
     serde_json::to_string(&whole).ok()
@@ -131,18 +132,18 @@ fn both(mut now: Map, was: Map) -> Value {
     Value::Object(now)
 }
 
-/// Everything in either list. Where both say something of the same thing, `now`
-/// holds, and of two times the later.
+/// Everything in either list. Where both say something of the same thing, the
+/// newer holds (see [`newer`]).
 fn joined(now: Value, was: Value) -> Value {
     let lists = is_list(&now) && is_list(&was);
     match (now, was) {
-        (Value::Number(now), Value::Number(was)) => {
-            let later = was.as_f64() > now.as_f64();
-            Value::Number(if later { was } else { now })
-        }
         (Value::Object(now), Value::Object(was)) if lists => both(now, was),
         (Value::Array(mut now), Value::Array(mut was)) if lists => {
-            was.retain(|old| !now.iter().any(|new| id_of(new) == id_of(old)));
+            was.retain(|old| {
+                let same = now.iter_mut().find(|new| id_of(new) == id_of(old));
+                same.map(|new| *new = newer(new.take(), old.clone()))
+                    .is_none()
+            });
             // Lists of records have the newest first, and those of names and
             // of pairs have it last.
             if now.iter().chain(&was).all(Value::is_object) {
@@ -153,6 +154,38 @@ fn joined(now: Value, was: Value) -> Value {
                 Value::Array(was)
             }
         }
+        (now, was) => newer(now, was),
+    }
+}
+
+/// What holds of two records of one thing: the one with the later time, and
+/// `now` when neither is later. What was read in either has been read. In a pair
+/// each value counts for itself.
+fn newer(now: Value, was: Value) -> Value {
+    let time = |record: &Map| {
+        let mut times = ["timestamp", "at", "created_at"].iter();
+        times.find_map(|name| record.get(*name)?.as_f64())
+    };
+    match (now, was) {
+        (Value::Number(now), Value::Number(was)) => {
+            let later = was.as_f64() > now.as_f64();
+            Value::Number(if later { was } else { now })
+        }
+        (Value::Bool(now), Value::Bool(was)) => Value::Bool(now || was),
+        (Value::Object(now), Value::Object(was)) => {
+            let read = [&now, &was]
+                .iter()
+                .any(|r| r.get("read") == Some(&true.into()));
+            let later = time(&was) > time(&now);
+            let mut record = if later { was } else { now };
+            if read {
+                record.insert("read".into(), true.into());
+            }
+            Value::Object(record)
+        }
+        (Value::Array(now), Value::Array(was)) if now.len() == was.len() => {
+            now.into_iter().zip(was).map(|(n, w)| newer(n, w)).collect()
+        }
         (now, _) => now,
     }
 }
@@ -160,7 +193,7 @@ fn joined(now: Value, was: Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::web_storage::{everything, refuse_writes_at};
+    use crate::utils::web_storage::{everything, lose_writes_at, refuse_writes_at};
     use serde_json::json;
 
     const LOWER: &str = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
@@ -170,6 +203,7 @@ mod tests {
             area.remove(&key);
         }
         refuse_writes_at(None);
+        lose_writes_at(None);
     }
 
     fn capitals() -> String {
@@ -230,6 +264,40 @@ mod tests {
         assert_eq!(now.as_deref(), Some("words"));
     }
 
+    #[test]
+    fn an_entry_goes_only_when_its_copy_can_be_read_back() {
+        empty();
+        let old = format!("draft:v2:{}:s", capitals());
+        Area::Local.set(&old, "words");
+        lose_writes_at(Some(
+            "draft:v2:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789:s",
+        ));
+        settle();
+        assert_eq!(Area::Local.get(&old).as_deref(), Some("words"));
+    }
+
+    #[test]
+    fn what_this_window_keeps_is_found_too() {
+        empty();
+        let (new, old) = (
+            format!("draft:v2:{LOWER}:s"),
+            format!("draft:v2:{}:s", capitals()),
+        );
+        Area::Session.set(&old, "words");
+        settle();
+        assert_eq!(Area::Session.get(&new).as_deref(), Some("words"));
+        assert_eq!(everything().len(), 1);
+    }
+
+    #[test]
+    fn an_entry_that_cannot_be_read_stays_and_so_does_the_other() {
+        let list = json!({"items": [{"id": "1"}]}).to_string();
+        for broken in ["{\"items\": [", ""] {
+            assert_eq!(settled(&list, broken), (list.clone(), true));
+            assert_eq!(settled(broken, &list), (broken.to_string(), true));
+        }
+    }
+
     /// What `now` under the lower-case name and `was` under the other become,
     /// and whether the old entry stays.
     fn settled(now: &str, was: &str) -> (String, bool) {
@@ -278,11 +346,36 @@ mod tests {
                 json!({"muted_users": ["y", "x"], "muted_channels": ["c"]}),
                 json!({"muted_users": ["y", "x"], "muted_channels": ["c"]}),
             ),
+            // An alert that was read under either name has been read.
+            (
+                json!({"items": [{"id": "1", "timestamp": 5, "read": false}]}),
+                json!({"items": [{"id": "1", "timestamp": 5, "read": true}]}),
+                json!({"items": [{"id": "1", "timestamp": 5, "read": true}]}),
+            ),
+            // The later time of a pair, and a post that was read.
+            (
+                json!([["a", 1], ["b", 2]]),
+                json!([["b", 9]]),
+                json!([["a", 1], ["b", 9]]),
+            ),
+            (
+                json!({"posts": {"p": [6, false]}}),
+                json!({"posts": {"p": [7, true]}}),
+                json!({"posts": {"p": [7, true]}}),
+            ),
+            // "Everything up to here is read" is one time.
+            (json!(5), json!(8), json!(8)),
+            (json!(8), json!(5), json!(8)),
             // A record in a map is taken whole.
             (
                 json!({"positions": {"c": {"last_event_id": "new", "timestamp": 5}}}),
-                json!({"positions": {"c": {"last_event_id": "old", "timestamp": 6}, "d": {"last_event_id": "d", "timestamp": 1}}}),
+                json!({"positions": {"c": {"last_event_id": "old", "timestamp": 4}, "d": {"last_event_id": "d", "timestamp": 1}}}),
                 json!({"positions": {"c": {"last_event_id": "new", "timestamp": 5}, "d": {"last_event_id": "d", "timestamp": 1}}}),
+            ),
+            (
+                json!({"positions": {"c": {"last_event_id": "first", "timestamp": 1000}}}),
+                json!({"positions": {"c": {"last_event_id": "last", "timestamp": 2000}}}),
+                json!({"positions": {"c": {"last_event_id": "last", "timestamp": 2000}}}),
             ),
             // A list stored as a text.
             (

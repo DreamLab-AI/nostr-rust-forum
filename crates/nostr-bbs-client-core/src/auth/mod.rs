@@ -993,7 +993,7 @@ impl AuthStore {
         } else {
             LogoutOutcome::Done
         };
-        let mut dest = dest.to_string();
+        let dest = dest.to_string();
         host::spawn_local(async move {
             if let Some(job) = job {
                 crate::stores::thread_subs::within(
@@ -1005,9 +1005,7 @@ impl AuthStore {
             // The installed-app key must be gone before the page goes (the
             // BBS one-shot boot would adopt it); bounded, then load anyway: the
             // next page finishes what is noted, or is told and tries again.
-            if !app_key_settled(unbaked).await {
-                dest = crate::utils::bake::told_at(&dest);
-            }
+            let dest = where_to(dest, unbaked).await;
             // Always a full load: in-app navigation during the wait must not
             // carry this account's memory into the next session.
             full_load(&dest);
@@ -1229,6 +1227,16 @@ async fn app_key_settled(unbaked: Rc<crate::relay::OneShot<bool>>) -> bool {
     };
     let went = host::within(limit as i32, unbaked.wait()).await;
     went == Some(true) || crate::utils::bake::is_noted()
+}
+
+/// Where a log-out to `dest` goes once [`app_key_settled`] has answered: the
+/// page is told when the key is still there.
+async fn where_to(dest: String, unbaked: Rc<crate::relay::OneShot<bool>>) -> String {
+    if app_key_settled(unbaked).await {
+        dest
+    } else {
+        crate::utils::bake::told_at(&dest)
+    }
 }
 
 /// Whether two hex public keys are the same account's.

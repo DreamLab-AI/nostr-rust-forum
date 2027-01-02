@@ -175,6 +175,14 @@ pub fn plain_outcome(
     }
 }
 
+/// What a member is told when a request to the coach got `answer`: the reason in
+/// plain words when it was refused. Silence is not a refusal: the coach may
+/// still reply.
+pub fn coach_refusal(answer: &Attempt) -> Option<String> {
+    let refused = !answer.accepted && answer.reason != TIMEOUT;
+    refused.then(|| plain_reason(&answer.reason))
+}
+
 /// A relay's reason in plain words: without the word for machines that NIP-01
 /// puts before it.
 pub fn plain_reason(reason: &str) -> String {
@@ -319,6 +327,15 @@ mod tests {
                 .collect(),
         );
         resolve("wss://ours.example.com", &test_pubkey(BOB), &[ev])
+    }
+
+    #[test]
+    fn a_coach_s_silence_is_not_a_refusal() {
+        let said = |a: Attempt| coach_refusal(&a);
+        assert_eq!(said(Attempt::failed("ws://r", TIMEOUT)), None);
+        assert_eq!(said(Attempt::ok("ws://r")), None);
+        let why = said(Attempt::failed("ws://r", "rate-limited: slow down"));
+        assert_eq!(why.as_deref(), Some("slow down"));
     }
 
     #[test]

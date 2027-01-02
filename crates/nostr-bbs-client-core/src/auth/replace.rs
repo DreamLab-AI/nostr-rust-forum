@@ -1297,7 +1297,7 @@ mod tests {
     }
 
     /// The browser stores no note, and its storage opens after `ms`.
-    fn log_out_without_a_note(ms: i32) -> Rc<RefCell<Option<bool>>> {
+    fn log_out_without_a_note(ms: i32) -> Rc<RefCell<Option<String>>> {
         empty_device();
         let auth = member_2_in("passkey");
         install_app(Some(2), Some(2));
@@ -1305,7 +1305,7 @@ mod tests {
         bake::for_tests::opens_after(ms);
         let unbaked = auth.clear_session(None);
         assert!(!bake::is_noted());
-        start(crate::auth::app_key_settled(unbaked))
+        start(crate::auth::where_to("/login".into(), unbaked))
     }
 
     #[test]
@@ -1316,7 +1316,11 @@ mod tests {
                 pass(waits - 1);
                 assert_eq!(*out.borrow(), None, "still waiting");
                 pass(2);
-                assert_eq!(*out.borrow(), Some(settled));
+                let told = match settled {
+                    true => "/login",
+                    false => "/login?app-key-still-there",
+                };
+                assert_eq!(out.borrow().as_deref(), Some(told));
                 assert_eq!(app_secret().is_none(), settled);
                 refuse_writes_at(None);
             }

@@ -149,6 +149,9 @@ pub fn env_override_json(key: &str) -> Option<String> {
 }
 
 pub fn window_env(key: &str) -> Option<String> {
+    if cfg!(not(target_arch = "wasm32")) {
+        return None;
+    }
     let window = web_sys::window()?;
     let env = js_sys::Reflect::get(&window, &"__ENV__".into()).ok()?;
     if env.is_undefined() || env.is_null() {

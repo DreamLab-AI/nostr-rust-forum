@@ -425,7 +425,31 @@ async fn a_page_finds_what_is_kept_under_a_key_in_capitals() {
         "",
     )
     .await;
+    // What the page reads and writes, in order.
+    js(
+        "window.seen = [];
+         for (const name of ['getItem', 'setItem']) {
+             const own = window['own_' + name] = Storage.prototype[name];
+             Storage.prototype[name] = function (key, ...rest) {
+                 window.seen.push(name + ' ' + key);
+                 return own.call(this, key, ...rest);
+             };
+         }",
+        "",
+        "",
+    )
+    .await;
     provide_auth();
+    let order = js(
+        "for (const name of ['getItem', 'setItem']) Storage.prototype[name] = window['own_' + name];
+         const first = (what) => window.seen.indexOf(what);
+         const [moved, read] = [first('setItem nostrbbs:mutes:v2:' + a), first('getItem nostr_bbs_keys')];
+         return String(moved >= 0 && read > moved);",
+        &new,
+        "",
+    )
+    .await;
+    assert_eq!(order, "true", "the session is restored after this");
     let kept = js(
         "return [b, a].map((k) => String(localStorage.getItem('nostrbbs:mutes:v2:' + k))).join(' ');",
         &old,

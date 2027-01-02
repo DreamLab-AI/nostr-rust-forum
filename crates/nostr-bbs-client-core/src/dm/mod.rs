@@ -654,9 +654,7 @@ impl DMStore {
                 match gift_wrap_with_signer(signer.as_ref(), &recipient, &content_owned).await {
                     Ok(to_recipient) => {
                         let answer = publish_ours(&relay, &to_recipient).await;
-                        // Silence is not a refusal: the coach may still reply.
-                        if !answer.accepted && answer.reason != delivery::TIMEOUT {
-                            let why = delivery::plain_reason(&answer.reason);
+                        if let Some(why) = delivery::coach_refusal(&answer) {
                             state.update(|s| {
                                 s.seen_ids.remove(&local_id);
                                 s.messages.retain(|m| m.id != local_id);
@@ -2840,6 +2838,46 @@ mod tests {
             !is_coach_exchange_with("plain text", COACH, Some(COACH)),
             "the coach's ordinary mail is mail"
         );
+    }
+}
+
+#[cfg(test)]
+mod answer_tests {
+    use super::*;
+    use crate::utils::host::virtual_time;
+
+    fn copy(id: &str) -> NostrEvent {
+        NostrEvent {
+            id: id.repeat(64),
+            pubkey: "a".repeat(64),
+            created_at: 1,
+            kind: KIND_GIFT_WRAP,
+            tags: vec![],
+            content: String::new(),
+            sig: String::new(),
+        }
+    }
+
+    #[test]
+    fn an_answer_that_comes_after_the_wait_still_counts() {
+        Owner::new().with(|| {
+            virtual_time::install();
+            let relay = RelayConnection::for_tests();
+            let state = RwSignal::new(DMStateInner::default());
+            let (theirs, ours) = (copy("1"), copy("2"));
+            publish_plain(state, &relay, &theirs, &ours);
+            let said = || state.with_untracked(|s| s.deliveries.get(&ours.id).map(|d| d.outcome));
+            let answer = |event: &NostrEvent| {
+                relay.test_feed(&serde_json::json!(["OK", event.id, true, ""]));
+            };
+            assert_eq!(said(), None);
+            virtual_time::advance(OWN_ACK_TIMEOUT_MS as u64 + 1);
+            assert_eq!(said(), Some(Delivery::Unanswered));
+            answer(&theirs);
+            assert_eq!(said(), Some(Delivery::Partial));
+            answer(&ours);
+            assert_eq!(said(), Some(Delivery::Sent));
+        });
     }
 }
 
