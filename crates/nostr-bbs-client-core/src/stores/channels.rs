@@ -231,9 +231,6 @@ pub struct ChannelStore {
     /// The most messages one channel's history window holds
     /// ([`HISTORY_WINDOW`], or `window.__ENV__.HISTORY_WINDOW`).
     window_max: usize,
-    /// The most replies one thread's list holds ([`THREAD_WINDOW`], or
-    /// `window.__ENV__.THREAD_WINDOW`).
-    thread_window_max: usize,
     /// The zone-key store, set when it is provided
     /// (`provide_zone_key_store`). Relay callbacks run without a reactive
     /// owner, so `use_context` there returns `None`: eviction must reach the
@@ -366,7 +363,6 @@ impl ChannelStore {
             deletion_progress: StoredValue::new(DeletionProgress::new(deletions)),
             history: RwSignal::new(HashMap::new()),
             window_max: configured_window(),
-            thread_window_max: configured_thread_window(),
             zone_keys: StoredValue::new(None),
             totals: RwSignal::new(HashMap::new()),
             roots_targets: StoredValue::new(HashMap::new()),
@@ -2062,11 +2058,7 @@ impl ChannelStore {
         if self.topic_page_is_open(cid) {
             return;
         }
-        let max = if cid.starts_with("topic:") {
-            self.thread_window_max
-        } else {
-            self.window_max
-        };
+        let max = self.window_max;
         if self
             .channel_messages
             .with_untracked(|m| m.get(cid).is_none_or(|l| l.len() <= max))
@@ -2980,12 +2972,6 @@ pub const PAGE_TIMEOUT_MS: u32 = 20_000;
 /// channel's history around 40 MB however long it is.
 pub const HISTORY_WINDOW: usize = 3_000;
 
-/// Default window of a single thread's reply list (`topic:<root>` lists).
-/// A reply card renders ~45 DOM nodes (about twice a topic row) and its
-/// controls, so a thread holds fewer rows: at the channel's window a long
-/// thread takes most of the wasm heap.
-pub const THREAD_WINDOW: usize = 1_200;
-
 /// The smallest window accepted: ten pages, so the older and newer loaders
 /// are never both on screen evicting each other's pages.
 pub const HISTORY_WINDOW_MIN: usize = 10 * HISTORY_PAGE as usize;
@@ -2998,24 +2984,12 @@ pub fn clamp_window(n: usize) -> usize {
 /// The window size for this deployment: `window.__ENV__.HISTORY_WINDOW`
 /// (a number or numeric string) when set, else [`HISTORY_WINDOW`]; clamped.
 fn configured_window() -> usize {
-    env_window("HISTORY_WINDOW", HISTORY_WINDOW)
-}
-
-/// The thread window for this deployment: `window.__ENV__.THREAD_WINDOW`
-/// when set, else [`THREAD_WINDOW`]; clamped.
-fn configured_thread_window() -> usize {
-    env_window("THREAD_WINDOW", THREAD_WINDOW)
-}
-
-/// `window.__ENV__[name]` (a number or numeric string) when set, else
-/// `default`; clamped to [`HISTORY_WINDOW_MIN`].
-fn env_window(name: &str, default: usize) -> usize {
     #[cfg(target_arch = "wasm32")]
     {
         let configured = web_sys::window()
             .and_then(|w| js_sys::Reflect::get(&w, &"__ENV__".into()).ok())
             .filter(|env| env.is_object())
-            .and_then(|env| js_sys::Reflect::get(&env, &name.into()).ok())
+            .and_then(|env| js_sys::Reflect::get(&env, &"HISTORY_WINDOW".into()).ok())
             .and_then(|v| {
                 v.as_f64()
                     .map(|f| f as usize)
@@ -3025,9 +2999,7 @@ fn env_window(name: &str, default: usize) -> usize {
             return clamp_window(n);
         }
     }
-    #[cfg(not(target_arch = "wasm32"))]
-    let _ = name;
-    clamp_window(default)
+    clamp_window(HISTORY_WINDOW)
 }
 
 /// What a history page request hands back once answered: the ingested
@@ -4197,8 +4169,56 @@ mod tests {
     fn the_window_size_is_clamped() {
         assert_eq!(clamp_window(10), HISTORY_WINDOW_MIN);
         assert_eq!(clamp_window(5_000), 5_000);
-        const { assert!(THREAD_WINDOW >= HISTORY_WINDOW_MIN && THREAD_WINDOW < HISTORY_WINDOW) };
         const { assert!(HISTORY_WINDOW >= HISTORY_WINDOW_MIN) };
+    }
+
+    /// History is paged, and so windowed, for a section's messages only. A
+    /// topic is read as numbered pages (ADR-2039), never through these calls.
+    #[test]
+    fn only_a_section_s_history_is_paged() {
+        let calls = |src: &str, call: &str| -> Vec<String> {
+            let code: String = src
+                .lines()
+                .filter(|l| !l.trim_start().starts_with("//"))
+                .flat_map(str::split_whitespace)
+                .collect();
+            code.split(call)
+                .skip(1)
+                .map(|rest| rest.split(',').nth(1).unwrap_or("").to_string())
+                .collect()
+        };
+        let paged = |src: &str| {
+            [calls(src, ".load_older("), calls(src, ".load_newer(")]
+                .concat()
+                .into_iter()
+                .collect::<Vec<_>>()
+        };
+        for (src, n) in [
+            (
+                include_str!("../../../nostr-bbs-forum-client/src/pages/channel.rs"),
+                2,
+            ),
+            (
+                include_str!("../../../nostr-bbs-forum-client/src/pages/thread.rs"),
+                1,
+            ),
+            (
+                include_str!("../../../nostr-bbs-forum-client/src/components/history_loader.rs"),
+                2,
+            ),
+        ] {
+            assert_eq!(paged(src), vec!["&cid"; n]);
+        }
+        // The BBS goes through one helper, called from the section's list.
+        let bbs = include_str!("../../../nostr-bbs-bbs-client/src/views/thread.rs");
+        assert_eq!(paged(bbs), ["key", "key"]);
+        let helper = calls(bbs, "page_keeping_place(");
+        assert_eq!(helper, ["relay:&RelayConnection", "&relay"]);
+        assert_eq!(
+            bbs.matches("page_keeping_place(channels, &relay, &cid,")
+                .count(),
+            1
+        );
     }
 
     #[test]

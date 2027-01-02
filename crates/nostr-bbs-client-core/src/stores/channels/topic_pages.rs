@@ -2451,12 +2451,22 @@ mod tests {
             assert_eq!(r.list(), ids, "page 2 and nothing of page 1");
             assert_eq!(r.card_ids(), ids);
 
-            // The old thread window never evicts an open page.
+            // The window of a section's history evicts nothing of an open
+            // page, and keeps the section's own list to its size.
             let mut small = r.store;
-            small.thread_window_max = 2;
-            small.enforce_window(&topic_key(ROOT), EvictSide::Oldest);
-            small.enforce_window(&topic_key(ROOT), EvictSide::Newest);
+            small.window_max = 2;
+            small
+                .channel_messages
+                .update(|m| drop(m.insert(CHAN.into(), events_of(&page2))));
+            for side in [EvictSide::Oldest, EvictSide::Newest] {
+                small.enforce_window(&topic_key(ROOT), side);
+            }
             assert_eq!(r.list(), ids, "all six kept");
+            small.enforce_window(CHAN, EvictSide::Oldest);
+            let held = small
+                .channel_messages
+                .with_untracked(|m| m[CHAN].iter().map(|e| e.id.clone()).collect::<Vec<_>>());
+            assert_eq!(held, ids[4..], "the newest two");
         });
     }
 

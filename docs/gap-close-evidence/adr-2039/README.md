@@ -40,9 +40,8 @@ From #150 and #151: see ADR-2039, "Verification", for what was not tested.
 
 ## Outstanding
 
-As of 2026-11-29 (`THREAD_WINDOW` re-read on 2026-12-23: still present).
+As of 2026-11-29. `THREAD_WINDOW` was removed on 2027-01-02, which meets PRD TP-20.
 
-- **`THREAD_WINDOW`** (`stores/channels.rs:2914`, `configured_thread_window`, `thread_window_max`, used by `enforce_window`): still present after #153. PRD TP-20 is met except for it, and ADR-2039's `implementation_status` stays `partial` until it is removed or shown to be needed.
 - **Not run anywhere:** the reactive open, settle and scroll wiring of both thread views (compiled and linted for wasm,
   no automated test); real `setTimeout`, the NIP-11 fetch with no cached document, localStorage persistence and
   cross-tab marks, and the account switch in `provide_topic_read` (#148); the relay on a deployed Durable Object or
