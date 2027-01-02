@@ -88,7 +88,7 @@ struct DMStateInner {
     tombstones: HashSet<(String, String)>,
     /// File-message attachments by message id.
     attachments: HashMap<String, Attachment>,
-    /// Outcome of each message we sent, by message id (extended path only).
+    /// Outcome of each message we sent, by message id.
     deliveries: HashMap<String, DeliveryReport>,
     /// A question waiting for the member: may we connect to a stranger's relays?
     consent: Option<consent::ConsentRequest>,
@@ -114,6 +114,13 @@ pub struct DeliveryReport {
     pub to_recipient: Vec<Attempt>,
     /// Our own copy's attempt.
     pub own_copy: Vec<Attempt>,
+}
+
+impl DeliveryReport {
+    /// What to say under the message, if anything.
+    pub fn said(&self) -> Option<String> {
+        delivery::what_to_say(self.outcome, &self.to_recipient, &self.own_copy)
+    }
 }
 
 /// Per-message extras for the DM screen, keyed by `DMMessage.id`.
@@ -645,7 +652,16 @@ impl DMStore {
             // which would otherwise see each request as a message we typed.
             if coach {
                 match gift_wrap_with_signer(signer.as_ref(), &recipient, &content_owned).await {
-                    Ok(to_recipient) => relay.publish(&to_recipient),
+                    Ok(to_recipient) => {
+                        let answer = publish_ours(&relay, &to_recipient).await;
+                        if let Some(why) = delivery::coach_refusal(&answer) {
+                            state.update(|s| {
+                                s.seen_ids.remove(&local_id);
+                                s.messages.retain(|m| m.id != local_id);
+                                s.error = Some(format!("Could not send message: {why}"));
+                            });
+                        }
+                    }
                     Err(e) => {
                         web_sys::console::error_1(
                             &format!("[DM] Coach wrap failed: {}", send_failure_text(&e)).into(),
@@ -699,14 +715,7 @@ impl DMStore {
                         .await;
                         record_delivery(state, &to_self.id, report);
                     } else {
-                        // Own copy first, so the sent message is recoverable
-                        // after a reload even if the recipient's publish fails.
-                        for copy in delivery::plain_order() {
-                            match copy {
-                                delivery::Copy::Own => relay.publish(&to_self),
-                                delivery::Copy::Recipient => relay.publish(&to_recipient),
-                            }
-                        }
+                        publish_plain(state, &relay, &to_recipient, &to_self);
                     }
                 }
                 Err(e) => {
@@ -1837,6 +1846,75 @@ fn extras_of(s: &DMStateInner) -> DMExtras {
     }
 }
 
+/// The answers to the two copies of one plain send.
+#[derive(Default)]
+struct PlainAnswers {
+    own: Option<Attempt>,
+    recipient: Option<Attempt>,
+    over: bool,
+}
+
+/// Publish both copies to our relay, the sender's own first, so that the message
+/// can be read after a reload even if the recipient's is refused. What came of it
+/// is put on the message as the answers come in, and once after
+/// [`OWN_ACK_TIMEOUT_MS`]; an answer that is later still counts.
+fn publish_plain(
+    state: RwSignal<DMStateInner>,
+    relay: &RelayConnection,
+    to_recipient: &NostrEvent,
+    to_self: &NostrEvent,
+) {
+    let url = crate::utils::relay_url::relay_url();
+    let answers: Rc<std::cell::RefCell<PlainAnswers>> = Rc::default();
+    let id = to_self.id.clone();
+    let heard = {
+        let answers = answers.clone();
+        Rc::new(move |change: &dyn Fn(&mut PlainAnswers)| {
+            let mut answers = answers.borrow_mut();
+            change(&mut answers);
+            let (own, recipient) = (answers.own.as_ref(), answers.recipient.as_ref());
+            let Some(outcome) = delivery::plain_outcome(own, recipient, answers.over) else {
+                return;
+            };
+            let or_silence = |a: Option<&Attempt>| {
+                vec![a
+                    .cloned()
+                    .unwrap_or_else(|| Attempt::failed(&url, delivery::TIMEOUT))]
+            };
+            let report = DeliveryReport {
+                outcome,
+                to_recipient: or_silence(recipient),
+                own_copy: or_silence(own),
+            };
+            // The page may be gone by now.
+            let _ = state.try_update(|s| s.deliveries.insert(id.clone(), report));
+        })
+    };
+    for copy in delivery::plain_order() {
+        let event = delivery::wrap_for(copy, to_recipient, to_self);
+        let hear = heard.clone();
+        let answered = move |accepted: bool, reason: String| {
+            let attempt = Attempt {
+                relay: crate::utils::relay_url::relay_url(),
+                accepted,
+                reason,
+            };
+            hear(&|answers| match copy {
+                delivery::Copy::Own => answers.own = Some(attempt.clone()),
+                delivery::Copy::Recipient => answers.recipient = Some(attempt.clone()),
+            });
+        };
+        let on_ok: PublishCallback = Rc::new(answered.clone());
+        if let Err(e) = relay.publish_with_ack(event, Some(on_ok)) {
+            answered(false, e);
+        }
+    }
+    crate::utils::set_timeout_once(
+        move || heard(&|answers| answers.over = true),
+        OWN_ACK_TIMEOUT_MS,
+    );
+}
+
 fn record_delivery(state: RwSignal<DMStateInner>, msg_id: &str, report: DeliveryReport) {
     if report.outcome != Delivery::Sent {
         web_sys::console::warn_1(
@@ -1902,7 +1980,7 @@ async fn publish_ours(relay: &RelayConnection, event: &NostrEvent) -> Attempt {
     }
     let timeout = slot.clone();
     crate::utils::set_timeout_once(
-        move || timeout.fill((false, "timeout".to_string())),
+        move || timeout.fill((false, delivery::TIMEOUT.to_string())),
         OWN_ACK_TIMEOUT_MS,
     );
     let (accepted, reason) = slot.wait().await;
@@ -2760,6 +2838,46 @@ mod tests {
             !is_coach_exchange_with("plain text", COACH, Some(COACH)),
             "the coach's ordinary mail is mail"
         );
+    }
+}
+
+#[cfg(test)]
+mod answer_tests {
+    use super::*;
+    use crate::utils::host::virtual_time;
+
+    fn copy(id: &str) -> NostrEvent {
+        NostrEvent {
+            id: id.repeat(64),
+            pubkey: "a".repeat(64),
+            created_at: 1,
+            kind: KIND_GIFT_WRAP,
+            tags: vec![],
+            content: String::new(),
+            sig: String::new(),
+        }
+    }
+
+    #[test]
+    fn an_answer_that_comes_after_the_wait_still_counts() {
+        Owner::new().with(|| {
+            virtual_time::install();
+            let relay = RelayConnection::for_tests();
+            let state = RwSignal::new(DMStateInner::default());
+            let (theirs, ours) = (copy("1"), copy("2"));
+            publish_plain(state, &relay, &theirs, &ours);
+            let said = || state.with_untracked(|s| s.deliveries.get(&ours.id).map(|d| d.outcome));
+            let answer = |event: &NostrEvent| {
+                relay.test_feed(&serde_json::json!(["OK", event.id, true, ""]));
+            };
+            assert_eq!(said(), None);
+            virtual_time::advance(OWN_ACK_TIMEOUT_MS as u64 + 1);
+            assert_eq!(said(), Some(Delivery::Unanswered));
+            answer(&theirs);
+            assert_eq!(said(), Some(Delivery::Partial));
+            answer(&ours);
+            assert_eq!(said(), Some(Delivery::Sent));
+        });
     }
 }
 

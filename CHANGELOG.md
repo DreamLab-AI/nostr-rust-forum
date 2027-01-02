@@ -7,6 +7,21 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 
 ## [Unreleased]
 
+**Changes**
+
+- **A log-out on slow storage says when the installed app's key is still there**, `nostr-bbs-client-core`, both clients. The
+  next page opened in this browser removes a key that takes longer than half a second to go. When the browser refuses to note
+  that for the next page, the log-out waits up to ten seconds. If the key is still there then, the page that opens tries again
+  and says so.
+- **What is stored under a public key in capitals is found under the lower-case one**, `nostr-bbs-client-core`, both clients:
+  lists, alerts, read marks and drafts. Where both exist, lists are joined, and of an item in both the newer is kept. An alert
+  read under either name has been read. Of two texts, such as drafts, the lower-case one is used and the other stays. An old
+  entry goes only once its copy is stored.
+- **A private message says under it when it was not delivered, and why**, `nostr-bbs-client-core`, both clients. The reason is
+  the relay's, in plain words. A message that the relay has not answered yet is said to be that, not to have failed, and an
+  answer that comes later still counts. The line lasts until the page is loaded again; after that the message looks like any
+  other sent message. The practice table's coach tells the member too when a request is refused.
+
 ## [1.0.0-beta.31] — 2026-12-31
 
 **Changes**

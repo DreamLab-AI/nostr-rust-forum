@@ -385,10 +385,13 @@ fn every_way_to_sign_out_settles_the_stored_keys_first() {
         assert!(!page.contains(".logout()") && !page.contains(".logout_to("));
     }
     let dialog = code(include_str!("components/sign_out_dialog.rs"));
+    // After the click, whose other listeners go with the dialog.
+    assert_eq!(dialog.matches("sign_out.choose(").count(), 1);
+    assert!(dialog.contains("set_timeout_once(move || sign_out.choose(choice), 0);"));
     assert!(dialog.contains("on_close=stay"), "closing it is staying");
-    assert!(dialog.contains("let stay = Callback::new(move |()| sign_out.choose(Choice::Stay));"));
+    assert!(dialog.contains("let stay = Callback::new(move |()| choose(Choice::Stay));"));
     assert!(dialog.contains("show_what_stayed();"));
-    assert!(dialog.contains("on:click=move |_| sign_out.choose(choice)"));
+    assert!(dialog.contains("on:click=move |_| choose(choice)"));
 }
 
 #[test]
@@ -715,4 +718,13 @@ fn a_timer_never_reads_a_signal_that_may_be_gone() {
         }
     }
     assert!(timers > 20, "{timers} timers found");
+}
+
+/// Under a sent message the member reads what became of it.
+#[test]
+fn a_message_says_when_it_was_not_delivered() {
+    let page = include_str!("pages/dm_chat.rs");
+    for shown in [".and_then(|d| d.said())", "said=said", "{said}</p>"] {
+        assert!(page.contains(shown), "{shown}");
+    }
 }

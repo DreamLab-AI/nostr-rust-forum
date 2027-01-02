@@ -234,6 +234,96 @@ pub(crate) async fn finish_forgetting() {
     }
 }
 
+/// In the address of the page after a sign-out that could neither remove the
+/// app's key in time nor note that for the next page: the address is then the
+/// one thing the two pages share.
+const STILL_THERE: &str = "app-key-still-there";
+
+/// `dest`, telling its page that the app's key is still there.
+pub(crate) fn told_at(dest: &str) -> String {
+    let and = if dest.contains('?') { '&' } else { '?' };
+    format!("{dest}{and}{STILL_THERE}")
+}
+
+/// `query` without the word of [`told_at`]; `None` when it is not there.
+fn without_word(query: &str) -> Option<String> {
+    let parts: Vec<&str> = query.trim_start_matches('?').split('&').collect();
+    let kept: Vec<&str> = parts
+        .iter()
+        .copied()
+        .filter(|p| p.split('=').next() != Some(STILL_THERE))
+        .collect();
+    (kept.len() < parts.len()).then(|| kept.join("&"))
+}
+
+/// Remove a key record that no valid boot profile names: a sign-out removes the
+/// profile at once, so what it left is such a record, and no app opens with one.
+/// Any other record stays, so an address made up by somebody removes no key that
+/// is of use.
+async fn forget_unnamed_record() -> Result<(), BakeError> {
+    let records = Records::open().await?;
+    let there = records.look().await?;
+    match there.record {
+        Some(record) if there.profile.is_none() => records.delete(&record).await,
+        _ => Ok(()),
+    }
+}
+
+/// Try again to remove the key that the last page could not, when `query` says
+/// so. `tell` hears that it is still there after [`UNBAKE_WAIT_MS`], and when it
+/// has gone after all. `true`: it is gone, and the address need not say more.
+///
+/// [`UNBAKE_WAIT_MS`]: crate::auth::UNBAKE_WAIT_MS
+pub(crate) async fn try_again(query: &str, tell: impl Fn(bool)) -> bool {
+    if without_word(query).is_none() {
+        return false;
+    }
+    let gone = crate::relay::OneShot::new();
+    let done = gone.clone();
+    crate::utils::host::spawn_local(async move {
+        let went = forget_unnamed_record().await;
+        if let Err(e) = &went {
+            crate::utils::host::warn(&format!("[pwa] the app's key is still there: {e}"));
+        }
+        done.fill(went.is_ok());
+    });
+    let soon = crate::utils::host::within(crate::auth::UNBAKE_WAIT_MS as i32, gone.wait()).await;
+    if soon == Some(true) {
+        return true;
+    }
+    tell(true);
+    let went = soon.is_none() && gone.wait().await;
+    if went {
+        tell(false);
+    }
+    went
+}
+
+/// [`try_again`] for this page.
+pub(crate) async fn try_again_here() {
+    let Some(window) = web_sys::window() else {
+        return;
+    };
+    let query = window.location().search().unwrap_or_default();
+    if !try_again(&query, crate::zone_crypto::sign_out::app_key_stays).await {
+        return;
+    }
+    // The page's own address by now, without the word.
+    let at = window.location();
+    let (Ok(path), Ok(search), Ok(hash)) = (at.pathname(), at.search(), at.hash()) else {
+        return;
+    };
+    let Some(kept) = without_word(&search) else {
+        return;
+    };
+    let mark = if kept.is_empty() { "" } else { "?" };
+    if let Ok(history) = window.history() {
+        let state = history.state().unwrap_or(wasm_bindgen::JsValue::NULL);
+        let _ =
+            history.replace_state_with_url(&state, "", Some(&format!("{path}{mark}{kept}{hash}")));
+    }
+}
+
 /// Delete the key record after [`start_forgetting`].
 ///
 /// Another window can store somebody else's key at any moment, so the record is

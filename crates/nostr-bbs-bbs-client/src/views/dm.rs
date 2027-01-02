@@ -268,6 +268,7 @@ pub fn DmChatView(pubkey: String) -> impl IntoView {
                         {list.into_iter().map(|m| {
                             let id = m.id.clone();
                             let deliv = extras.deliveries.get(&id).map(|d| d.outcome);
+                            let said = extras.deliveries.get(&id).and_then(|d| d.said());
                             let reacts = extras.reactions.get(&id).cloned().unwrap_or_default();
                             let is_sent = m.is_sent;
                             let id_react = id.clone();
@@ -280,6 +281,9 @@ pub fn DmChatView(pubkey: String) -> impl IntoView {
                             view! {
                                 <div class="bbs-dm-bubble" class:mine=is_sent>
                                     <MarkdownBody content=m.content />
+                                    {said.map(|said| view! {
+                                        <div role="status" style="color:var(--danger);font-size:0.78rem">{said}</div>
+                                    })}
                                     <div class="tui-row-between" style="margin-top:0.3rem;font-size:0.74rem">
                                         <span class="tui-muted">
                                             {format_relative_time(m.timestamp)}
@@ -287,6 +291,7 @@ pub fn DmChatView(pubkey: String) -> impl IntoView {
                                                 Delivery::Sent => " · ✓",
                                                 Delivery::Partial => " · ◐ partial",
                                                 Delivery::Failed => " · ✗ failed",
+                                                Delivery::Unanswered => " · … no answer",
                                             }).unwrap_or("")}
                                         </span>
                                         <div class="tui-row">

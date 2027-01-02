@@ -17,7 +17,7 @@ use crate::components::copy_key::KeyName;
 use crate::components::image_upload::ImageUpload;
 use crate::components::info_term::InfoTerm;
 use crate::components::message_input::{pasted_file, Incoming};
-use crate::dm::{provide_dm_store, use_dm_store, DMMessage};
+use crate::dm::{provide_dm_store, use_dm_store, DMExtras, DMMessage};
 use crate::relay::{ConnectionState, RelayConnection};
 use crate::utils::{arrow_left_svg, format_relative_time, pubkey_color, set_timeout_once};
 
@@ -200,6 +200,7 @@ pub fn DmChatPage() -> impl IntoView {
     };
 
     let is_loading = dm_store.is_loading();
+    let extras = dm_store.extras();
     let held = crate::dm::opening::use_held_count();
     let my_pubkey = auth.pubkey();
 
@@ -345,7 +346,7 @@ pub fn DmChatPage() -> impl IntoView {
                                 let my_pk = my_pubkey.get().unwrap_or_default();
                                 view! {
                                     <div class="space-y-1">
-                                        <MessageListWithDateSeparators msgs=msgs my_pk=my_pk />
+                                        <MessageListWithDateSeparators msgs=msgs my_pk=my_pk extras=extras.get() />
                                     </div>
                                 }.into_any()
                             }
@@ -422,7 +423,11 @@ pub fn DmChatPage() -> impl IntoView {
 
 /// Render messages with date separators between days.
 #[component]
-fn MessageListWithDateSeparators(msgs: Vec<DMMessage>, my_pk: String) -> impl IntoView {
+fn MessageListWithDateSeparators(
+    msgs: Vec<DMMessage>,
+    my_pk: String,
+    extras: DMExtras,
+) -> impl IntoView {
     let mut fragments: Vec<leptos::tachys::view::any_view::AnyView> = Vec::new();
     let mut prev_timestamp: u64 = 0;
 
@@ -444,9 +449,10 @@ fn MessageListWithDateSeparators(msgs: Vec<DMMessage>, my_pk: String) -> impl In
         prev_timestamp = msg.timestamp;
 
         let is_mine = msg.sender_pubkey == my_pk;
+        let said = extras.deliveries.get(&msg.id).and_then(|d| d.said());
         fragments.push(
             view! {
-                <DmBubble message=msg is_mine=is_mine/>
+                <DmBubble message=msg is_mine=is_mine said=said/>
             }
             .into_any(),
         );
@@ -457,7 +463,7 @@ fn MessageListWithDateSeparators(msgs: Vec<DMMessage>, my_pk: String) -> impl In
 
 /// A single DM message bubble with alignment based on sender.
 #[component]
-fn DmBubble(message: DMMessage, is_mine: bool) -> impl IntoView {
+fn DmBubble(message: DMMessage, is_mine: bool, said: Option<String>) -> impl IntoView {
     let time_display = format_relative_time(message.timestamp);
     let content = crate::utils::sealed_attachment::name_sealed_links(&message.content);
 
@@ -488,6 +494,9 @@ fn DmBubble(message: DMMessage, is_mine: bool) -> impl IntoView {
                 }>
                     <span class="text-xs text-gray-500">{time_display}</span>
                 </div>
+                {said.map(|said| view! {
+                    <p class="text-xs text-red-300 mt-1" role="status">{said}</p>
+                })}
             </div>
         </div>
     }

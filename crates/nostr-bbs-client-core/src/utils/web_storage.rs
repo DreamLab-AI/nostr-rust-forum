@@ -39,6 +39,16 @@ impl Area {
             .is_some_and(|storage| storage.set_item(key, value).is_ok())
     }
 
+    /// Every key there is.
+    pub fn keys(self) -> Vec<String> {
+        let Some(storage) = self.storage() else {
+            return Vec::new();
+        };
+        (0..storage.length().unwrap_or(0))
+            .filter_map(|i| storage.key(i).ok().flatten())
+            .collect()
+    }
+
     /// Remove `key`.
     pub fn remove(self, key: &str) {
         if let Some(storage) = self.storage() {
@@ -52,12 +62,19 @@ thread_local! {
     static AREAS: std::cell::RefCell<std::collections::HashMap<(Area, String), String>> =
         std::cell::RefCell::default();
     static REFUSED: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+    static LOST: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
 }
 
 /// Refuse every write at `key`, as a full storage does; `None`: none.
 #[cfg(test)]
 pub(crate) fn refuse_writes_at(key: Option<&'static str>) {
     REFUSED.with(|r| r.set(key));
+}
+
+/// Say that a write at `key` was kept, and keep nothing; `None`: none.
+#[cfg(test)]
+pub(crate) fn lose_writes_at(key: Option<&'static str>) {
+    LOST.with(|l| l.set(key));
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -72,11 +89,23 @@ impl Area {
         if REFUSED.with(std::cell::Cell::get) == Some(key) {
             return false;
         }
+        if LOST.with(std::cell::Cell::get) == Some(key) {
+            return true;
+        }
         AREAS.with(|a| {
             a.borrow_mut()
                 .insert((self, key.to_string()), value.to_string())
         });
         true
+    }
+
+    /// Every key there is.
+    pub fn keys(self) -> Vec<String> {
+        AREAS.with(|a| {
+            let areas = a.borrow();
+            let here = areas.keys().filter(|(area, _)| *area == self);
+            here.map(|(_, key)| key.clone()).collect()
+        })
     }
 
     /// Remove `key`.

@@ -1004,17 +1004,8 @@ impl AuthStore {
             }
             // The installed-app key must be gone before the page goes (the
             // BBS one-shot boot would adopt it); bounded, then load anyway: the
-            // next page finishes what is noted.
-            let limit = if crate::utils::bake::is_noted() {
-                UNBAKE_WAIT_MS
-            } else {
-                UNNOTED_WAIT_MS
-            };
-            crate::stores::thread_subs::within(
-                Box::pin(async move { unbaked.wait().await }),
-                limit,
-            )
-            .await;
+            // next page finishes what is noted, or is told and tries again.
+            let dest = where_to(dest, unbaked).await;
             // Always a full load: in-app navigation during the wait must not
             // carry this account's memory into the next session.
             full_load(&dest);
@@ -1102,7 +1093,7 @@ impl AuthStore {
     /// Otherwise a session that another window has since stored for somebody
     /// else stays. A log-out removes this account's own key and nobody else's.
     /// Returns a slot filled once the installed-app key's async delete ends.
-    fn clear_session(&self, switch: Option<Agreed>) -> Rc<crate::relay::OneShot<()>> {
+    fn clear_session(&self, switch: Option<Agreed>) -> Rc<crate::relay::OneShot<bool>> {
         let me = self.state.get_untracked().pubkey;
         let stored = persisted_session_pubkey();
         let others = switch.is_none()
@@ -1123,7 +1114,7 @@ impl AuthStore {
         if others {
             session::remove_keys(&Ending::SignOut(me));
             let done = crate::relay::OneShot::new();
-            done.fill(());
+            done.fill(true);
             return done;
         }
         forget_session(match switch {
@@ -1203,7 +1194,8 @@ fn forget_lists(account: &str) {
 /// session and the stored keys that go with `ending`. The keys go before the
 /// session does: a browser that dies in between keeps no key of the account.
 /// Returns a slot filled once the installed-app key's async delete ends.
-fn forget_session(ending: Ending) -> Rc<crate::relay::OneShot<()>> {
+/// It says whether that went well.
+fn forget_session(ending: Ending) -> Rc<crate::relay::OneShot<bool>> {
     // ADR-2023: this device must stop waking for the account that signs out.
     crate::utils::push::teardown_on_logout();
     session::remove_keys(&ending);
@@ -1212,15 +1204,39 @@ fn forget_session(ending: Ending) -> Rc<crate::relay::OneShot<()>> {
     // phone would open someone else's account).
     let leaving = crate::utils::bake::start_forgetting(&ending);
     session::remove_session();
-    let done: Rc<crate::relay::OneShot<()>> = crate::relay::OneShot::new();
+    let done = crate::relay::OneShot::new();
     let fill = done.clone();
     host::spawn_local(async move {
-        if let Err(e) = crate::utils::bake::forget_record(leaving).await {
+        let went = crate::utils::bake::forget_record(leaving).await;
+        if let Err(e) = &went {
             host::warn(&format!("[logout] unbake failed: {e}"));
         }
-        fill.fill(());
+        fill.fill(went.is_ok());
     });
     done
+}
+
+/// Wait for the slot of [`forget_session`], and say whether the installed app's
+/// key is taken care of: gone, or noted for the next page. Without the note it
+/// is waited for longer.
+async fn app_key_settled(unbaked: Rc<crate::relay::OneShot<bool>>) -> bool {
+    let limit = if crate::utils::bake::is_noted() {
+        UNBAKE_WAIT_MS
+    } else {
+        UNNOTED_WAIT_MS
+    };
+    let went = host::within(limit as i32, unbaked.wait()).await;
+    went == Some(true) || crate::utils::bake::is_noted()
+}
+
+/// Where a log-out to `dest` goes once [`app_key_settled`] has answered: the
+/// page is told when the key is still there.
+async fn where_to(dest: String, unbaked: Rc<crate::relay::OneShot<bool>>) -> String {
+    if app_key_settled(unbaked).await {
+        dest
+    } else {
+        crate::utils::bake::told_at(&dest)
+    }
 }
 
 /// Whether two hex public keys are the same account's.
@@ -1319,6 +1335,8 @@ fn classify_prior(known: &[String], others: Vec<Holder>, new_pubkey: &str) -> Pr
 }
 
 pub fn provide_auth() {
+    // Before anything that is kept for an account is read.
+    crate::utils::one_spelling::settle();
     let store = AuthStore::new();
     store.restore_session();
     host::spawn_local(async {
@@ -1326,6 +1344,7 @@ pub fn provide_auth() {
         // A sign-out can only tell whose installed app it is by the name.
         crate::utils::bake::name_account().await;
     });
+    host::spawn_local(crate::utils::bake::try_again_here());
     // The name and picture, where another device has changed them or this one
     // does not know them. Asks nothing of a signer.
     if let Some(account) = store.state.with_untracked(|s| s.pubkey.clone()) {

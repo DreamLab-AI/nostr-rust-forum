@@ -5,6 +5,7 @@
 use leptos::prelude::*;
 
 use super::modal::Modal;
+use crate::utils::set_timeout_once;
 use crate::zone_crypto::sign_out::{show_what_stayed, use_sign_out, Choice};
 
 /// Mounted once, for every sign-out button.
@@ -14,7 +15,10 @@ pub fn SignOutDialog() -> impl IntoView {
     show_what_stayed();
     let open = RwSignal::new(false);
     Effect::new(move |_| open.set(sign_out.dialog.with(Option::is_some)));
-    let stay = Callback::new(move |()| sign_out.choose(Choice::Stay));
+    // Once the click is over: the choice takes the dialog away, and the click is
+    // still on its way through the elements around the button.
+    let choose = move |choice| set_timeout_once(move || sign_out.choose(choice), 0);
+    let stay = Callback::new(move |()| choose(Choice::Stay));
     let title = Memo::new(move |_| sign_out.dialog.get().map(|d| d.title));
     move || {
         title.get().map(|title| {
@@ -30,7 +34,7 @@ pub fn SignOutDialog() -> impl IntoView {
                                     <button
                                         type="button"
                                         class="border border-gray-600 hover:border-gray-400 text-gray-200 hover:text-white text-sm px-4 py-2 rounded-lg transition-colors"
-                                        on:click=move |_| sign_out.choose(choice)
+                                        on:click=move |_| choose(choice)
                                     >
                                         {label}
                                     </button>

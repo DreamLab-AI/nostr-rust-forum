@@ -23,6 +23,8 @@ pub enum Delivery {
     /// No relay acknowledged the recipient's copy: the message did not reach
     /// them, however it looks on our screen.
     Failed,
+    /// Our relay has not answered yet: the message may have arrived or not.
+    Unanswered,
 }
 
 /// One relay's answer to one publish.
@@ -152,6 +154,86 @@ pub fn is_non_member_refusal(reason: &str) -> bool {
     reason.contains("not whitelisted") || reason.contains("recipient not registered")
 }
 
+/// The reason of an attempt that got no answer in time.
+pub const TIMEOUT: &str = "timeout";
+
+/// What a send over our relay alone has achieved. `None` for a copy that has no
+/// answer yet, and for the whole while that can still change, unless the wait is
+/// `over`.
+pub fn plain_outcome(
+    own: Option<&Attempt>,
+    recipient: Option<&Attempt>,
+    over: bool,
+) -> Option<Delivery> {
+    let accepted = |a: Option<&Attempt>| a.map(|a| a.accepted);
+    match (accepted(recipient), accepted(own)) {
+        (Some(false), _) => Some(Delivery::Failed),
+        (Some(true), Some(true)) => Some(Delivery::Sent),
+        (Some(true), Some(false)) => Some(Delivery::Partial),
+        (Some(true), None) => over.then_some(Delivery::Partial),
+        (None, _) => over.then_some(Delivery::Unanswered),
+    }
+}
+
+/// What a member is told when a request to the coach got `answer`: the reason in
+/// plain words when it was refused. Silence is not a refusal: the coach may
+/// still reply.
+pub fn coach_refusal(answer: &Attempt) -> Option<String> {
+    let refused = !answer.accepted && answer.reason != TIMEOUT;
+    refused.then(|| plain_reason(&answer.reason))
+}
+
+/// A relay's reason in plain words: without the word for machines that NIP-01
+/// puts before it.
+pub fn plain_reason(reason: &str) -> String {
+    let reason = reason.trim();
+    if is_non_member_refusal(reason) {
+        return "this person is not a member here".into();
+    }
+    let said = match reason.split_once(':') {
+        Some((word, rest)) if !word.is_empty() && !word.contains(char::is_whitespace) => {
+            if word == "auth-required" {
+                return "you are not signed in to the relay".into();
+            }
+            rest.trim()
+        }
+        _ => reason,
+    };
+    match said {
+        "" => "the relay gave no reason".into(),
+        TIMEOUT => "the relay did not answer".into(),
+        said => said.trim_end_matches('.').to_string(),
+    }
+}
+
+/// What to say under a sent message; `None` when there is nothing to say but
+/// that it was sent.
+pub fn what_to_say(
+    outcome: Delivery,
+    to_recipient: &[Attempt],
+    own_copy: &[Attempt],
+) -> Option<String> {
+    let why = |attempts: &[Attempt]| {
+        let refused = attempts.iter().find(|a| !a.accepted);
+        plain_reason(refused.map_or("", |a| a.reason.as_str()))
+    };
+    match outcome {
+        Delivery::Sent => None,
+        Delivery::Unanswered => Some(
+            "The relay has not answered yet, so this message may not have been delivered.".into(),
+        ),
+        Delivery::Failed if to_recipient.iter().any(|a| !a.accepted) => {
+            Some(format!("Not delivered: {}.", why(to_recipient)))
+        }
+        Delivery::Failed => Some(format!("Not delivered: {}.", why(own_copy))),
+        Delivery::Partial if own_copy.iter().any(|a| !a.accepted) => Some(format!(
+            "Delivered, but your own copy was not stored ({}), so it will not be here after you reload the page.",
+            why(own_copy)
+        )),
+        Delivery::Partial => Some("Delivered to some of this person's relays only.".into()),
+    }
+}
+
 /// The reason shown when a plan has no recipient target at all.
 pub const NO_ROUTE: &str = "no route to recipient";
 
@@ -245,6 +327,15 @@ mod tests {
                 .collect(),
         );
         resolve("wss://ours.example.com", &test_pubkey(BOB), &[ev])
+    }
+
+    #[test]
+    fn a_coach_s_silence_is_not_a_refusal() {
+        let said = |a: Attempt| coach_refusal(&a);
+        assert_eq!(said(Attempt::failed("ws://r", TIMEOUT)), None);
+        assert_eq!(said(Attempt::ok("ws://r")), None);
+        let why = said(Attempt::failed("ws://r", "rate-limited: slow down"));
+        assert_eq!(why.as_deref(), Some("slow down"));
     }
 
     #[test]
@@ -365,6 +456,77 @@ mod tests {
         );
         // Refused by the gate and nowhere else to go: still a failure.
         assert_eq!(fold(&[refusal], &[Attempt::ok("ours")]), Delivery::Failed);
+    }
+
+    #[test]
+    fn a_refused_message_says_that_it_was_not_delivered_and_why() {
+        let members_only = "restricted: only members can send private messages to members";
+        assert!(!is_non_member_refusal(members_only), "it is not a skip");
+        let (ok, no) = (Attempt::ok("ours"), Attempt::failed("ours", members_only));
+        // Whatever became of the sender's own copy, and at once.
+        for own in [None, Some(&ok), Some(&no)] {
+            for over in [false, true] {
+                assert_eq!(plain_outcome(own, Some(&no), over), Some(Delivery::Failed));
+            }
+        }
+        let said = |outcome, to: &[Attempt], own: &[Attempt]| what_to_say(outcome, to, own);
+        assert_eq!(
+            said(Delivery::Failed, &[no], std::slice::from_ref(&ok)).unwrap(),
+            "Not delivered: only members can send private messages to members."
+        );
+        for (reason, plain) in [
+            ("rate-limited: slow down.", "slow down"),
+            (
+                "auth-required: sign in",
+                "you are not signed in to the relay",
+            ),
+            (
+                "blocked: gift-wrap recipient not registered",
+                "this person is not a member here",
+            ),
+            ("", "the relay gave no reason"),
+            ("restricted:", "the relay gave no reason"),
+            ("timeout", "the relay did not answer"),
+            (NO_ROUTE, NO_ROUTE),
+            (
+                "cancelled: relays were not approved",
+                "relays were not approved",
+            ),
+            ("no colon word: here", "no colon word: here"),
+        ] {
+            assert_eq!(plain_reason(reason), plain);
+        }
+    }
+
+    #[test]
+    fn silence_is_not_said_to_be_a_failure() {
+        let (ok, no) = (Attempt::ok("ours"), Attempt::failed("ours", "error: full"));
+        for own in [None, Some(&ok), Some(&no)] {
+            assert_eq!(plain_outcome(own, None, false), None);
+            assert_eq!(plain_outcome(own, None, true), Some(Delivery::Unanswered));
+        }
+        assert!(what_to_say(Delivery::Unanswered, &[], &[])
+            .unwrap()
+            .contains("may not have been"));
+        // Stored for the recipient: never "not delivered".
+        assert_eq!(
+            plain_outcome(Some(&ok), Some(&ok), false),
+            Some(Delivery::Sent)
+        );
+        assert_eq!(
+            what_to_say(
+                Delivery::Sent,
+                std::slice::from_ref(&ok),
+                std::slice::from_ref(&ok)
+            ),
+            None
+        );
+        assert_eq!(plain_outcome(None, Some(&ok), false), None);
+        for own in [None, Some(&no)] {
+            assert_eq!(plain_outcome(own, Some(&ok), true), Some(Delivery::Partial));
+        }
+        let said = what_to_say(Delivery::Partial, &[ok], &[no]).unwrap();
+        assert!(said.starts_with("Delivered, but") && said.contains("(full)"));
     }
 
     #[test]
